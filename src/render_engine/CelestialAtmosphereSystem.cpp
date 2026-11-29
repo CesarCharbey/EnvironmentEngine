@@ -18,6 +18,7 @@
 #include <algorithm>
 #include <cmath>
 #include <cstdint>
+#include <cstdlib>
 #include <string_view>
 
 #include "contracts/ISystemModule.hpp"
@@ -101,6 +102,20 @@ public:
         ctx.blackboard.PublishTexture(env::bb::AtmoSkyViewLUT,         skyViewLUT_,         kProducer);
 
         atmoParamsDirty_ = true;
+
+        // Préréglages optionnels par variables d'environnement (benchmarks / captures reproductibles).
+        auto readEnvFloat = [](const char* name, float lo, float hi, float& dst) {
+            if (const char* v = std::getenv(name)) {
+                char* end = nullptr;
+                const float f = std::strtof(v, &end);
+                if (end != v) dst = std::clamp(f, lo, hi);
+            }
+        };
+        readEnvFloat("ENV_WEATHER_RAIN", 0.0f, 1.0f, rain_);
+        readEnvFloat("ENV_WEATHER_SNOW", 0.0f, 1.0f, snow_);
+        readEnvFloat("ENV_WEATHER_SAND", 0.0f, 1.0f, sandstorm_);
+        readEnvFloat("ENV_WEATHER_WIND", 0.0f, 40.0f, windSpeed_);
+        if (rain_ > 0.0f) surfaceWetness_ = std::max(surfaceWetness_, rain_ * 0.7f);
     }
 
     void Update(EngineContext& ctx) override {
