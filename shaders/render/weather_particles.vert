@@ -38,7 +38,7 @@ out VS_OUT {
     float      softRange;
     float      splashProgress;
     float      seed;
-    flat int   kind;  // 0 = pluie, 1 = neige, 2 = grain sable, 3 = voile sable, 4 = splash
+    flat int   kind;  // 0 = pluie, 1 = neige, 2 = grain sable, 3 = voile sable, 4 = splash, 5 = rideau trombe de pluie
 } vsOut;
 
 const vec2 kQuad[6] = vec2[6](
@@ -68,11 +68,17 @@ float WeatherRainFactor(vec3 P) {
     return mix(0.65, 1.35, clamp(wRain, 0.0, 1.0));
 }
 
-// Rideaux d'averse advectés par le vent : casse l'uniformité en nappes irrégulières.
-float RainSheetMask(vec3 P, vec2 wDir, float wSpd, float t) {
-    vec2 q = (P.xz - wDir * wSpd * 0.5 * t) * 0.075;
-    float n = 0.5 + 0.28 * sin(q.x * 1.7 + cos(q.y * 1.3)) + 0.22 * cos(q.y * 2.1 - sin(q.x * 1.9));
-    return mix(0.35, 1.15, smoothstep(0.15, 0.85, n));
+// Bandes de trombes de pluie cohérentes advectées par le vent (+wDir).
+float RainSquallFactor(vec3 P, vec2 wDir, float wSpd, float t) {
+    vec2  wPerp  = vec2(-wDir.y, wDir.x);
+    float advSpd = max(wSpd, 8.0) * 1.15;
+    float along  = dot(P.xz, wDir) - t * advSpd;
+    float across = dot(P.xz, wPerp);
+    float wave1  = 0.5 + 0.5 * sin(along * 0.085 + 1.35 * sin(across * 0.055 + t * 0.15));
+    float wave2  = 0.5 + 0.5 * sin(along * 0.045 - across * 0.065 + 2.1);
+    float burst  = 0.62 + 0.38 * sin(t * 0.52 + across * 0.025);
+    float raw    = (0.62 * wave1 + 0.38 * wave2) * burst;
+    return smoothstep(0.28, 0.78, raw);
 }
 
 void main() {
@@ -83,14 +89,15 @@ void main() {
     vec3  vel         = wp.velSeed.xyz;
     float seed        = wp.velSeed.w;
 
-    // Culling rapide par particule avant calcul d'éclairage.
+    // Culling rapide par particule avant calcul d'éclairage (profondeur optique viewZ = clipCenter.w).
     vec4 clipCenter = uEnv.viewProj * vec4(P, 1.0);
-    if (clipCenter.w <= 0.2) {
+    float viewZ     = clipCenter.w;
+    if (viewZ <= 0.5) {
         gl_Position = vec4(2.0, 2.0, 0.0, 1.0);
         return;
     }
-    vec2 ndc = clipCenter.xy / clipCenter.w;
-    if (abs(ndc.x) > 1.45 || abs(ndc.y) > 1.45) {
+    vec2 ndc = clipCenter.xy / viewZ;
+    if (abs(ndc.x) > 1.50 || abs(ndc.y) > 1.50) {
         gl_Position = vec4(2.0, 2.0, 0.0, 1.0);
         return;
     }
@@ -108,26 +115,28 @@ void main() {
         }
     }
 
+    uint rainSlot = id % 20u;
     int kind = 0;
     if (splashTimer > 0.0)       kind = 4;
-    else if (pType == 0)         kind = 0;
+    else if (pType == 0)         kind = (isFar && rainSlot == 19u) ? 5 : 0;
     else if (pType == 1)         kind = 1;
     else                         kind = (isFar && ((id / 10u) % 6u == 0u)) ? 3 : 2;
 
-    vec3  toP     = P - cam;
-    float dist    = max(length(toP), 0.1);
-    vec3  viewDir = toP / dist;
-    vec3  camRight = vec3(uEnv.invView[0].xyz);
-    vec3  camUp    = vec3(uEnv.invView[1].xyz);
+    vec3  toP        = P - cam;
+    float dist       = max(length(toP), 0.1);
+    vec3  viewDir    = toP / dist;
+    vec3  camRight   = vec3(uEnv.invView[0].xyz);
+    vec3  camUp      = vec3(uEnv.invView[1].xyz);
+    vec3  camForward = -vec3(uEnv.invView[2].xyz);
 
-    // Taille d'un pixel dans le plan monde à distance `dist` (anti-crénelage géométrique).
-    float pixelWorld = 2.0 * uEnv.cameraParams.z * dist * uEnv.viewportSize.w;
+    // Taille d'un pixel dans le plan monde à profondeur optique `viewZ` (anti-crénelage géométrique).
+    float pixelWorld = 2.0 * uEnv.cameraParams.z * max(viewZ, 0.5) * uEnv.viewportSize.w;
 
     vec3  boxRel   = abs(toP) / halfBox;
     float edgeFade = smoothstep(1.0, 0.72, max(boxRel.x, max(boxRel.y, boxRel.z)));
-    float nearStart = (kind == 3) ? 7.0 : (kind == 0 ? 1.1 : (kind == 2 ? 0.9 : 0.4));
-    float nearEnd   = (kind == 3) ? 18.0 : (kind == 0 ? 3.0 : (kind == 2 ? 2.6 : 1.5));
-    float nearFade  = smoothstep(nearStart, nearEnd, dist);
+    float nearStart = (kind == 3) ? 12.0 : (kind == 5 ? 10.0 : (kind == 0 ? 1.2 : (kind == 2 ? 1.1 : (kind == 1 ? 0.9 : 0.8))));
+    float nearEnd   = (kind == 3) ? 26.0 : (kind == 5 ? 22.0 : (kind == 0 ? 3.2 : (kind == 2 ? 3.0 : (kind == 1 ? 2.2 : 2.0))));
+    float nearFade  = smoothstep(nearStart, nearEnd, viewZ);
     float fade      = edgeFade * nearFade * uOpacity;
     if (fade <= 1e-4) {
         gl_Position = vec4(2.0, 2.0, 0.0, 1.0);
@@ -143,21 +152,32 @@ void main() {
     float wSpd           = envWindSpeed();
 
     if (kind == 0) {
-        vec3  vRel    = vel - uCamVel * 0.18;
-        float speed   = min(max(length(vRel), 0.1), 22.0);
-        vec3  axis    = normalize(vRel);
-        vec3  side    = cross(axis, viewDir);
-        float sideLen = length(side);
-        side          = sideLen > 1e-3 ? side / sideLen : camRight;
-        float len     = clamp(speed * uRainStreakScale, 0.07, 0.42) * uParticleScale;
-        float baseW   = mix(0.0018, 0.0038, seed) * uParticleScale;
+        vec3  vRel         = vel - uCamVel * 0.18;
+        float speed        = min(max(length(vRel), 0.1), 22.0);
+        vec3  axis         = normalize(vRel);
+        vec3  side         = cross(axis, viewDir);
+        float sideLen      = length(side);
+        side               = sideLen > 1e-3 ? side / sideLen : camRight;
+        float heavy        = smoothstep(0.45, 1.0, envRain());
+        float squall       = RainSquallFactor(P, wDir, wSpd, envTime());
+        bool  isSquallDrop = (rainSlot >= 13u);
+        float len          = clamp(speed * uRainStreakScale * mix(1.0, 1.15, heavy), 0.07, 0.46) * uParticleScale;
+        float baseW        = mix(0.0020, 0.0042, seed) * mix(1.0, 1.65, heavy) * uParticleScale;
+        float sheetMod;
+        if (isSquallDrop) {
+            baseW   *= 1.35;
+            len      = min(len * 1.18, 0.10 * viewZ);
+            sheetMod = 0.03 + 1.55 * squall * squall;
+        } else {
+            len      = min(len, 0.09 * viewZ);
+            sheetMod = mix(0.55, 1.20, squall);
+        }
         float w       = max(baseW, 0.95 * pixelWorld);
         float aaFade  = clamp(baseW / w, 0.06, 1.0);
-        float sheet   = RainSheetMask(P, wDir, wSpd, envTime());
         rightVec      = side * w;
         upVec         = axis * (0.5 * len);
-        alpha        *= 0.26 * aaFade * mix(0.45, 1.0, seed) * sheet * WeatherRainFactor(P)
-                      * clamp(envRain() * 1.15, 0.15, 1.0);
+        alpha        *= 0.26 * aaFade * mix(0.45, 1.0, seed) * sheetMod * WeatherRainFactor(P)
+                      * clamp(envRain() * 1.15, 0.15, 1.0) * mix(1.0, 1.45, heavy);
         softRange     = 0.03;
     } else if (kind == 1) {
         float ang   = seed * 6.283185 + envTime() * (0.8 + 2.2 * seed);
@@ -176,7 +196,7 @@ void main() {
         vec3  side    = cross(axis, viewDir);
         float sideLen = length(side);
         side          = sideLen > 1e-3 ? side / sideLen : camRight;
-        float len     = clamp(speed * 0.008, 0.03, 0.11) * uParticleScale;
+        float len     = min(clamp(speed * 0.008, 0.03, 0.11) * uParticleScale, 0.06 * viewZ);
         float baseW   = mix(0.0028, 0.0065, seed) * uParticleScale;
         float w       = max(baseW, 1.15 * pixelWorld);
         float aaFade  = clamp(baseW / w, 0.12, 1.0);
@@ -185,19 +205,35 @@ void main() {
         alpha        *= 0.34 * aaFade * clamp(envSandstorm() * 1.15, 0.2, 1.0);
         softRange     = 0.08;
     } else if (kind == 3) {
-        // Voile de poussière étiré horizontalement dans le sens du vent (pas de boule de fumée ronde).
-        vec3 wind3D    = vec3(wDir.x, 0.0, wDir.y);
-        vec3 windProj  = wind3D - viewDir * dot(wind3D, viewDir);
-        vec3 windRight = length(windProj) > 1e-3 ? normalize(windProj) : camRight;
-        vec3 upCross   = cross(viewDir, windRight);
-        vec3 upAxis    = length(upCross) > 1e-3 ? normalize(upCross) : camUp;
-        if (upAxis.y < 0.0) upAxis = -upAxis;
-        float halfL    = mix(3.4, 6.8, seed) * uParticleScale;
-        float halfH    = mix(0.60, 1.35, seed) * uParticleScale;
-        rightVec       = windRight * halfL;
-        upVec          = upAxis * halfH;
-        alpha         *= 0.042 * clamp(envSandstorm(), 0.0, 1.0);
-        softRange      = 2.5;
+        // Voile de poussière strictement dans le plan caméra (aucune convergence en éventail ni clipping near).
+        vec3  wind3D     = vec3(wDir.x, 0.0, wDir.y);
+        vec2  wScreen    = vec2(dot(wind3D, camRight), dot(wind3D, camUp));
+        float sideFactor = clamp(length(wScreen), 0.0, 1.0);
+        vec2  wDir2      = sideFactor > 0.05 ? (wScreen / sideFactor) : vec2(1.0, 0.0);
+        vec3  sRight     = camRight * wDir2.x + camUp * wDir2.y;
+        vec3  sUp        = -camRight * wDir2.y + camUp * wDir2.x;
+        float halfL      = mix(1.6, 3.0, seed) * mix(1.0, 1.45, sideFactor) * uParticleScale;
+        float halfH      = mix(0.75, 1.35, seed) * uParticleScale;
+        rightVec         = sRight * halfL;
+        upVec            = sUp * halfH;
+        alpha           *= 0.020 * clamp(envSandstorm(), 0.0, 1.0);
+        softRange        = 3.0;
+    } else if (kind == 5) {
+        // Rideau lointain de trombe de pluie dans le plan caméra, aligné sur chute + vent.
+        vec3  fall3D  = normalize(vec3(wDir.x * wSpd * 0.55, -10.5, wDir.y * wSpd * 0.55));
+        vec2  fScreen = vec2(dot(fall3D, camRight), dot(fall3D, camUp));
+        vec2  fUp2    = length(fScreen) > 0.05 ? normalize(-fScreen) : vec2(0.0, 1.0);
+        vec2  fRight2 = vec2(fUp2.y, -fUp2.x);
+        vec3  cRight  = camRight * fRight2.x + camUp * fRight2.y;
+        vec3  cUp     = camRight * fUp2.x    + camUp * fUp2.y;
+        float halfW   = mix(1.8, 3.4, seed) * uParticleScale;
+        float halfH   = mix(3.2, 5.8, seed) * uParticleScale;
+        float heavy   = smoothstep(0.45, 1.0, envRain());
+        float squall  = RainSquallFactor(P, wDir, wSpd, envTime());
+        rightVec      = cRight * halfW;
+        upVec         = cUp * halfH;
+        alpha        *= 0.055 * squall * clamp(envRain(), 0.0, 1.0) * mix(0.65, 1.30, heavy) * WeatherRainFactor(P);
+        softRange     = 3.0;
     } else {
         splashProgress = clamp(1.0 - splashTimer / 0.23, 0.0, 1.0);
         float r        = mix(0.05, 0.28, splashProgress) * uParticleScale;
@@ -207,6 +243,14 @@ void main() {
         float fadeOut  = (1.0 - splashProgress);
         alpha         *= 0.58 * fadeOut * fadeOut * clamp(envRain(), 0.2, 1.0);
         softRange      = 0.04;
+    }
+
+    // Garde anti-clipping exacte : garantit qu'aucun sommet du quad ne s'approche du plan near.
+    float maxDepthHalf = abs(dot(rightVec, camForward)) + abs(dot(upVec, camForward));
+    float minNearZ     = (kind == 3 || kind == 5) ? 4.5 : 0.75;
+    if (viewZ - maxDepthHalf <= minNearZ || alpha <= 1e-4) {
+        gl_Position = vec4(2.0, 2.0, 0.0, 1.0);
+        return;
     }
 
     // --- Éclairage physique HDR (cd/m²) par sommet ---
@@ -234,6 +278,12 @@ void main() {
         diffuseWeight = 0.18 / PI;
         forwardBoost  = 3.8;
         skyBoost      = 1.45;
+    } else if (kind == 5) {
+        albedo        = vec3(0.84, 0.88, 0.94);
+        hgG           = 0.45;
+        diffuseWeight = 0.35 / PI;
+        forwardBoost  = 1.6;
+        skyBoost      = 1.15;
     } else if (kind == 1) {
         albedo        = kSnowAlbedo;
         hgG           = 0.35;

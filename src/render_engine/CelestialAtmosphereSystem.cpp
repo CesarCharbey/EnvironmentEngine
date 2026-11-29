@@ -212,8 +212,13 @@ public:
         ubo.windDirSpeed      = glm::vec4(windDirXZ.x, windDirXZ.y, windSpeed_, windTurbulence_);
         // Layout exact de WorldContracts.hpp : x = fréquence rafales, y = force rafales, zw = 0
         ubo.windGust          = glm::vec4(gustFrequency_, gustStrength_, 0.0f, 0.0f);
+        const float effectiveFog = fogDensity_
+                                 + rain_ * rain_ * 0.0038f
+                                 + snow_ * snow_ * 0.0009f
+                                 + sandstorm_ * sandstorm_ * 0.0036f;
+
         ubo.weather           = glm::vec4(rain_, snow_, sandstorm_, humidity_);
-        ubo.weatherExtra      = glm::vec4(effectiveCoverage, cloudDensity_, fogDensity_, surfaceWetness_);
+        ubo.weatherExtra      = glm::vec4(effectiveCoverage, cloudDensity_, effectiveFog, surfaceWetness_);
     }
 
     void Render(EngineContext& ctx) override {

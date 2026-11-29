@@ -53,13 +53,20 @@ void main() {
         // Grain de sable : petite strie portée par le vent.
         mask = exp(-uv.x * uv.x * 5.0) * smoothstep(1.0, 0.10, abs(uv.y));
     } else if (fsIn.kind == 3) {
-        // Voile de sable filamenteux étiré horizontalement (aucun contour circulaire).
-        vec2  p      = uv * vec2(2.2, 5.5) + vec2(fsIn.seed * 17.3, fsIn.seed * 31.7);
-        float w1     = 0.5 + 0.5 * sin(p.x + cos(p.y * 1.4));
-        float w2     = 0.5 + 0.5 * cos(p.x * 2.1 - sin(p.y * 2.3));
-        float wisps  = mix(0.45, 1.15, 0.65 * w1 + 0.35 * w2);
+        // Voile de sable filamenteux adouci (aucun contour circulaire ni bord net).
+        vec2  p       = uv * vec2(2.6, 3.8) + vec2(fsIn.seed * 17.3, fsIn.seed * 31.7);
+        float w1      = 0.5 + 0.5 * sin(p.x + cos(p.y * 1.4));
+        float w2      = 0.5 + 0.5 * cos(p.x * 2.1 - sin(p.y * 2.3));
+        float wisps   = mix(0.45, 1.15, 0.65 * w1 + 0.35 * w2);
         float boxFade = smoothstep(1.0, 0.25, abs(uv.x)) * smoothstep(1.0, 0.25, abs(uv.y));
-        mask = exp(-uv.x * uv.x * 2.4 - uv.y * uv.y * 3.8) * boxFade * wisps;
+        mask = exp(-uv.x * uv.x * 2.5 - uv.y * uv.y * 2.8) * boxFade * wisps;
+    } else if (fsIn.kind == 5) {
+        // Rideau de trombe de pluie à stries verticales très douces.
+        vec2  p       = uv * vec2(7.5, 1.8) + vec2(fsIn.seed * 23.1, fsIn.seed * 11.7);
+        float streaks = 0.55 + 0.45 * sin(p.x + 0.6 * cos(p.y * 2.1));
+        float wisps   = 0.65 + 0.35 * cos(p.x * 1.7 - p.y * 1.3);
+        float boxFade = smoothstep(1.0, 0.22, abs(uv.x)) * smoothstep(1.0, 0.22, abs(uv.y));
+        mask = exp(-uv.x * uv.x * 2.6 - uv.y * uv.y * 2.0) * boxFade * streaks * wisps;
     } else {
         // Micro-splash : couronne / gerbe qui s'ouvre vers le haut.
         if (uv.y < -0.5) discard;

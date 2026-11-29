@@ -361,7 +361,19 @@ vec3 FogInscatter(vec3 P, vec3 rayDir, out vec3 sunTerm, out vec3 moonTerm) {
              * PhaseHenyeyGreenstein(dot(rayDir, sunDir), g) * uSunScale;
     moonTerm = MoonIlluminanceTOA() * LightTransmittance(P.y, moonDir, MoonAngularRadius())
              * PhaseHenyeyGreenstein(dot(rayDir, moonDir), g) * uMoonScale;
-    return SkyAverage();
+
+    vec3 amb = SkyAverage();
+    float rainFog = clamp(envRain(), 0.0, 1.0);
+    if (rainFog > 0.001) {
+        vec3 rainTint = vec3(Luminance(amb)) * vec3(0.95, 0.97, 1.03);
+        amb     = mix(amb, rainTint, rainFog * 0.55);
+        sunTerm *= (1.0 - 0.70 * rainFog);
+    }
+    float sandFog = clamp(envSandstorm(), 0.0, 1.0);
+    if (sandFog > 0.001) {
+        amb *= mix(vec3(1.0), vec3(1.12, 0.90, 0.66), sandFog * 0.75);
+    }
+    return amb;
 }
 
 // Épaisseur optique du brouillard σ(y) = σ0 exp(-k y), de la caméra jusqu'à la distance t le long du
