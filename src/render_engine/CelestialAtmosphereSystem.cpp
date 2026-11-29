@@ -115,6 +115,7 @@ public:
         readEnvFloat("ENV_WEATHER_SNOW", 0.0f, 1.0f, snow_);
         readEnvFloat("ENV_WEATHER_SAND", 0.0f, 1.0f, sandstorm_);
         readEnvFloat("ENV_WEATHER_WIND", 0.0f, 40.0f, windSpeed_);
+        readEnvFloat("ENV_SUN_ELEVATION", -89.0f, 89.0f, sunElevation_);
         if (rain_ > 0.0f) surfaceWetness_ = std::max(surfaceWetness_, rain_ * 0.7f);
     }
 
@@ -188,7 +189,7 @@ public:
             surfaceWetness_ = std::max(0.0f, surfaceWetness_ - dryRate * (puddlePhase ? 0.5f : 1.5f) * dt);
         }
 
-        const float effectiveCoverage = std::max(cloudCoverage_, std::max(rain_, snow_) * 0.95f);
+        const float effectiveCoverage = std::max(cloudCoverage_, std::max(rain_, snow_) * 0.98f);
 
         // Écriture dans ctx.environment
         const glm::vec3 sunDir  = AzimuthElevationToDir(sunAzimuth_,  sunElevation_);

@@ -82,6 +82,18 @@ float WeatherFogSigma() {
     return r * r * 0.0042 + s * s * 0.0038 + d * d * 0.0052;
 }
 
+// Épaisseur optique d'une couche σ0 exp(-k y) entre camY et la distance t selon dirY.
+float ExpFogOpticalDepth(float sigma0, float k, float camY, float t, float dirY) {
+    if (sigma0 <= 0.0 || t <= 0.0) return 0.0;
+    float kd    = k * dirY * t;
+    float shape = abs(kd) > 1e-4 ? (1.0 - exp(-kd)) / kd : 1.0;
+    return sigma0 * exp(clamp(-k * camY, -80.0, 80.0)) * t * shape;
+}
+
+float WeatherFogOpticalDepth(float t, float dirY) {
+    return ExpFogOpticalDepth(WeatherFogSigma(), 0.0008, max(envCameraPosition().y, 0.0), t, dirY);
+}
+
 // Teinte ambiante de la brume météo et atténuation du lobe solaire direct (partagé sol / eau / ciel).
 vec3 WeatherFogAmbient(vec3 amb, out float sunAtten) {
     sunAtten = 1.0;
@@ -89,20 +101,20 @@ vec3 WeatherFogAmbient(vec3 amb, out float sunAtten) {
     float rainFog = clamp(envRain(), 0.0, 1.0);
     if (rainFog > 0.001) {
         vec3 rainTint = vec3(lum) * vec3(0.92, 0.95, 1.02);
-        amb       = mix(amb, rainTint, rainFog * 0.65);
-        sunAtten *= (1.0 - 0.80 * rainFog);
+        amb       = mix(amb, rainTint, rainFog * 0.90);
+        sunAtten *= (1.0 - 0.96 * rainFog);
     }
     float snowFog = clamp(envSnow(), 0.0, 1.0);
     if (snowFog > 0.001) {
         vec3 snowTint = vec3(lum) * vec3(0.99, 1.00, 1.02);
-        amb       = mix(amb, snowTint, snowFog * 0.60);
-        sunAtten *= (1.0 - 0.55 * snowFog);
+        amb       = mix(amb, snowTint, snowFog * 0.88);
+        sunAtten *= (1.0 - 0.92 * snowFog);
     }
     float sandFog = clamp(envSandstorm(), 0.0, 1.0);
     if (sandFog > 0.001) {
         vec3 sandTint = vec3(lum) * vec3(1.24, 0.92, 0.56);
-        amb       = mix(amb, sandTint, sandFog * 0.78);
-        sunAtten *= (1.0 - 0.65 * sandFog);
+        amb       = mix(amb, sandTint, sandFog * 0.88);
+        sunAtten *= (1.0 - 0.82 * sandFog);
     }
     return amb;
 }

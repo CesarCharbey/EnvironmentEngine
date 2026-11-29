@@ -125,13 +125,20 @@ void main() {
     float sigmaW     = WeatherFogSigma();
     bool  drawClouds = uCloudsAvailable && !GeometryInFrontOfClouds(vUv, sceneDepth);
 
-    if (skyPixel && (drawClouds || sigmaW > 1e-6)) {
+    if (skyPixel && (drawClouds || sigmaW > 1e-8)) {
         vec3 dir  = envViewRayWorld(vUv);
         vec3 part = vec3(0.0);
         vec3 bg   = hdr;
         if (Tpart < 0.999) {
-            vec3 skyEst = SkyLuminance(dir);
-            part = max(hdr - Tpart * skyEst, vec3(0.0));
+            vec3  skyEst  = SkyLuminance(dir);
+            float pAlpha  = 1.0 - Tpart;
+            vec3  sunDir  = normalize(envSunDirection());
+            vec3  moonDir = normalize(envMoonDirection());
+            float camY    = envCameraPosition().y;
+            vec3  maxLit  = SkyAverage() * 6.0;
+            if (sunDir.y  > -0.02) maxLit += SunIlluminanceTOA()  * LightTransmittance(camY, sunDir,  SunAngularRadius())  * uSunScale  * 0.35;
+            if (moonDir.y > -0.02) maxLit += MoonIlluminanceTOA() * LightTransmittance(camY, moonDir, MoonAngularRadius()) * uMoonScale * 0.35;
+            part = min(max(hdr - Tpart * skyEst, vec3(0.0)), pAlpha * maxLit);
             bg   = skyEst;
         }
         bg *= gr.a;  // rayons crépusculaires dans la brume (sky-view seule, avant les nuages)
@@ -139,14 +146,11 @@ void main() {
             vec4 cl = textureLod(uCloudsTex, vUv, 0.0);
             bg = bg * cl.a + cl.rgb;
         }
-        if (sigmaW > 1e-6) {
+        if (sigmaW > 1e-8) {
             float sinElev = max(dir.y, 0.0);
             float distSky = WeatherFogSkyDistance(dir);
-            const float kW = 0.0008;
-            float kdW    = kW * sinElev * distSky;
-            float shapeW = abs(kdW) > 1e-4 ? (1.0 - exp(-kdW)) / kdW : 1.0;
-            float tauW   = sigmaW * exp(clamp(-kW * max(envCameraPosition().y, 0.0), -80.0, 80.0)) * distSky * shapeW;
-            float fogSky = 1.0 - exp(-max(tauW, 0.0));
+            float tauW    = WeatherFogOpticalDepth(distSky, sinElev);
+            float fogSky  = 1.0 - exp(-max(tauW, 0.0));
             float sunAtten;
             bg = mix(bg, WeatherFogAmbient(SkyAverage(), sunAtten), fogSky);
         }

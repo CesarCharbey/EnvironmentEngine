@@ -365,23 +365,8 @@ vec3 FogInscatter(vec3 P, vec3 rayDir, out vec3 sunTerm, out vec3 moonTerm) {
 
 // Épaisseur optique du brouillard de vallée σ0 exp(-k y) + brume météo troposphérique (~1250 m).
 float FogOpticalDepth(float t, float dirY) {
-    float camY   = envCameraPosition().y;
-    float tau    = 0.0;
-    float sigma0 = uEnv.weatherExtra.z;  // 1/m au niveau y = 0
-    if (sigma0 > 0.0) {
-        float k     = max(uFogHeightFalloff, 1e-5);
-        float kd    = k * dirY * t;
-        float shape = abs(kd) > 1e-4 ? (1.0 - exp(-kd)) / kd : 1.0;
-        tau += sigma0 * exp(clamp(-k * camY, -80.0, 80.0)) * t * shape;
-    }
-    float sigmaW = WeatherFogSigma();
-    if (sigmaW > 1e-6) {
-        const float kW = 0.0008;
-        float kdW    = kW * dirY * t;
-        float shapeW = abs(kdW) > 1e-4 ? (1.0 - exp(-kdW)) / kdW : 1.0;
-        tau += sigmaW * exp(clamp(-kW * max(camY, 0.0), -80.0, 80.0)) * t * shapeW;
-    }
-    return tau;
+    return ExpFogOpticalDepth(uEnv.weatherExtra.z, max(uFogHeightFalloff, 1e-5), envCameraPosition().y, t, dirY)
+         + WeatherFogOpticalDepth(t, dirY);
 }
 
 // Ombre VOLUMÉTRIQUE du brouillard : visibilité moyenne de l'astre L le long du rayon caméra -> point

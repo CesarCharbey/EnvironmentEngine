@@ -96,7 +96,7 @@ void main() {
     float depth  = textureLod(uSceneDepth, uv, 0.0).r;
     bool  sky    = envIsSky(depth);
     float sigmaW = WeatherFogSigma();
-    float dist   = sky ? (sigmaW > 1e-6 ? min(WeatherFogSkyDistance(dir), uMaxDistance) : uMaxDistance)
+    float dist   = sky ? (sigmaW > 1e-8 ? min(WeatherFogSkyDistance(dir), uMaxDistance) : uMaxDistance)
                        : min(length(envWorldPosFromDepth(uv, depth) - cam), uMaxDistance);
 
     vec3  sunDir  = normalize(envSunDirection());
@@ -111,10 +111,12 @@ void main() {
     float angR  = sunUp ? SunAngularRadius() : MoonAngularRadius();
     float g     = mix(uAnisotropy, 0.6, clamp(envSandstorm(), 0.0, 1.0));
     float phase = PhaseHenyeyGreenstein(dot(dir, L), g);
-    // Humidité : la pluie charge l'air en gouttelettes, les faisceaux ressortent davantage.
+    // Humidité : faisceaux renforcés en averse légère, puis atténués quand la tempête couvre tout le ciel.
     float sunAtten;
     WeatherFogAmbient(vec3(1.0), sunAtten);
-    float boost = uIntensity * (1.0 + 1.5 * clamp(uEnv.weather.x, 0.0, 1.0)) * (sunUp ? sunAtten : 1.0);
+    float rainVal   = clamp(uEnv.weather.x, 0.0, 1.0);
+    float rainBoost = 1.0 + 1.5 * rainVal * (1.0 - smoothstep(0.35, 0.85, rainVal));
+    float boost     = uIntensity * rainBoost * (sunUp ? sunAtten : 1.0);
 
     float frame  = float(uEnv.frameInfo.x % 64u);
     float jitter = InterleavedGradientNoise(vec2(id) + 5.588238 * frame);
@@ -126,7 +128,7 @@ void main() {
         float mieW = mix(0.25, 0.8, smoothstep(0.3, 1.0, dot(dir, L)));  // part de Mie dans le ciel
         skyFactor  = mix(1.0, f, uSkyShafts * mieW);
     }
-    if ((sky && sigmaW <= 1e-6) || (uEnv.weatherExtra.z <= 0.0 && sigmaW <= 1e-6)) {
+    if ((sky && sigmaW <= 1e-8) || (uEnv.weatherExtra.z <= 0.0 && sigmaW <= 1e-8)) {
         StoreGodRays(id, uv, dir, depth, sky, vec4(0.0, 0.0, 0.0, skyFactor));
         return;
     }
@@ -139,14 +141,20 @@ void main() {
                       ? VoxelConeVisibility(uVoxel.uGridMin.xyz, p, L, 0.08, 0.5 * VoxelSize(), 1500.0, 14, 1.0) : 1.0;
     }
 
+    float stormMax   = max(max(rainVal, clamp(envSnow(), 0.0, 1.0)), clamp(envSandstorm(), 0.0, 1.0));
+    float valleySkyW = smoothstep(0.0, 0.5, stormMax);
     float dt      = dist / float(uSteps);
     vec3  acc     = vec3(0.0);
     float Tprev   = 1.0;
     for (int i = 0; i < uSteps; ++i) {
-        float t  = (float(i) + jitter) * dt;
-        vec3  p  = cam + dir * t;
-        float t1 = min((float(i) + 1.0) * dt, dist);
-        float T1 = exp(-max(FogOpticalDepth(t1, dir.y), 0.0));
+        float t    = (float(i) + jitter) * dt;
+        vec3  p    = cam + dir * t;
+        float t1   = min((float(i) + 1.0) * dt, dist);
+        float tau1 = sky
+                   ? (WeatherFogOpticalDepth(t1, dir.y)
+                      + ExpFogOpticalDepth(uEnv.weatherExtra.z * valleySkyW, max(uFogHeightFalloff, 1e-5), cam.y, t1, dir.y))
+                   : FogOpticalDepth(t1, dir.y);
+        float T1   = exp(-max(tau1, 0.0));
         float w  = Tprev - T1;  // part de lumière diffusée par ce tronçon et transmise jusqu'à l'œil
         Tprev    = T1;
         if (w <= 0.0) continue;

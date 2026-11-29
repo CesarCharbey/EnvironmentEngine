@@ -141,17 +141,23 @@ vec3 StarField(vec3 dir) {
 }
 
 vec3 ShadeSky(vec3 rayDir) {
-    gMoonDisk = MoonDisk(rayDir, gMoonPeak) * uMoonScale;
-    gMoonPeak *= uMoonScale;
-    vec3 sun  = SunDisk(rayDir) * uSunScale;
-    vec3 sky  = SkyLuminance(rayDir) + sun + gMoonDisk;
+    float sigmaW   = WeatherFogSigma();
+    float stormOcc = sigmaW > 1e-8 ? exp(-sigmaW * 1400.0 / max(rayDir.y, 0.15)) : 1.0;
+    float overOcc  = 1.0 - 0.995 * smoothstep(0.65, 0.97, uEnv.weatherExtra.x);
+    float diskVis  = stormOcc * overOcc;
+
+    gMoonDisk  = MoonDisk(rayDir, gMoonPeak) * uMoonScale * diskVis;
+    gMoonPeak *= uMoonScale * diskVis;
+    vec3 sun   = SunDisk(rayDir) * uSunScale * diskVis;
+    vec3 sky   = SkyLuminance(rayDir) + sun + gMoonDisk;
 
     // Étoiles : apparaissent quand le soleil passe sous -4° (pleinement sous -10°), hors disques,
-    // atténuées par l'atmosphère (plus ternes vers l'horizon, absentes sous l'horizon).
+    // masquées par l'épaisseur de tempête/couverture et atténuées vers l'horizon.
     float sunY     = normalize(envSunDirection()).y;
     float starFade = 1.0 - smoothstep(-0.1736, -0.0698, sunY);  // sin(-10°), sin(-4°)
-    if (starFade > 0.0 && uStarIntensity > 0.0 && Luminance(gMoonDisk + sun) <= 0.0) {
-        sky += StarField(rayDir) * uStarIntensity * starFade
+    float starVis  = stormOcc * (1.0 - smoothstep(0.45, 0.90, uEnv.weatherExtra.x));
+    if (starFade > 0.0 && starVis > 1e-3 && uStarIntensity > 0.0 && Luminance(gMoonDisk + sun) <= 0.0) {
+        sky += StarField(rayDir) * uStarIntensity * starFade * starVis
              * LightTransmittance(envCameraPosition().y, rayDir, 0.0);
     }
     return sky;

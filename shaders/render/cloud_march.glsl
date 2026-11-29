@@ -207,6 +207,12 @@ vec4 MarchClouds(vec3 cam, vec3 dir, float tA, float tB, int steps, int lightSte
             }
             // Éclairement de l'astre à cette altitude (transmittance atmosphérique, ombre de la planète).
             vec3 E = lightTOA * LightTransmittance(alt, L, angR);
+            // Sous plafond très couvert au coucher du soleil, la couche épaisse bloque et désature les rayons orange rasants.
+            float lowSunOvercast = smoothstep(0.55, 0.95, uEnv.weatherExtra.x) * (1.0 - smoothstep(0.0, 0.28, L.y));
+            if (lowSunOvercast > 1e-4) {
+                float lumE = dot(E, vec3(0.2126, 0.7152, 0.0722));
+                E = mix(E, vec3(lumE) * 0.25, lowSunOvercast * 0.90);
+            }
 
             // Probabilité d'in-scattering (Nubis 2017, remplace le « powder » de 2015) : peu de lumière
             // diffusée plusieurs fois arrive sur les bords peu denses et à la base des nuages.
