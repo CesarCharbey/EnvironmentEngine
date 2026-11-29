@@ -342,11 +342,6 @@ void Ambient(Surface s, vec3 P, vec3 V, out vec3 diffuse, out vec3 specular) {
     }
 }
 
-float PhaseHenyeyGreenstein(float cosTheta, float g) {
-    float g2 = g * g;
-    return (1.0 - g2) / (4.0 * PI * pow(max(1e-4, 1.0 + g2 - 2.0 * g * cosTheta), 1.5));
-}
-
 // Luminance diffusée par le brouillard lui-même (milieu optiquement épais, albédo de diffusion ≈ 1) :
 // soleil et lune atténués (phase de Henyey-Greenstein, gouttelettes -> diffusion vers l'avant), rendus
 // séparément (sunTerm, moonTerm) pour qu'ApplyHeightFog les multiplie par leur visibilité moyenne le long
@@ -362,29 +357,31 @@ vec3 FogInscatter(vec3 P, vec3 rayDir, out vec3 sunTerm, out vec3 moonTerm) {
     moonTerm = MoonIlluminanceTOA() * LightTransmittance(P.y, moonDir, MoonAngularRadius())
              * PhaseHenyeyGreenstein(dot(rayDir, moonDir), g) * uMoonScale;
 
-    vec3 amb = SkyAverage();
-    float rainFog = clamp(envRain(), 0.0, 1.0);
-    if (rainFog > 0.001) {
-        vec3 rainTint = vec3(Luminance(amb)) * vec3(0.95, 0.97, 1.03);
-        amb     = mix(amb, rainTint, rainFog * 0.55);
-        sunTerm *= (1.0 - 0.70 * rainFog);
-    }
-    float sandFog = clamp(envSandstorm(), 0.0, 1.0);
-    if (sandFog > 0.001) {
-        amb *= mix(vec3(1.0), vec3(1.12, 0.90, 0.66), sandFog * 0.75);
-    }
+    float sunAtten;
+    vec3  amb = WeatherFogAmbient(SkyAverage(), sunAtten);
+    sunTerm *= sunAtten * WeatherFogSunTint();
     return amb;
 }
 
-// Épaisseur optique du brouillard σ(y) = σ0 exp(-k y), de la caméra jusqu'à la distance t le long du
-// rayon de direction verticale dirY (intégrale analytique).
+// Épaisseur optique du brouillard de vallée σ0 exp(-k y) + brume météo troposphérique (~1250 m).
 float FogOpticalDepth(float t, float dirY) {
-    float sigma0 = uEnv.weatherExtra.z;  // 1/m au niveau y = 0
-    float k      = max(uFogHeightFalloff, 1e-5);
     float camY   = envCameraPosition().y;
-    float kd     = k * dirY * t;
-    float shape  = abs(kd) > 1e-4 ? (1.0 - exp(-kd)) / kd : 1.0;
-    return sigma0 * exp(clamp(-k * camY, -80.0, 80.0)) * t * shape;
+    float tau    = 0.0;
+    float sigma0 = uEnv.weatherExtra.z;  // 1/m au niveau y = 0
+    if (sigma0 > 0.0) {
+        float k     = max(uFogHeightFalloff, 1e-5);
+        float kd    = k * dirY * t;
+        float shape = abs(kd) > 1e-4 ? (1.0 - exp(-kd)) / kd : 1.0;
+        tau += sigma0 * exp(clamp(-k * camY, -80.0, 80.0)) * t * shape;
+    }
+    float sigmaW = WeatherFogSigma();
+    if (sigmaW > 1e-6) {
+        const float kW = 0.0008;
+        float kdW    = kW * dirY * t;
+        float shapeW = abs(kdW) > 1e-4 ? (1.0 - exp(-kdW)) / kdW : 1.0;
+        tau += sigmaW * exp(clamp(-kW * max(camY, 0.0), -80.0, 80.0)) * t * shapeW;
+    }
+    return tau;
 }
 
 // Ombre VOLUMÉTRIQUE du brouillard : visibilité moyenne de l'astre L le long du rayon caméra -> point
@@ -417,7 +414,7 @@ float FogLightVisibility(vec3 rayDir, float startDist, float dist, vec3 L) {
 // Brouillard de hauteur : densité σ(y) = σ0 exp(-k y), intégrée analytiquement le long du rayon.
 // sunShadow / moonShadow : visibilité de l'astre AU POINT VISÉ (0 si la face lui tourne le dos).
 vec3 ApplyHeightFog(vec3 color, vec3 P, vec3 rayDir, float dist, float sunShadow, float moonShadow) {
-    if (uEnv.weatherExtra.z <= 0.0) return color;
+    if (uEnv.weatherExtra.z <= 0.0 && WeatherFogSigma() <= 0.0) return color;
     float fog = 1.0 - exp(-max(FogOpticalDepth(dist, rayDir.y), 0.0));
     if (fog < 1e-4) return color;
 

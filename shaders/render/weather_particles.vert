@@ -134,8 +134,8 @@ void main() {
 
     vec3  boxRel   = abs(toP) / halfBox;
     float edgeFade = smoothstep(1.0, 0.72, max(boxRel.x, max(boxRel.y, boxRel.z)));
-    float nearStart = (kind == 3) ? 12.0 : (kind == 5 ? 10.0 : (kind == 0 ? 1.2 : (kind == 2 ? 1.1 : (kind == 1 ? 0.9 : 0.8))));
-    float nearEnd   = (kind == 3) ? 26.0 : (kind == 5 ? 22.0 : (kind == 0 ? 3.2 : (kind == 2 ? 3.0 : (kind == 1 ? 2.2 : 2.0))));
+    float nearStart = (kind == 3) ? 12.0 : (kind == 5 ? 14.0 : (kind == 0 ? 1.2 : (kind == 2 ? 1.1 : (kind == 1 ? 0.9 : 0.8))));
+    float nearEnd   = (kind == 3) ? 26.0 : (kind == 5 ? 28.0 : (kind == 0 ? 3.2 : (kind == 2 ? 3.0 : (kind == 1 ? 2.2 : 2.0))));
     float nearFade  = smoothstep(nearStart, nearEnd, viewZ);
     float fade      = edgeFade * nearFade * uOpacity;
     if (fade <= 1e-4) {
@@ -158,26 +158,26 @@ void main() {
         vec3  side         = cross(axis, viewDir);
         float sideLen      = length(side);
         side               = sideLen > 1e-3 ? side / sideLen : camRight;
-        float heavy        = smoothstep(0.45, 1.0, envRain());
+        float heavy        = smoothstep(0.35, 1.0, envRain());
         float squall       = RainSquallFactor(P, wDir, wSpd, envTime());
-        bool  isSquallDrop = (rainSlot >= 13u);
-        float len          = clamp(speed * uRainStreakScale * mix(1.0, 1.15, heavy), 0.07, 0.46) * uParticleScale;
-        float baseW        = mix(0.0020, 0.0042, seed) * mix(1.0, 1.65, heavy) * uParticleScale;
+        bool  isSquallDrop = (rainSlot >= 12u);
+        float len          = clamp(speed * uRainStreakScale * mix(1.10, 1.45, heavy), 0.11, 0.62) * uParticleScale;
+        float baseW        = mix(0.0028, 0.0056, seed) * mix(1.0, 1.60, heavy) * uParticleScale;
         float sheetMod;
         if (isSquallDrop) {
             baseW   *= 1.35;
-            len      = min(len * 1.18, 0.10 * viewZ);
-            sheetMod = 0.03 + 1.55 * squall * squall;
+            len      = min(len * 1.18, 0.13 * viewZ);
+            sheetMod = 0.05 + 1.80 * squall * squall;
         } else {
-            len      = min(len, 0.09 * viewZ);
-            sheetMod = mix(0.55, 1.20, squall);
+            len      = min(len, 0.11 * viewZ);
+            sheetMod = mix(0.65, 1.25, squall);
         }
-        float w       = max(baseW, 0.95 * pixelWorld);
-        float aaFade  = clamp(baseW / w, 0.06, 1.0);
+        float w       = max(baseW, 1.05 * pixelWorld);
+        float aaFade  = clamp(sqrt(baseW / w), 0.24, 1.0);
         rightVec      = side * w;
         upVec         = axis * (0.5 * len);
-        alpha        *= 0.26 * aaFade * mix(0.45, 1.0, seed) * sheetMod * WeatherRainFactor(P)
-                      * clamp(envRain() * 1.15, 0.15, 1.0) * mix(1.0, 1.45, heavy);
+        alpha        *= 0.44 * aaFade * mix(0.55, 1.0, seed) * sheetMod * WeatherRainFactor(P)
+                      * clamp(envRain() * 1.25, 0.20, 1.0) * mix(1.0, 1.40, heavy);
         softRange     = 0.03;
     } else if (kind == 1) {
         float ang   = seed * 6.283185 + envTime() * (0.8 + 2.2 * seed);
@@ -226,22 +226,22 @@ void main() {
         vec2  fRight2 = vec2(fUp2.y, -fUp2.x);
         vec3  cRight  = camRight * fRight2.x + camUp * fRight2.y;
         vec3  cUp     = camRight * fUp2.x    + camUp * fUp2.y;
-        float halfW   = mix(1.8, 3.4, seed) * uParticleScale;
-        float halfH   = mix(3.2, 5.8, seed) * uParticleScale;
-        float heavy   = smoothstep(0.45, 1.0, envRain());
+        float halfW   = mix(3.0, 5.5, seed) * uParticleScale;
+        float halfH   = mix(4.5, 8.0, seed) * uParticleScale;
+        float heavy   = smoothstep(0.35, 1.0, envRain());
         float squall  = RainSquallFactor(P, wDir, wSpd, envTime());
         rightVec      = cRight * halfW;
         upVec         = cUp * halfH;
-        alpha        *= 0.055 * squall * clamp(envRain(), 0.0, 1.0) * mix(0.65, 1.30, heavy) * WeatherRainFactor(P);
+        alpha        *= 0.026 * squall * clamp(envRain(), 0.0, 1.0) * mix(0.65, 1.30, heavy) * WeatherRainFactor(P);
         softRange     = 3.0;
     } else {
         splashProgress = clamp(1.0 - splashTimer / 0.23, 0.0, 1.0);
-        float r        = mix(0.05, 0.28, splashProgress) * uParticleScale;
+        float r        = mix(0.03, 0.16, splashProgress) * uParticleScale;
         rightVec       = camRight * r;
         upVec          = vec3(0.0, 1.0, 0.0) * (r * 0.75);
         P.y           += r * 0.35;
         float fadeOut  = (1.0 - splashProgress);
-        alpha         *= 0.58 * fadeOut * fadeOut * clamp(envRain(), 0.2, 1.0);
+        alpha         *= 0.26 * fadeOut * fadeOut * clamp(envRain(), 0.2, 1.0);
         softRange      = 0.04;
     }
 
@@ -275,9 +275,9 @@ void main() {
     if (kind == 0 || kind == 4) {
         albedo        = vec3(0.90, 0.94, 1.00);
         hgG           = 0.68;
-        diffuseWeight = 0.18 / PI;
-        forwardBoost  = 3.8;
-        skyBoost      = 1.45;
+        diffuseWeight = 0.26 / PI;
+        forwardBoost  = 4.0;
+        skyBoost      = 1.80;
     } else if (kind == 5) {
         albedo        = vec3(0.84, 0.88, 0.94);
         hgG           = 0.45;

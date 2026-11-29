@@ -112,18 +112,51 @@ vec4 GodRaysAt(vec2 uv, float centerDepth) {
 }
 
 void main() {
-    vec3 hdr = texture(uSceneColor, vUv).rgb;
+    vec4 sc = texture(uSceneColor, vUv);
+    vec3 hdr = sc.rgb;
     if (uDataView) {
         oColor = vec4(LinearToSrgb(hdr), 1.0);
         return;
     }
+    float Tpart      = clamp(sc.a, 0.0, 1.0);
     float sceneDepth = textureLod(uSceneDepth, vUv, 0.0).r;
     bool  skyPixel   = envIsSky(sceneDepth);
     vec4  gr         = uGodRaysAvailable ? GodRaysAt(vUv, sceneDepth) : vec4(0.0, 0.0, 0.0, 1.0);
-    if (skyPixel) hdr *= gr.a;  // rayons crépusculaires dans la brume (sky-view seule, avant les nuages)
-    if (uCloudsAvailable && !GeometryInFrontOfClouds(vUv, sceneDepth)) {
-        vec4 cl = textureLod(uCloudsTex, vUv, 0.0);
-        hdr = hdr * cl.a + cl.rgb;
+    float sigmaW     = WeatherFogSigma();
+    bool  drawClouds = uCloudsAvailable && !GeometryInFrontOfClouds(vUv, sceneDepth);
+
+    if (skyPixel && (drawClouds || sigmaW > 1e-6)) {
+        vec3 dir  = envViewRayWorld(vUv);
+        vec3 part = vec3(0.0);
+        vec3 bg   = hdr;
+        if (Tpart < 0.999) {
+            vec3 skyEst = SkyLuminance(dir);
+            part = max(hdr - Tpart * skyEst, vec3(0.0));
+            bg   = skyEst;
+        }
+        bg *= gr.a;  // rayons crépusculaires dans la brume (sky-view seule, avant les nuages)
+        if (drawClouds) {
+            vec4 cl = textureLod(uCloudsTex, vUv, 0.0);
+            bg = bg * cl.a + cl.rgb;
+        }
+        if (sigmaW > 1e-6) {
+            float sinElev = max(dir.y, 0.0);
+            float distSky = WeatherFogSkyDistance(dir);
+            const float kW = 0.0008;
+            float kdW    = kW * sinElev * distSky;
+            float shapeW = abs(kdW) > 1e-4 ? (1.0 - exp(-kdW)) / kdW : 1.0;
+            float tauW   = sigmaW * exp(clamp(-kW * max(envCameraPosition().y, 0.0), -80.0, 80.0)) * distSky * shapeW;
+            float fogSky = 1.0 - exp(-max(tauW, 0.0));
+            float sunAtten;
+            bg = mix(bg, WeatherFogAmbient(SkyAverage(), sunAtten), fogSky);
+        }
+        hdr = part + Tpart * bg;
+    } else {
+        if (skyPixel) hdr *= gr.a;
+        if (drawClouds) {
+            vec4 cl = textureLod(uCloudsTex, vUv, 0.0);
+            hdr = hdr * cl.a + cl.rgb;
+        }
     }
     hdr += gr.rgb;  // soleil diffusé par le brouillard, ombré par les nuages et le relief (géométrie)
     if (uMoonlightShift) hdr = MoonlightShift(hdr);

@@ -8,6 +8,8 @@
 #ifndef ENV_SKY_LIGHTING_GLSL
 #define ENV_SKY_LIGHTING_GLSL
 
+#include "render/color_utils.glsl"
+
 layout(binding = TEX_AtmoTransmittance) uniform sampler2D uTransmittanceLUT;
 layout(binding = TEX_AtmoSkyView)       uniform sampler2D uSkyViewLUT;
 
@@ -66,5 +68,53 @@ float MoonAngularRadius() { return uEnv.moonParams.y; }
 // Éclairements au sommet de l'atmosphère (lux). Clair de lune : teinte bleu-argenté (luminance conservée).
 vec3 SunIlluminanceTOA()  { return uEnv.sunColorAngular.rgb * uEnv.sunDirIlluminance.w; }
 vec3 MoonIlluminanceTOA() { return MOONLIGHT_TINT * uEnv.moonParams.x; }
+
+float PhaseHenyeyGreenstein(float cosTheta, float g) {
+    float g2 = g * g;
+    return (1.0 - g2) / (4.0 * PI * pow(max(1e-4, 1.0 + g2 - 2.0 * g * cosTheta), 1.5));
+}
+
+// Extinction volumétrique de précipitation / tempête (1/m), présente jusqu'au plafond nuageux (~1250 m).
+float WeatherFogSigma() {
+    float r = clamp(envRain(),      0.0, 1.0);
+    float s = clamp(envSnow(),      0.0, 1.0);
+    float d = clamp(envSandstorm(), 0.0, 1.0);
+    return r * r * 0.0042 + s * s * 0.0038 + d * d * 0.0052;
+}
+
+// Teinte ambiante de la brume météo et atténuation du lobe solaire direct (partagé sol / eau / ciel).
+vec3 WeatherFogAmbient(vec3 amb, out float sunAtten) {
+    sunAtten = 1.0;
+    float lum = Luminance(amb);
+    float rainFog = clamp(envRain(), 0.0, 1.0);
+    if (rainFog > 0.001) {
+        vec3 rainTint = vec3(lum) * vec3(0.92, 0.95, 1.02);
+        amb       = mix(amb, rainTint, rainFog * 0.65);
+        sunAtten *= (1.0 - 0.80 * rainFog);
+    }
+    float snowFog = clamp(envSnow(), 0.0, 1.0);
+    if (snowFog > 0.001) {
+        vec3 snowTint = vec3(lum) * vec3(0.99, 1.00, 1.02);
+        amb       = mix(amb, snowTint, snowFog * 0.60);
+        sunAtten *= (1.0 - 0.55 * snowFog);
+    }
+    float sandFog = clamp(envSandstorm(), 0.0, 1.0);
+    if (sandFog > 0.001) {
+        vec3 sandTint = vec3(lum) * vec3(1.24, 0.92, 0.56);
+        amb       = mix(amb, sandTint, sandFog * 0.78);
+        sunAtten *= (1.0 - 0.65 * sandFog);
+    }
+    return amb;
+}
+
+vec3 WeatherFogSunTint() {
+    float sandFog = clamp(envSandstorm(), 0.0, 1.0);
+    return mix(vec3(1.0), vec3(1.14, 0.90, 0.62), sandFog * 0.70);
+}
+
+// Distance effective de traversée de la brume météo pour un rayon de ciel (plafond ~220 m au-dessus).
+float WeatherFogSkyDistance(vec3 dir) {
+    return min(220.0 / max(dir.y, 0.04), 4000.0);
+}
 
 #endif  // ENV_SKY_LIGHTING_GLSL

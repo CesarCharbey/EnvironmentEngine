@@ -87,8 +87,9 @@ public:
         const float sum  = std::min(1.0f, rain + snow + sand);
 
         if (!enabled_ || peak <= 0.005f) {
-            activeCount_ = 0u;
-            wasActive_   = false;
+            activeCount_     = 0u;
+            prevActiveCount_ = 0u;
+            wasActive_       = false;
             return;
         }
         const float densityFactor = peak * 0.85f + sum * 0.15f;
@@ -110,7 +111,9 @@ public:
         bb.BindTexture(env::bb::WorldFocusHeightNormal, env::bind::tex::HeightNormal);
 
         const gpu::ShaderProgram& sim = *simProg_;
+        const std::uint32_t prevActive = needsReset_ ? 0u : prevActiveCount_;
         sim.Set("uActiveCount",      activeCount_);
+        sim.Set("uPrevActiveCount",  prevActive);
         sim.Set("uDt",               ctx.time.dt);
         sim.Set("uReset",            needsReset_);
         sim.Set("uOriginShift",      originShift_);
@@ -122,7 +125,8 @@ public:
         sim.Set("uAltitudeSnow",     altitudeSnow_);
         sim.Dispatch((activeCount_ + 255u) / 256u, 1u, 1u);
         glMemoryBarrier(GL_SHADER_STORAGE_BARRIER_BIT);
-        needsReset_ = false;
+        prevActiveCount_ = activeCount_;
+        needsReset_      = false;
 
         // --- 2. Rendu HDR pré-multiplié dans scene.color ---
         BindSurfaceLightingResources(bb);
@@ -148,7 +152,8 @@ public:
         draw.Use();
 
         glEnable(GL_BLEND);
-        glBlendFunc(GL_ONE, GL_ONE_MINUS_SRC_ALPHA);
+        // Stocke T_part dans scene.color.a pour composer les nuages derrière les particules dans tonemap.frag.
+        glBlendFuncSeparate(GL_ONE, GL_ONE_MINUS_SRC_ALPHA, GL_ZERO, GL_ONE_MINUS_SRC_ALPHA);
         glDisable(GL_DEPTH_TEST);
         glDepthMask(GL_FALSE);
         glDisable(GL_CULL_FACE);
@@ -207,8 +212,9 @@ private:
     glm::vec2     originShift_{0.0f};
     bool          hasPrevCam_  = false;
     bool          wasActive_   = false;
-    bool          needsReset_  = true;
-    std::uint32_t activeCount_ = 0u;
+    bool          needsReset_      = true;
+    std::uint32_t activeCount_     = 0u;
+    std::uint32_t prevActiveCount_ = 0u;
 
     // Paramètres (OnGui)
     bool      enabled_         = true;

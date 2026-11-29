@@ -188,7 +188,7 @@ public:
             surfaceWetness_ = std::max(0.0f, surfaceWetness_ - dryRate * (puddlePhase ? 0.5f : 1.5f) * dt);
         }
 
-        const float effectiveCoverage = std::max(cloudCoverage_, std::max(rain_, snow_) * 0.85f);
+        const float effectiveCoverage = std::max(cloudCoverage_, std::max(rain_, snow_) * 0.95f);
 
         // Écriture dans ctx.environment
         const glm::vec3 sunDir  = AzimuthElevationToDir(sunAzimuth_,  sunElevation_);
@@ -212,13 +212,8 @@ public:
         ubo.windDirSpeed      = glm::vec4(windDirXZ.x, windDirXZ.y, windSpeed_, windTurbulence_);
         // Layout exact de WorldContracts.hpp : x = fréquence rafales, y = force rafales, zw = 0
         ubo.windGust          = glm::vec4(gustFrequency_, gustStrength_, 0.0f, 0.0f);
-        const float effectiveFog = fogDensity_
-                                 + rain_ * rain_ * 0.0038f
-                                 + snow_ * snow_ * 0.0009f
-                                 + sandstorm_ * sandstorm_ * 0.0036f;
-
         ubo.weather           = glm::vec4(rain_, snow_, sandstorm_, humidity_);
-        ubo.weatherExtra      = glm::vec4(effectiveCoverage, cloudDensity_, effectiveFog, surfaceWetness_);
+        ubo.weatherExtra      = glm::vec4(effectiveCoverage, cloudDensity_, fogDensity_, surfaceWetness_);
     }
 
     void Render(EngineContext& ctx) override {
