@@ -187,7 +187,7 @@ public:
         ImGui::SliderInt("Budget max particules", &particleCount_, 5000, static_cast<int>(kMaxParticles));
         ImGui::DragFloat3("Boite proche (m)", &boxNear_.x, 0.5f, 10.0f, 80.0f, "%.1f m");
         ImGui::DragFloat3("Boite lointaine (m)", &boxFar_.x, 1.0f, 30.0f, 160.0f, "%.1f m");
-        ImGui::SliderFloat("Motion blur pluie", &rainStreakScale_, 0.01f, 0.10f, "%.3f s");
+        ImGui::SliderFloat("Motion blur pluie", &rainStreakScale_, 0.005f, 0.06f, "%.3f s");
         ImGui::SliderFloat("Echelle particules", &particleScale_, 0.3f, 3.0f);
         ImGui::SliderFloat("Opacite", &opacity_, 0.1f, 2.5f);
         ImGui::Checkbox("Micro-splashes (pluie)", &splashesEnabled_);
@@ -215,7 +215,7 @@ private:
     int       particleCount_   = 120000;
     glm::vec3 boxNear_{34.0f, 24.0f, 34.0f};
     glm::vec3 boxFar_{86.0f, 44.0f, 86.0f};
-    float     rainStreakScale_ = 0.055f;
+    float     rainStreakScale_ = 0.018f;
     float     particleScale_   = 1.0f;
     float     opacity_         = 1.0f;
     bool      splashesEnabled_ = true;

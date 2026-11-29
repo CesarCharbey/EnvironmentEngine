@@ -14,6 +14,7 @@ in VS_OUT {
     float      linearDepth;
     float      softRange;
     float      splashProgress;
+    float      seed;
     flat int   kind;
 } fsIn;
 
@@ -36,10 +37,10 @@ void main() {
     float mask = 0.0;
 
     if (fsIn.kind == 0) {
-        // Pluie : trait effilé avec tête légèrement plus lumineuse.
-        float core = exp(-uv.x * uv.x * 4.5);
-        float endFade = smoothstep(1.0, 0.25, abs(uv.y));
-        float tail = mix(0.35, 1.0, uv.y * 0.5 + 0.5);
+        // Pluie : filament fin et discret avec tête légèrement plus lumineuse.
+        float core = exp(-uv.x * uv.x * 8.5);
+        float endFade = smoothstep(1.0, 0.20, abs(uv.y));
+        float tail = mix(0.30, 1.0, uv.y * 0.5 + 0.5);
         mask = core * endFade * tail;
     } else if (fsIn.kind == 1) {
         // Neige : flocon doux avec léger relief cristallin 6 branches.
@@ -50,12 +51,15 @@ void main() {
         mask = smoothstep(1.0, 0.12, r / crystal);
     } else if (fsIn.kind == 2) {
         // Grain de sable : petite strie portée par le vent.
-        mask = exp(-uv.x * uv.x * 4.0) * smoothstep(1.0, 0.10, abs(uv.y));
+        mask = exp(-uv.x * uv.x * 5.0) * smoothstep(1.0, 0.10, abs(uv.y));
     } else if (fsIn.kind == 3) {
-        // Volute de sable : bouffée atmosphérique très douce.
-        if (r2 > 1.0) discard;
-        float r = sqrt(r2);
-        mask = exp(-r2 * 2.8) * smoothstep(1.0, 0.35, r);
+        // Voile de sable filamenteux étiré horizontalement (aucun contour circulaire).
+        vec2  p      = uv * vec2(2.2, 5.5) + vec2(fsIn.seed * 17.3, fsIn.seed * 31.7);
+        float w1     = 0.5 + 0.5 * sin(p.x + cos(p.y * 1.4));
+        float w2     = 0.5 + 0.5 * cos(p.x * 2.1 - sin(p.y * 2.3));
+        float wisps  = mix(0.45, 1.15, 0.65 * w1 + 0.35 * w2);
+        float boxFade = smoothstep(1.0, 0.25, abs(uv.x)) * smoothstep(1.0, 0.25, abs(uv.y));
+        mask = exp(-uv.x * uv.x * 2.4 - uv.y * uv.y * 3.8) * boxFade * wisps;
     } else {
         // Micro-splash : couronne / gerbe qui s'ouvre vers le haut.
         if (uv.y < -0.5) discard;
