@@ -214,10 +214,10 @@ private:
         }
     }
 
-    int  viewRadiusChunks_     = 8;
-    int  unloadRadiusChunks_   = 10;
-    int  maxRequestsPerFrame_  = 4;
-    int  maxEvictionsPerFrame_ = 8;
+    int  viewRadiusChunks_     = 32;
+    int  unloadRadiusChunks_   = 34;
+    int  maxRequestsPerFrame_  = 14;
+    int  maxEvictionsPerFrame_ = 18;
     bool freezeStreaming_      = false;
     int pendingSlotsNeeded_ = 0;
 
