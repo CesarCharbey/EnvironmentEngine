@@ -214,8 +214,8 @@ private:
         }
     }
 
-    int  viewRadiusChunks_     = 32;
-    int  unloadRadiusChunks_   = 34;
+    int  viewRadiusChunks_     = 16;
+    int  unloadRadiusChunks_   = 18;
     int  maxRequestsPerFrame_  = 14;
     int  maxEvictionsPerFrame_ = 18;
     bool freezeStreaming_      = false;

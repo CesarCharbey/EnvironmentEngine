@@ -1,0 +1,83 @@
+#pragma once
+// =============================================================================
+//  src/world_engine/WorldGenParams.hpp                                  [DEV 1]
+//  Paramètres de génération du monde, miroir std140 UBO_BiomeHydroParams et
+//  structures du graphe hydrologique macro.
+// =============================================================================
+#include <cstdint>
+#include <glm/glm.hpp>
+
+namespace env::world {
+
+struct alignas(16) MacroNode {
+    glm::vec2 position{0.0f};
+    float     altitude  = 0.0f;
+    float     waterFlow = 0.0f;
+};
+
+struct alignas(16) MacroEdge {
+    glm::vec2 p0{0.0f};  ///< amont
+    glm::vec2 p1{0.0f};  ///< aval
+    float     h0 = 0.0f; ///< altitude amont
+    float     h1 = 0.0f; ///< altitude aval
+    float     w0 = 0.0f; ///< demi-largeur amont (0 à la source)
+    float     w1 = 0.0f; ///< demi-largeur aval
+};
+
+struct WorldGenParams {
+    // Niveaux d'eau (écrits dans GlobalEnvironmentUBO)
+    float oceanLevel = 0.0f;
+    float swampLevel = 2.0f;
+    int   seed       = 1337;
+
+    // Échelles macro & relief
+    float continentScale  = 4000.0f;
+    float mountainScale   = 500.0f;
+    float heightAmplitude = 600.0f;
+    int   octaves         = 10;
+    float lacunarity      = 2.05f;
+    float gain            = 0.5f;
+    float domainWarp      = 260.0f;
+
+    // Hydrologie
+    float riverWidthMin       = 4.0f;
+    float riverWidthMax       = 42.0f;
+    float riverDepth          = 7.0f;
+    float bankWidth           = 38.0f;
+    float marshSlopeThreshold = 0.04f;
+
+    // Climat & seuils d'altitude
+    float moistureScale      = 4500.0f;
+    float beachMaxHeight     = 8.0f;
+    float highMountainHeight = 1150.0f;
+
+    // Graphe hydrologique macro
+    float macroCellSize   = 768.0f;
+    float minRiverFlow    = 6.0f;
+    float meanderStrength = 60.0f;
+
+    // Budget GPU
+    int maxChunksPerFrame = 32;
+};
+
+/// Miroir std140 de BiomeHydroParamsBlock (shaders/world/world_params.glsl), UBO_BiomeHydroParams.
+struct alignas(16) BiomeHydroParamsUbo {
+    glm::vec4  scales0{0.0f};
+    glm::vec4  fbmParams{0.0f};
+    glm::vec4  levels0{0.0f};
+    glm::vec4  hydro0{0.0f};
+    glm::ivec4 counts0{0};
+};
+static_assert(sizeof(BiomeHydroParamsUbo) == 5 * 16, "BiomeHydroParamsUbo: layout std140");
+
+inline BiomeHydroParamsUbo BuildBiomeHydroParamsUbo(const WorldGenParams& p, int macroEdgeCount) noexcept {
+    BiomeHydroParamsUbo u;
+    u.scales0   = {p.continentScale, p.mountainScale, p.heightAmplitude, p.domainWarp};
+    u.fbmParams = {p.lacunarity, p.gain, p.moistureScale, p.meanderStrength};
+    u.levels0   = {p.oceanLevel, p.swampLevel, p.beachMaxHeight, p.highMountainHeight};
+    u.hydro0    = {p.riverWidthMax * 0.5f, p.riverDepth, p.bankWidth, p.marshSlopeThreshold};
+    u.counts0   = {p.octaves, p.seed, macroEdgeCount, 0};
+    return u;
+}
+
+}  // namespace env::world

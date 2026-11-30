@@ -1,0 +1,78 @@
+// shaders/world/world_params.glsl                                      [DEV 1]
+// Constantes, structures, UBO et SSBO partagés par les shaders de génération du monde.
+#ifndef ENV_WORLD_PARAMS_GLSL
+#define ENV_WORLD_PARAMS_GLSL
+
+const int B_OCEAN        = 0;
+const int B_BEACH        = 1;
+const int B_DESERT       = 2;
+const int B_PLAINS       = 3;
+const int B_FOREST       = 4;
+const int B_JUNGLE       = 5;
+const int B_SWAMP        = 6;
+const int B_HIGHMOUNTAIN = 7;
+
+struct MacroEdge {
+    vec2  p0;
+    vec2  p1;
+    float h0;
+    float h1;
+    float w0;
+    float w1;
+};
+
+layout(std430, binding = SSBO_HydroGraphEdges) readonly buffer HydroEdgesSSBO {
+    MacroEdge uMacroEdges[];
+};
+
+layout(std140, binding = UBO_BiomeHydroParams) uniform BiomeHydroParamsBlock {
+    vec4  scales0;    // x=continentScale, y=mountainScale, z=heightAmplitude, w=domainWarp
+    vec4  fbmParams;  // x=lacunarity, y=gain, z=moistureScale, w=meanderStrength
+    vec4  levels0;    // x=oceanLevel, y=swampLevel, z=beachMaxHeight, w=highMountainHeight
+    vec4  hydro0;     // x=riverHalfWidth, y=riverDepth, z=bankWidth, w=marshSlopeThreshold
+    ivec4 counts0;    // x=octaves, y=seed, z=macroEdgeCount, w=0
+} uWorld;
+
+#define uContinentScale      (uWorld.scales0.x)
+#define uMountainScale       (uWorld.scales0.y)
+#define uHeightAmplitude     (uWorld.scales0.z)
+#define uDomainWarp          (uWorld.scales0.w)
+#define uLacunarity          (uWorld.fbmParams.x)
+#define uGain                (uWorld.fbmParams.y)
+#define uMoistureScale       (uWorld.fbmParams.z)
+#define uMeanderStrength     (uWorld.fbmParams.w)
+#define uOceanLevel          (uWorld.levels0.x)
+#define uSwampLevel          (uWorld.levels0.y)
+#define uBeachMaxHeight      (uWorld.levels0.z)
+#define uHighMountainHeight  (uWorld.levels0.w)
+#define uRiverHalfWidth      (uWorld.hydro0.x)
+#define uRiverDepth          (uWorld.hydro0.y)
+#define uBankWidth           (uWorld.hydro0.z)
+#define uMarshSlopeThreshold (uWorld.hydro0.w)
+#define uOctaves             (uWorld.counts0.x)
+#define uSeed                (uWorld.counts0.y)
+#define uMacroEdgeCount      (uWorld.counts0.z)
+
+struct ClimateData {
+    float continentalness;
+    float moisture;
+    float temp;
+    float tectonic;       // < 0.42 : Plateaux | milieu : Basses terres | > 0.58 : Alpes
+    float beachAllow;     // 0 : falaise côtière, 1 : plage douce
+    float swamp;          // Masque de cuvette humide côtière
+    float desert;
+    float plains;
+    float forest;
+    float jungle;
+    float plateauMask;    // Masque additif des massifs de plateaux
+    float alpineMask;     // Masque additif des chaînes alpines
+};
+
+uniform ivec2 uChunkCoord;
+
+vec2 texelToWorld(ivec2 texel) {
+    float texelSize = CHUNK_SIZE_METERS / float(CHUNK_TEX_RESOLUTION);
+    return vec2(uChunkCoord) * CHUNK_SIZE_METERS + (vec2(texel) + 0.5) * texelSize;
+}
+
+#endif  // ENV_WORLD_PARAMS_GLSL
