@@ -1,0 +1,124 @@
+#version 460 core
+//  shaders/render/rain_shafts.comp                                     [DEV 2]
+//  Rideaux de pluie volumétriques lointains en demi-résolution : relient la base
+//  des nuages (uCloudBottom) au relief/océan sous les cellules précipitantes de
+//  clouds.weatherMap, éclairés par le ciel, le soleil et les éclairs d'orage.
+#include "common/global_ubo.glsl"
+#include "render/atmo_common.glsl"
+#include "render/sky_lighting.glsl"
+#include "render/voxel_common.glsl"
+#include "render/surface_lighting.glsl"
+
+layout(local_size_x = 8, local_size_y = 8, local_size_z = 1) in;
+
+layout(rgba16f, binding = IMG_VolumetricOut) writeonly uniform image2D uRainShaftsOut;
+layout(binding = TEX_SceneDepth)      uniform sampler2D uSceneDepth;
+layout(binding = TEX_CloudWeatherMap) uniform sampler2D uWeatherMap;
+
+uniform vec2  uWeatherOriginRel;
+uniform float uWeatherExtent;
+uniform float uCloudBottom;
+uniform float uStrength;
+uniform float uMaxDistance;
+uniform vec3  uLightningPos;
+uniform float uLightningIntensity;
+
+float ShaftJitter(vec2 pixel) {
+    return fract(52.9829189 * fract(dot(pixel, vec2(0.06711056, 0.00583715))));
+}
+
+void main() {
+    ivec2 id   = ivec2(gl_GlobalInvocationID.xy);
+    ivec2 size = imageSize(uRainShaftsOut);
+    if (any(greaterThanEqual(id, size))) return;
+
+    vec2 uv  = (vec2(id) + 0.5) / vec2(size);
+    vec3 cam = envCameraPosition();
+    vec3 dir = envViewRayWorld(uv);
+
+    if (cam.y > uCloudBottom + 150.0 && dir.y >= 0.0) {
+        imageStore(uRainShaftsOut, id, vec4(0.0, 0.0, 0.0, 1.0));
+        return;
+    }
+
+    float d        = textureLod(uSceneDepth, uv, 0.0).r;
+    float geomDist = envIsSky(d) ? 1.0e30 : length(envWorldPosFromDepth(uv, d) - cam);
+
+    float tMin = 220.0;
+    float tMax = min(geomDist, uMaxDistance);
+    if (cam.y < uCloudBottom + 120.0 && dir.y > 1e-4) {
+        tMax = min(tMax, (uCloudBottom + 120.0 - cam.y) / dir.y);
+    }
+    if (tMax <= tMin + 10.0) {
+        imageStore(uRainShaftsOut, id, vec4(0.0, 0.0, 0.0, 1.0));
+        return;
+    }
+
+    const int kSteps = 16;
+    float frame  = float(uEnv.frameInfo.x % 64u);
+    float jitter = ShaftJitter(vec2(id) + 5.588238 * frame);
+    float dt     = (tMax - tMin) / float(kSteps);
+
+    vec3  skyAmb = SkyAverage();
+    vec3  sunDir = normalize(envSunDirection());
+    vec3  moonDir = normalize(envMoonDirection());
+    bool  sunUp  = sunDir.y > -0.02;
+    vec3  L      = sunUp ? sunDir : moonDir;
+    vec3  E0     = sunUp ? (SunIlluminanceTOA() * uSunScale) : (MoonIlluminanceTOA() * uMoonScale);
+    float angR   = sunUp ? SunAngularRadius() : MoonAngularRadius();
+    float phase  = PhaseHenyeyGreenstein(dot(dir, L), 0.55);
+
+    vec2  wDir   = length(envWindDirection()) > 1e-4 ? normalize(envWindDirection()) : vec2(1.0, 0.0);
+    vec2  perpXZ = vec2(-wDir.y, wDir.x);
+    float wSpd   = envWindSpeed();
+    float seaMin = envOceanLevel() - 10.0;
+
+    float ambLum = Luminance(skyAmb);
+    float sunRef = max(sunDir.y, 0.0) * uEnv.sunDirIlluminance.w * uSunScale / PI;
+    float refLum = max(ambLum, max(0.18 * sunRef, 0.02));
+
+    vec3  Lsum = vec3(0.0);
+    float T    = 1.0;
+
+    for (int i = 0; i < kSteps; ++i) {
+        if (T < 0.02) break;
+        float t = tMin + (float(i) + jitter) * dt;
+        vec3  p = cam + dir * t;
+        if (p.y > uCloudBottom + 120.0 || p.y < seaMin) continue;
+
+        vec2 wUv = (p.xz - uWeatherOriginRel) / max(uWeatherExtent, 1.0) + 0.5;
+        if (any(lessThan(wUv, vec2(0.0))) || any(greaterThan(wUv, vec2(1.0)))) continue;
+
+        float precip = textureLod(uWeatherMap, wUv, 0.0).g;
+        if (precip <= 0.20) continue;
+
+        float fallT   = max(uCloudBottom - p.y, 0.0) / 14.0;
+        vec2  driftXZ = p.xz - wDir * (wSpd * fallT * 0.15 + envTime() * max(wSpd, 4.0) * 0.4);
+        float colWave = 0.5 + 0.5 * sin(dot(driftXZ, perpXZ) * 0.011 + 1.1 * sin(dot(driftXZ, wDir) * 0.006));
+        float fallWav = 0.5 + 0.5 * sin(p.y * 0.035 + envTime() * 11.0 + dot(driftXZ, wDir) * 0.015);
+        float streaks = 0.68 + 0.22 * colWave + 0.10 * fallWav;
+
+        float nearFade = smoothstep(220.0, 650.0, t);
+        float topFade  = smoothstep(uCloudBottom + 120.0, uCloudBottom - 200.0, p.y);
+        float farFade  = 1.0 - smoothstep(uMaxDistance * 0.72, uMaxDistance, t);
+        float sigma    = uStrength * pow(smoothstep(0.20, 0.92, precip), 1.35) * 0.00055 * streaks * nearFade
+                       * topFade * farFade;
+        if (sigma <= 1e-6) continue;
+
+        vec3 direct = E0 * LightTransmittance(p.y, L, angR) * CloudShadowSample(p, L, false) * phase * 0.35;
+        vec3 lGlow  = vec3(0.0);
+        if (uLightningIntensity > 0.001) {
+            float dL = length(p - uLightningPos);
+            if (dL < 5000.0) {
+                float fl = 1.0 - dL / 5000.0;
+                lGlow    = vec3(0.72, 0.84, 1.0) * (uLightningIntensity * max(refLum * 4.5, 0.4) * fl * fl * fl);
+            }
+        }
+        vec3  S     = sigma * (skyAmb * vec3(0.76, 0.82, 0.90) * 0.55 + direct + lGlow);
+        float Tstep = exp(-sigma * dt);
+        Lsum += T * (S - S * Tstep) / max(sigma, 1e-7);
+        T *= Tstep;
+    }
+
+    imageStore(uRainShaftsOut, id, vec4(min(Lsum, vec3(65000.0)), clamp(T, 0.0, 1.0)));
+}

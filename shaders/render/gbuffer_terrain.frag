@@ -17,8 +17,9 @@ in VS_OUT {
     vec4 clipPrev;
 } fsIn;
 
-layout(binding = TEX_HeightNormal) uniform sampler2D uHeightNormal;
-layout(binding = TEX_BiomeHydro)   uniform sampler2D uBiomeHydro;
+layout(binding = TEX_HeightNormal)    uniform sampler2D uHeightNormal;
+layout(binding = TEX_BiomeHydro)      uniform sampler2D uBiomeHydro;
+layout(binding = TEX_CloudWeatherMap) uniform sampler2D uCloudWeatherMap;
 
 uniform vec3 uChunkOffset;  // coin du chunk relatif à l'origine de rendu (m), partagé avec le vertex shader
 
@@ -31,17 +32,20 @@ void main() {
     // Empreinte d'un pixel au sol (m), calculée avant tout branchement (dérivées).
     float footprint = length(fwidth(fsIn.worldPos.xz));
 
+    float localWet, localRain;
+    EvaluateLocalWetness(uCloudWeatherMap, fsIn.worldPos.xz, localWet, localRain);
+
     vec4 hn = textureLod(uHeightNormal, fsIn.uv, 0.0);
     vec3 N  = normalize(hn.gba);  // par pixel : plus net qu'interpolé
     // Matériau partagé avec la voxélisation VXGI (render/terrain_material.glsl).
-    TerrainMaterial m = EvaluateTerrainMaterial(uBiomeHydro, fsIn.uv, N, fsIn.worldPos.y);
+    TerrainMaterial m = EvaluateTerrainMaterial(uBiomeHydro, fsIn.uv, N, fsIn.worldPos.y, localWet);
 
     // Flaques + impacts de pluie (sans effet, et sans coût, par temps sec).
     WetSurface ws = WetSurface(N, m.roughness, m.wetness, m.albedo);
-    if (uEnv.weatherExtra.w > 0.35) {
+    if (localWet > 0.35) {
         ivec2 chunk = ivec2(round(uChunkOffset.xz / CHUNK_SIZE_METERS)) + uEnv.originChunk.xy;
         ws = ApplyPuddlesAndRipples(ws, uHeightNormal, chunk, fsIn.uv, hn.r, m.biome, m.waterSdf, m.snow,
-                                    footprint);
+                                    footprint, localWet, localRain);
     }
 
     vec2 ndcCurr = fsIn.clipCurr.xy / fsIn.clipCurr.w;

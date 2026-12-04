@@ -74,8 +74,9 @@ struct WetSurface {
 // waterSdf : min(SDF rivière, SDF marais) ; les flaques s'arrêtent avant le lit (rendu par l'eau).
 // snow : couverture neigeuse ; la neige recouvre les flaques.
 WetSurface ApplyPuddlesAndRipples(WetSurface s, sampler2D heightNormal, ivec2 chunk, vec2 chunkUv, float h,
-                                  int biome, float waterSdf, float snow, float footprint) {
-    float waterLevel = smoothstep(0.35, 1.0, clamp(uEnv.weatherExtra.w, 0.0, 1.0));
+                                  int biome, float waterSdf, float snow, float footprint,
+                                  float localWet, float localRain) {
+    float waterLevel = smoothstep(0.35, 1.0, clamp(localWet, 0.0, 1.0));
     float flatness   = smoothstep(0.93, 0.985, s.N.y) * smoothstep(1.0, 3.0, waterSdf) * (1.0 - snow);
     if (waterLevel <= 0.0 || flatness <= 0.0) return s;
 
@@ -105,7 +106,7 @@ WetSurface ApplyPuddlesAndRipples(WetSurface s, sampler2D heightNormal, ivec2 ch
     s.wetness   = max(s.wetness, puddle);
 
     // Ondes de pluie : résolues de près (normale), rugosité équivalente au loin.
-    float rain     = clamp(uEnv.weather.x, 0.0, 1.0);
+    float rain     = clamp(localRain, 0.0, 1.0);
     float resolved = 1.0 - smoothstep(0.015, 0.05, footprint);  // cellule de 25 cm
     float puddleRoughness = 0.02;
     if (rain > 0.0) {

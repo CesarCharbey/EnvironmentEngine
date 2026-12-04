@@ -31,6 +31,8 @@ uniform float uCloudBottom;  // m : base de la couche (rejet du relief situé de
 // Cible et bloom de l'arc d'éclair (liés sur des slots inutilisés par le tonemap).
 layout(binding = TEX_CloudShadow) uniform sampler2D uLightningTex;
 layout(binding = TEX_BlueNoise)   uniform sampler2D uLightningBloom;
+layout(binding = TEX_GBufferAlbedo) uniform sampler2D uRainShafts;
+uniform bool  uRainShaftsAvailable;
 uniform bool  uLightningBoltAvailable;
 uniform vec3  uLightningPos;
 uniform float uLightningIntensity;
@@ -182,6 +184,10 @@ void main() {
             vec4 cl = textureLod(uCloudsTex, vUv, 0.0);
             hdr = hdr * cl.a + cl.rgb;
         }
+    }
+    if (uRainShaftsAvailable) {
+        vec4 rs = textureLod(uRainShafts, vUv, 0.0);
+        hdr = hdr * rs.a + rs.rgb;
     }
     hdr += gr.rgb;  // soleil diffusé par le brouillard, ombré par les nuages et le relief (géométrie)
     if (uLightningBoltAvailable) {

@@ -53,9 +53,10 @@ constexpr float            kFoliageHeightMargin = 15.0f;
 
 /// Miroir std140 de MaterialParamsBlock (shaders/render/material_params.glsl), UBO_MaterialParams.
 struct MaterialParamsUbo {
-    glm::vec4 snowLine{0.0f};  ///< x = premières neiges (m), y = neige maximale (m), z = demi-transition (m)
+    glm::vec4 snowLine{0.0f};          ///< x = premières neiges (m), y = neige maximale (m), z = demi-transition (m)
+    glm::vec4 weatherMapBounds{0.0f};  ///< xy = weatherOriginRel + shift, z = extent, w = 0 off / 1 manuel / 2 autonome
 };
-static_assert(sizeof(MaterialParamsUbo) == 16);
+static_assert(sizeof(MaterialParamsUbo) == 32);
 
 /// Grille de terrain d'un niveau de détail : res x res quads sur [0, kChunkSizeMeters]² + jupes.
 struct TerrainGrid {
@@ -237,10 +238,16 @@ public:
 
         // Paramètres de matériaux, aussi lus par la voxélisation VXGI (stage LightingWater, plus loin dans
         // la frame) : le binding indexé persiste.
-        MaterialParamsUbo material;
-        material.snowLine = glm::vec4(snowLineFirst_, snowLineFull_, snowTransition_, 0.0f);
+        const LightingShared& sh           = SharedLighting();
+        const bool            weatherValid = sh.clouds.valid && ctx.blackboard.IsPublished(env::bb::CloudWeatherMap);
+        const glm::vec2       wShift       = glm::vec2(sh.clouds.originChunk - ctx.renderOriginChunk) * kChunkSizeMeters;
+        MaterialParamsUbo     material;
+        material.snowLine         = glm::vec4(snowLineFirst_, snowLineFull_, snowTransition_, 0.0f);
+        material.weatherMapBounds = glm::vec4(sh.clouds.weatherOriginRel + wShift, sh.clouds.weatherExtent,
+                                              weatherValid ? (sh.weatherField.autonomous ? 2.0f : 1.0f) : 0.0f);
         materialUbo_.UploadObject(material);
         materialUbo_.BindBase(GL_UNIFORM_BUFFER, env::bind::ubo::MaterialParams);
+        if (weatherValid) ctx.blackboard.BindTexture(env::bb::CloudWeatherMap, env::bind::tex::CloudWeatherMap);
 
         // --- Passe terrain ---
         if (drawTerrain_ && terrainProg_->IsValid()) {

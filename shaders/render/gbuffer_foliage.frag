@@ -4,9 +4,12 @@
 #include "common/global_ubo.glsl"
 #include "render/material_params.glsl"
 
+layout(binding = TEX_CloudWeatherMap) uniform sampler2D uCloudWeatherMap;
+
 in VS_OUT {
     vec3 normal;
     float worldY;
+    vec2 worldXZ;
     vec4 clipCurr;
     vec4 clipPrev;
     flat int   archetype;
@@ -32,7 +35,9 @@ void main() {
 
     // Pluie : feuilles et rochers mouillés. Les feuilles (cuticule cireuse) ne boivent pas l'eau : elles
     // foncent peu et deviennent brillantes ; le rocher se comporte comme la roche du terrain.
-    float wet      = smoothstep(0.0, 0.45, clamp(uEnv.weatherExtra.w, 0.0, 1.0));
+    float localWet, localRain;
+    EvaluateLocalWetness(uCloudWeatherMap, fsIn.worldXZ, localWet, localRain);
+    float wet      = smoothstep(0.0, 0.45, clamp(localWet, 0.0, 1.0));
     float porosity = fsIn.archetype == FOLIAGE_ROCK ? 0.25 : 0.15;
     albedo   *= mix(1.0, 0.5, wet * porosity);
     roughness = mix(roughness, fsIn.archetype == FOLIAGE_ROCK ? 0.15 : 0.35, wet);

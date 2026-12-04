@@ -86,6 +86,7 @@ public:
         lightningBloomProg_ = &ctx.shaders.LoadCompute("render.lightning_bloom", "render/lightning_bloom.comp");
         exposureHistProg_   = &ctx.shaders.LoadCompute("render.exposure_histogram", "render/exposure_histogram.comp");
         exposureAdaptProg_  = &ctx.shaders.LoadCompute("render.exposure_adapt", "render/exposure_adapt.comp");
+        rainShaftsProg_     = &ctx.shaders.LoadCompute("render.rain_shafts", "render/rain_shafts.comp");
         cloudUbo_.Create(sizeof(CloudParamsUbo), GL_DYNAMIC_STORAGE_BIT, nullptr, "clouds.paramsUbo");
         surfaceLightingUbo_.Create(sizeof(SurfaceLightingUbo), GL_DYNAMIC_STORAGE_BIT, nullptr,
                                    "godrays.surfaceLightingUbo");
@@ -351,6 +352,15 @@ public:
             godRaysHistoryValid_ = false;
             ctx.blackboard.PublishTexture(env::bb::VolumetricGodRays, godRaysTargets_[godRaysCurrent_], kProducer);
         }
+        if (gs != rainShaftsSize_) {
+            gpu::Texture2D::Desc d;
+            d.width          = gs.x;
+            d.height         = gs.y;
+            d.internalFormat = GL_RGBA16F;
+            d.debugName      = "volumetrics.rainShafts";
+            rainShaftsTarget_.Create(d);
+            rainShaftsSize_ = gs;
+        }
 
         // --- Éclairs nuage-sol : cible pleine résolution + bloom quart de résolution ---
         if (!lightningFbo_.IsValid()) {
@@ -441,6 +451,9 @@ public:
         // --- God rays volumétriques (demi-résolution) ---
         const bool godRays = godRaysActive_ && RenderGodRays(ctx);
 
+        // --- Rideaux de pluie lointains (demi-résolution) ---
+        const bool rainShafts = RenderRainShafts(ctx, clouds);
+
         // --- Éclairs nuage-sol + halo bloom ---
         const bool boltRendered = RenderLightningBolt(ctx);
 
@@ -468,14 +481,16 @@ public:
         p.Set("uCloudsAvailable", clouds);
         p.Set("uCloudBottom",   cloudBottom_);
         p.Set("uGodRaysAvailable", godRays);
+        p.Set("uRainShaftsAvailable", rainShafts);
         p.Set("uLightningBoltAvailable", boltRendered);
         p.Set("uLightningPos",           lightningPosRel_);
         p.Set("uLightningIntensity",     lightningIntensity_);
         p.Set("uLightningHasBolt",       lightningHasBolt_ && lightningIntensity_ > 0.001f);
         ctx.blackboard.BindTexture(env::bb::SceneDepth, env::bind::tex::SceneDepth);
         // Le slot TEX_GodRays porte l'historique des nuages pendant leurs passes ; ici, les god rays.
-        if (godRays) godRaysTargets_[godRaysCurrent_].BindUnit(env::bind::tex::GodRays);
-        if (clouds)  cloudTargets_[current_].BindUnit(env::bind::tex::CloudWeatherMap);
+        if (godRays)    godRaysTargets_[godRaysCurrent_].BindUnit(env::bind::tex::GodRays);
+        if (clouds)     cloudTargets_[current_].BindUnit(env::bind::tex::CloudWeatherMap);
+        if (rainShafts) rainShaftsTarget_.BindUnit(env::bind::tex::GBufferAlbedo);
         if (boltRendered) {
             lightningFbo_.Color(0).BindUnit(env::bind::tex::CloudShadow);
             lightningBloom_[1].BindUnit(env::bind::tex::BlueNoise);
@@ -521,6 +536,7 @@ public:
         cloudTargets_[1].Destroy();
         godRaysTargets_[0].Destroy();
         godRaysTargets_[1].Destroy();
+        rainShaftsTarget_.Destroy();
         lightningFbo_.Destroy();
         lightningBloom_[0].Destroy();
         lightningBloom_[1].Destroy();
@@ -532,7 +548,8 @@ public:
         cloudUbo_.Destroy();
         surfaceLightingUbo_.Destroy();
         tonemapProg_ = noiseProg_ = weatherProg_ = cloudsProg_ = shadowProg_ = reprojectProg_ = godRaysProg_ =
-            lightningBoltProg_ = lightningBloomProg_ = exposureHistProg_ = exposureAdaptProg_ = nullptr;
+            lightningBoltProg_ = lightningBloomProg_ = exposureHistProg_ = exposureAdaptProg_ = rainShaftsProg_ =
+                nullptr;
         // [DEV 2 WORKSPACE] — Spécification fonctionnelle
         // Entrées  : ressources créées par Init.
         // Sorties  : clés clouds.*, volumetrics.godRays et scene.display retirées ; textures et cibles
@@ -617,6 +634,10 @@ public:
         ImGui::EndDisabled();
         ImGui::SliderFloat("Taille des nuages", &cloudSize_, 500.0f, 10000.0f, "%.0f m", ImGuiSliderFlags_Logarithmic);
         ImGui::SetItemTooltip("Cellule des empreintes de nuages dans la carte meteo (Nubis : la carte place les nuages).");
+        ImGui::Checkbox("Rideaux de pluie lointains", &rainShaftsEnabled_);
+        ImGui::BeginDisabled(!rainShaftsEnabled_);
+        ImGui::SliderFloat("Intensite rideaux", &rainShaftsStrength_, 0.1f, 3.0f, "x%.2f");
+        ImGui::EndDisabled();
         if (weatherMap_.IsValid()) {
             ImGui::Image(static_cast<ImTextureID>(static_cast<std::uintptr_t>(weatherMap_.Id())), ImVec2(160, 160));
             ImGui::SetItemTooltip("R couverture, G pluie, B type, A densite (camera au centre).");
@@ -946,6 +967,40 @@ private:
         return true;
     }
 
+    /// Rideaux de pluie volumétriques lointains sous les cellules précipitantes de la carte météo.
+    bool RenderRainShafts(EngineContext& ctx, bool clouds) {
+        const WeatherFieldState& wf = SharedLighting().weatherField;
+        if (!rainShaftsEnabled_ || !clouds || !rainShaftsProg_ || !rainShaftsProg_->IsValid() ||
+            !rainShaftsTarget_.IsValid()) {
+            return false;
+        }
+        if (!wf.autonomous && !localVariation_ && ctx.environment.weather.x <= 0.08f) return false;
+
+        const core::RenderBlackboard& bb = ctx.blackboard;
+        BindSurfaceLightingResources(bb);
+        bb.BindTexture(env::bb::SceneDepth, env::bind::tex::SceneDepth);
+        weatherMap_.BindUnit(env::bind::tex::CloudWeatherMap);
+        surfaceLightingUbo_.UploadObject(BuildSurfaceLightingUbo(ctx.renderOriginChunk));
+        surfaceLightingUbo_.BindBase(GL_UNIFORM_BUFFER, env::bind::ubo::PostParams);
+
+        const LightingShared&     sh = SharedLighting();
+        const gpu::ShaderProgram& p  = *rainShaftsProg_;
+        p.Set("uAtmoAvailable",      sh.atmoAvailable);
+        p.Set("uWeatherOriginRel",   weatherOriginRel_);
+        p.Set("uWeatherExtent",      weatherMapExtent_);
+        p.Set("uCloudBottom",        cloudBottom_);
+        p.Set("uStrength",           rainShaftsStrength_);
+        p.Set("uMaxDistance",        rainShaftsMaxDist_);
+        p.Set("uLightningPos",       lightningPosRel_);
+        p.Set("uLightningIntensity", lightningIntensity_);
+        rainShaftsTarget_.BindImage(env::bind::image::VolumetricOut, GL_WRITE_ONLY);
+        p.Use();
+        glDispatchCompute(static_cast<GLuint>((rainShaftsSize_.x + 7) / 8),
+                          static_cast<GLuint>((rainShaftsSize_.y + 7) / 8), 1u);
+        glMemoryBarrier(GL_TEXTURE_FETCH_BARRIER_BIT);
+        return true;
+    }
+
     /// Pixel raymarché dans chaque bloc à la frame `frame` (matrices de Bayer : les B² positions sont
     /// visitées en B² frames, dans un ordre qui disperse les pixels frais successifs).
     static glm::ivec2 BayerOffset(int block, std::uint64_t frame) {
@@ -1148,9 +1203,12 @@ private:
     gpu::ShaderProgram* lightningBloomProg_ = nullptr;
     gpu::ShaderProgram* exposureHistProg_   = nullptr;
     gpu::ShaderProgram* exposureAdaptProg_  = nullptr;
+    gpu::ShaderProgram* rainShaftsProg_     = nullptr;
     gpu::Texture2D      godRaysTargets_[2];
     int                 godRaysCurrent_      = 0;
     glm::ivec2          godRaysSize_{0};
+    gpu::Texture2D      rainShaftsTarget_;
+    glm::ivec2          rainShaftsSize_{0};
     gpu::Framebuffer    lightningFbo_;
     gpu::Texture2D      lightningBloom_[2];
     glm::ivec2          lightningBloomSize_{0};
@@ -1232,6 +1290,9 @@ private:
     float godRayAnisotropy_ = 0.8f;
     int   godRaySteps_      = 24;
     float godRaySkyShafts_  = 1.0f;
+    bool  rainShaftsEnabled_  = true;
+    float rainShaftsStrength_ = 1.0f;
+    float rainShaftsMaxDist_  = 14000.0f;
     float exposureEv_        = 13.0f;  // EV100 manuel (journée ensoleillée ≈ 15)
     bool  autoExposure_      = true;
     bool  histogramExposure_ = true;

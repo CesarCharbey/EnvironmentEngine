@@ -64,8 +64,8 @@ struct TerrainMaterial {
 
 float TerrainLuminance(vec3 c) { return dot(c, vec3(0.2126, 0.7152, 0.0722)); }
 
-// uv : UV du chunk [0, 1] ; N : normale monde ; worldY : altitude (m), pour les strates de roche.
-TerrainMaterial EvaluateTerrainMaterial(sampler2D biomeHydro, vec2 uv, vec3 N, float worldY) {
+// uv : UV du chunk [0, 1] ; N : normale monde ; worldY : altitude (m) ; surfaceWetness : humidité locale [0, 1].
+TerrainMaterial EvaluateTerrainMaterial(sampler2D biomeHydro, vec2 uv, vec3 N, float worldY, float surfaceWetness) {
     vec4  bh       = textureLod(biomeHydro, uv, 0.0);
     float riverSdf = bh.g;
     float marshSdf = bh.b;
@@ -96,7 +96,7 @@ TerrainMaterial EvaluateTerrainMaterial(sampler2D biomeHydro, vec2 uv, vec3 N, f
     // --- Humidité : berges (capillarité) + pluie. La pluie mouille vite la surface (saturée dès 45 %
     //     de l'humidité météo) ; au-delà, l'eau s'accumule en flaques (terrain_wetness.glsl). ---
     float bankWet = 1.0 - smoothstep(0.0, 4.0, waterSdf);
-    float rainWet = smoothstep(0.0, 0.45, clamp(uEnv.weatherExtra.w, 0.0, 1.0));
+    float rainWet = smoothstep(0.0, 0.45, clamp(surfaceWetness, 0.0, 1.0));
     m.wetness     = max(bankWet, rainWet);
 
     // Réponse PBR (Lagarde 2013) : l'eau remplit les pores -> moins de diffusion vers l'extérieur,
@@ -114,6 +114,10 @@ TerrainMaterial EvaluateTerrainMaterial(sampler2D biomeHydro, vec2 uv, vec3 N, f
     m.roughness = mix(m.roughness, kSnowRoughness, m.snow);
     m.wetness  *= 1.0 - m.snow;
     return m;
+}
+
+TerrainMaterial EvaluateTerrainMaterial(sampler2D biomeHydro, vec2 uv, vec3 N, float worldY) {
+    return EvaluateTerrainMaterial(biomeHydro, uv, N, worldY, clamp(uEnv.weatherExtra.w, 0.0, 1.0));
 }
 
 #endif  // ENV_TERRAIN_MATERIAL_GLSL
