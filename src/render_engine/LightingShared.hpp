@@ -23,6 +23,7 @@
 #include "core/RenderBlackboard.hpp"
 #include "core/gpu/GpuBuffer.hpp"
 #include "core/gpu/ShaderManager.hpp"
+#include "render_engine/WeatherField.hpp"
 
 namespace env::render {
 
@@ -97,6 +98,9 @@ struct LightingShared {
 
     // --- Éclairage dynamique d'orage : écrit par VolumetricGodRaysSystem (Update), lu par surfaces/eau/pluie ---
     LightningState lightning;
+
+    // --- Carte météo spatiale : partagée entre CelestialAtmosphereSystem et VolumetricGodRaysSystem ---
+    WeatherFieldState weatherField;
 
     // --- Réglages d'exposition (panneau de VolumetricGodRaysSystem) ---
     float exposureCompensationEv = 1.0f;

@@ -63,10 +63,6 @@ constexpr GLsizei          kShapeSize      = 128;
 constexpr GLsizei          kDetailSize     = 32;
 constexpr GLsizei          kWeatherSize    = 512;
 constexpr GLsizei          kShadowSize     = 1024;
-constexpr int              kFrontPeriodCells = 128;  ///< période des fronts = 128 cellules de base
-
-/// x mod period dans [0, period), en double (positions absolues d'un monde infini).
-double WrapPositive(double x, double period) { return x - std::floor(x / period) * period; }
 
 float WrappedDelta2D(glm::vec2 a, glm::vec2 b, float period) {
     glm::vec2 d = glm::abs(a - b);
@@ -111,18 +107,23 @@ public:
             displayDirty_ = true;
         }
 
-        // --- Vent : décalage accumulé en double (m) ---
-        windDeltaXZ_ = glm::vec2(0.0f);
+        // --- Champ météo & advection par le vent (synchronisé avec CelestialAtmosphereSystem) ---
+        WeatherFieldState& wf = SharedLighting().weatherField;
+        wf.frontScale         = frontScale_;
+        wf.windInfluence      = windInfluence_;
+        wf.localVariation     = localVariation_;
+        if (wf.generation != lastWeatherFieldGen_) {
+            weatherMapDirty_     = true;
+            shadowMapDirty_      = true;
+            historyValid_        = false;
+            godRaysHistoryValid_ = false;
+            lastWeatherFieldGen_ = wf.generation;
+        }
         const glm::vec2 wind  = glm::vec2(ctx.environment.windDirSpeed);
         const double    speed = static_cast<double>(ctx.environment.windDirSpeed.z) * windInfluence_;
-        if (glm::length(wind) > 1e-4f) {
-            const glm::vec2 d = glm::normalize(wind);
-            const double    dx = d.x * speed * ctx.time.dt;
-            const double    dz = d.y * speed * ctx.time.dt;
-            windDirXZ_ = d;
-            windDeltaXZ_   = glm::vec2(static_cast<float>(dx), static_cast<float>(dz));
-            windOffset_[0] += dx;
-            windOffset_[1] += dz;
+        if (wf.windUpdatedFrame != ctx.time.frameIndex) {
+            AdvanceWeatherWind(wf, wind, ctx.environment.windDirSpeed.z, static_cast<float>(ctx.time.dt),
+                               ctx.time.frameIndex);
         }
 
         // --- Fenêtre glissante de la carte météo, centrée sur la caméra et calée sur un texel ---
@@ -134,24 +135,25 @@ public:
         const double centerX = std::floor(camX / texel + 0.5) * texel;
         const double centerZ = std::floor(camZ / texel + 0.5) * texel;
         weatherOriginRel_ = glm::vec2(static_cast<float>(centerX - originX), static_cast<float>(centerZ - originZ));
-        // Fronts : coordonnées absolues advectées par le vent, modulo la période du bruit.
-        frontPeriod_ = static_cast<double>(frontScale_) * kFrontPeriodCells;
-        weatherCenterMod_ = glm::vec2(static_cast<float>(WrapPositive(centerX - windOffset_[0], frontPeriod_)),
-                                      static_cast<float>(WrapPositive(centerZ - windOffset_[1], frontPeriod_)));
+        // Fronts : coordonnées absolues advectées par le vent + éventuel décalage de phase, modulo la période.
+        frontPeriod_      = WeatherFrontPeriod(wf);
+        weatherCenterMod_ = glm::vec2(
+            static_cast<float>(WrapPositive(centerX - wf.windOffset.x + wf.phaseOffset.x, frontPeriod_)),
+            static_cast<float>(WrapPositive(centerZ - wf.windOffset.y + wf.phaseOffset.y, frontPeriod_)));
         // Bruits 3D : (origine de rendu - vent) modulo leur répétition ; le détail dérive un peu plus vite.
         const double ds = shapeScale_, dd = detailScale_;
-        shapeOffset_  = glm::vec3(static_cast<float>(WrapPositive(originX - windOffset_[0], ds)), 0.0f,
-                                  static_cast<float>(WrapPositive(originZ - windOffset_[1], ds)));
-        detailOffset_ = glm::vec3(static_cast<float>(WrapPositive(originX - 1.3 * windOffset_[0], dd)),
+        shapeOffset_  = glm::vec3(static_cast<float>(WrapPositive(originX - wf.windOffset.x, ds)), 0.0f,
+                                  static_cast<float>(WrapPositive(originZ - wf.windOffset.y, ds)));
+        detailOffset_ = glm::vec3(static_cast<float>(WrapPositive(originX - 1.3 * wf.windOffset.x, dd)),
                                   static_cast<float>(WrapPositive(-0.05 * ctx.time.time * speed, dd)),
-                                  static_cast<float>(WrapPositive(originZ - 1.3 * windOffset_[1], dd)));
+                                  static_cast<float>(WrapPositive(originZ - 1.3 * wf.windOffset.y, dd)));
 
         // Cirrus 2.5D : décalage en double précision modulo la période (vent un peu plus rapide en haute altitude).
         const double dc = cirrusScale_;
-        cirrusOffset_ = glm::vec2(static_cast<float>(WrapPositive(originX - 1.6 * windOffset_[0], dc)),
-                                  static_cast<float>(WrapPositive(originZ - 1.6 * windOffset_[1], dc)));
+        cirrusOffset_ = glm::vec2(static_cast<float>(WrapPositive(originX - 1.6 * wf.windOffset.x, dc)),
+                                  static_cast<float>(WrapPositive(originZ - 1.6 * wf.windOffset.y, dc)));
 
-        // --- Éclairs (intra-nuageux + arcs nuage-sol à pluie max) ---
+        // --- Éclairs (intra-nuageux + arcs nuage-sol ancrés sur les vraies cellules orageuses) ---
         if (hasPrevFrame_ && ctx.renderOriginShifted && lightningTimer_ > 0.0f) {
             const glm::vec2 shift = glm::vec2(lastOriginChunk_ - ctx.renderOriginChunk) * kChunkSizeMeters;
             lightningPosRel_.x    += shift.x;
@@ -164,21 +166,65 @@ public:
         lightningBranchIntensity_ = 0.0f;
         lightningProgress_        = 1.0f;
         if (lightningEnabled_) {
-            const float dt      = static_cast<float>(ctx.time.dt);
-            const float rain    = std::clamp(ctx.environment.weather.x, 0.0f, 1.0f);
-            const float cov     = std::clamp(ctx.environment.weatherExtra.x, 0.0f, 1.0f);
-            const bool  storm   = rain > 0.45f && cov > 0.45f;
-            const bool  maxRain = rain >= 0.85f && cov >= 0.60f;
-            if (storm && !wasStorm_) {
-                lightningCooldown_ = std::min(lightningCooldown_, 1.2f);
-            }
-            wasStorm_ = storm;
+            const float     dt     = static_cast<float>(ctx.time.dt);
+            const float     rain   = std::clamp(ctx.environment.weather.x, 0.0f, 1.0f);
+            const float     cov    = std::clamp(ctx.environment.weatherExtra.x, 0.0f, 1.0f);
+            const float     dens   = std::clamp(ctx.environment.weatherExtra.y, 0.0f, 1.0f);
+            const glm::vec3 camFwd = -glm::vec3(ctx.environment.invView[2]);
+            const float     camYaw = std::atan2(camFwd.z, camFwd.x);
 
             auto NextRand = [&]() {
                 lightningRng_ = lightningRng_ * 1664525u + 1013904223u;
                 return static_cast<float>(lightningRng_ >> 8u) * (1.0f / 16777216.0f);
             };
+
             const bool manualTrigger = triggerCloud_ || triggerBolt_;
+            bool       storm         = rain > 0.45f && cov > 0.45f;
+            bool       maxRain       = rain >= 0.85f && cov >= 0.60f;
+            glm::vec2  targetRelXZ(0.0f);
+            bool       hasTargetXZ = false;
+
+            // Sonde les cellules environnantes (80 % devant la caméra) : en mode autonome, un orage
+            // visible à <= 5,5 km déclenche des éclairs dans sa vraie cellule même si la caméra est au sec.
+            if (!manualTrigger && (wf.autonomous || localVariation_)) {
+                float     maxRawPrecip = 0.0f;
+                float     bestScore    = -1.0f;
+                glm::vec2 bestRelXZ(0.0f);
+                const int kProbes = wf.autonomous ? 16 : 10;
+                for (int k = 0; k < kProbes; ++k) {
+                    const float ang = (NextRand() < 0.80f)
+                                          ? camYaw + (NextRand() - 0.5f) * glm::radians(110.0f)
+                                          : NextRand() * 6.2831853f;
+                    const float d   = 700.0f + NextRand() * 4800.0f;
+                    const glm::vec2 candRel(ctx.environment.cameraPosition.x + std::cos(ang) * d,
+                                            ctx.environment.cameraPosition.z + std::sin(ang) * d);
+                    const glm::dvec2 candAbs(originX + candRel.x, originZ + candRel.y);
+                    const WeatherSample s = SampleWeatherAt(candAbs, wf, cov, dens, rain);
+                    maxRawPrecip          = std::max(maxRawPrecip, s.precip);
+                    const float score     = s.precip + 0.12f * NextRand();
+                    if (score > bestScore) {
+                        bestScore = score;
+                        bestRelXZ = candRel;
+                    }
+                }
+                if (wf.autonomous) {
+                    storm   = maxRawPrecip > 0.45f;
+                    maxRain = maxRawPrecip >= 0.80f;
+                    if (storm) {
+                        targetRelXZ = bestRelXZ;
+                        hasTargetXZ = true;
+                    }
+                } else if (storm && maxRawPrecip > 0.05f) {
+                    targetRelXZ = bestRelXZ;
+                    hasTargetXZ = true;
+                }
+            }
+
+            if (storm && !wasStorm_) {
+                lightningCooldown_ = std::min(lightningCooldown_, 1.2f);
+            }
+            wasStorm_ = storm;
+
             if (lightningTimer_ <= 0.0f) {
                 if (storm) lightningCooldown_ -= dt;
                 if (manualTrigger || (storm && lightningCooldown_ <= 0.0f)) {
@@ -187,19 +233,22 @@ public:
                     triggerCloud_ = false;
                     triggerBolt_  = false;
 
-                    const glm::vec3 camFwd = -glm::vec3(ctx.environment.invView[2]);
-                    const float     camYaw = std::atan2(camFwd.z, camFwd.x);
-                    const float     angle  = (manualTrigger || NextRand() < 0.80f)
-                                               ? camYaw + (NextRand() - 0.5f) * glm::radians(100.0f)
-                                               : NextRand() * 6.2831853f;
                     const float thick = std::max(cloudTop_ - cloudBottom_, 100.0f);
+                    glm::vec2   strikeXZ(0.0f);
+                    if (hasTargetXZ && !manualTrigger) {
+                        strikeXZ = targetRelXZ;
+                    } else {
+                        const float angle = (manualTrigger || NextRand() < 0.80f)
+                                                ? camYaw + (NextRand() - 0.5f) * glm::radians(100.0f)
+                                                : NextRand() * 6.2831853f;
+                        const float dist  = hasBolt ? (650.0f + NextRand() * 2400.0f) : (1200.0f + NextRand() * 3800.0f);
+                        strikeXZ          = glm::vec2(ctx.environment.cameraPosition.x + std::cos(angle) * dist,
+                                                      ctx.environment.cameraPosition.z + std::sin(angle) * dist);
+                    }
 
                     if (hasBolt) {
-                        const float dist     = 650.0f + NextRand() * 2400.0f;
                         const float startAlt = cloudBottom_ + (0.12f + 0.25f * NextRand()) * thick;
-                        lightningPosRel_     = glm::vec3(ctx.environment.cameraPosition.x + std::cos(angle) * dist,
-                                                         startAlt,
-                                                         ctx.environment.cameraPosition.z + std::sin(angle) * dist);
+                        lightningPosRel_     = glm::vec3(strikeXZ.x, startAlt, strikeXZ.y);
                         const float footX    = lightningPosRel_.x + (NextRand() - 0.5f) * 500.0f;
                         const float footZ    = lightningPosRel_.z + (NextRand() - 0.5f) * 500.0f;
                         const float endY     = ctx.environment.waterTime.x - 80.0f;
@@ -209,11 +258,8 @@ public:
                         boltOriginChunk_     = ctx.renderOriginChunk;
                         boltBufferDirty_     = true;
                     } else {
-                        const float dist     = 1200.0f + NextRand() * 3800.0f;
                         const float startAlt = cloudBottom_ + (0.20f + 0.35f * NextRand()) * thick;
-                        lightningPosRel_     = glm::vec3(ctx.environment.cameraPosition.x + std::cos(angle) * dist,
-                                                         startAlt,
-                                                         ctx.environment.cameraPosition.z + std::sin(angle) * dist);
+                        lightningPosRel_     = glm::vec3(strikeXZ.x, startAlt, strikeXZ.y);
                         lightningEndPosRel_  = lightningPosRel_;
                         boltSegmentCount_    = 0;
                     }
@@ -546,10 +592,16 @@ public:
         ImGui::EndDisabled();
 
         ImGui::SeparatorText("Carte meteo (fenetre glissante)");
+        WeatherFieldState& wfGui = SharedLighting().weatherField;
+        if (ImGui::Checkbox("Mode autonome (pilote Celestial)", &wfGui.autonomous)) {
+            ++wfGui.generation;
+        }
         ImGui::SliderFloat("Emprise", &weatherMapExtent_, 10000.0f, 160000.0f, "%.0f m", ImGuiSliderFlags_Logarithmic);
+        ImGui::BeginDisabled(wfGui.autonomous);
         ImGui::Checkbox("Fronts localises", &localVariation_);
         ImGui::SetItemTooltip("Decoche : meteo uniforme (seuls les curseurs Celestial comptent).");
-        ImGui::BeginDisabled(!localVariation_);
+        ImGui::EndDisabled();
+        ImGui::BeginDisabled(!localVariation_ && !wfGui.autonomous);
         ImGui::SliderFloat("Echelle des fronts", &frontScale_, 2000.0f, 60000.0f, "%.0f m", ImGuiSliderFlags_Logarithmic);
         ImGui::EndDisabled();
         ImGui::SliderFloat("Taille des nuages", &cloudSize_, 500.0f, 10000.0f, "%.0f m", ImGuiSliderFlags_Logarithmic);
@@ -627,17 +679,21 @@ private:
         // --- Passe 1 : carte météo glissante (recalculée uniquement si dérive / paramètres / shader changent) ---
         bool weatherUpdated = false;
         {
-            const std::uint32_t wGen = weatherProg_->Generation();
-            const glm::vec3 wEnv(ctx.environment.weatherExtra.x, ctx.environment.weatherExtra.y, ctx.environment.weather.x);
-            const float     wTol = 0.02f * (weatherMapExtent_ / static_cast<float>(kWeatherSize));
-            const bool dirty = weatherMapDirty_ || wGen != lastWeatherGen_ ||
-                               std::abs(weatherMapExtent_ - lastWeatherExtent_) > 1e-2f ||
-                               std::abs(frontScale_ - lastFrontScale_) > 1e-2f ||
-                               std::abs(cloudSize_ - lastCloudSize_) > 1e-2f ||
-                               std::abs(static_cast<float>(frontPeriod_) - lastFrontPeriod_) > 1.0f ||
-                               localVariation_ != lastLocalVariation_ ||
-                               glm::any(glm::greaterThan(glm::abs(wEnv - lastWeatherEnv_), glm::vec3(1e-4f))) ||
-                               WrappedDelta2D(weatherCenterMod_, lastWeatherCenterMod_, static_cast<float>(frontPeriod_)) > wTol;
+            const WeatherFieldState& wf   = SharedLighting().weatherField;
+            const std::uint32_t      wGen = weatherProg_->Generation();
+            const glm::vec3          wEnv =
+                wf.autonomous
+                    ? glm::vec3(wf.autonomousBias, wf.baseDensity, 1.0f)
+                    : glm::vec3(ctx.environment.weatherExtra.x, ctx.environment.weatherExtra.y, ctx.environment.weather.x);
+            const float wTol = 0.02f * (weatherMapExtent_ / static_cast<float>(kWeatherSize));
+            const bool  dirty = weatherMapDirty_ || wGen != lastWeatherGen_ || wf.autonomous != lastAutonomous_ ||
+                                std::abs(weatherMapExtent_ - lastWeatherExtent_) > 1e-2f ||
+                                std::abs(frontScale_ - lastFrontScale_) > 1e-2f ||
+                                std::abs(cloudSize_ - lastCloudSize_) > 1e-2f ||
+                                std::abs(static_cast<float>(frontPeriod_) - lastFrontPeriod_) > 1.0f ||
+                                localVariation_ != lastLocalVariation_ ||
+                                glm::any(glm::greaterThan(glm::abs(wEnv - lastWeatherEnv_), glm::vec3(1e-4f))) ||
+                                WrappedDelta2D(weatherCenterMod_, lastWeatherCenterMod_, static_cast<float>(frontPeriod_)) > wTol;
             if (dirty) {
                 const gpu::ShaderProgram& p = *weatherProg_;
                 p.Set("uCenterMod", weatherCenterMod_);
@@ -645,6 +701,9 @@ private:
                 p.Set("uExtent", weatherMapExtent_);
                 p.Set("uFrontScale", frontScale_);
                 p.Set("uLocalVariation", localVariation_);
+                p.Set("uAutonomous", wf.autonomous);
+                p.Set("uAutonomousBias", wf.autonomousBias);
+                p.Set("uBaseDensity", wf.baseDensity);
                 // Empreintes : nombre entier de cellules sur la période (bruit périodique, sans couture).
                 const int cells = std::max(1, static_cast<int>(std::lround(frontPeriod_ / cloudSize_)));
                 p.Set("uCloudCells", cells);
@@ -655,6 +714,7 @@ private:
 
                 weatherMapDirty_      = false;
                 lastWeatherGen_       = wGen;
+                lastAutonomous_       = wf.autonomous;
                 lastWeatherCenterMod_ = weatherCenterMod_;
                 lastWeatherExtent_    = weatherMapExtent_;
                 lastFrontScale_       = frontScale_;
@@ -846,7 +906,7 @@ private:
         p.Set("uPrevViewProj", prevViewProj_);
         // Origine courante - origine précédente (m) : exacte, différence entière de chunks.
         p.Set("uOriginShift", glm::vec2(ctx.renderOriginChunk - prevOriginChunk_) * kChunkSizeMeters);
-        p.Set("uWindDelta", windDeltaXZ_);
+        p.Set("uWindDelta", SharedLighting().weatherField.windDeltaXZ);
     }
 
     /// Paramètres des nuages de cette frame (uniforms de cloud_density.glsl et cloud_march.glsl).
@@ -863,7 +923,7 @@ private:
         c.detailOffset     = detailOffset_;
         c.weatherOriginRel = weatherOriginRel_;
         c.weatherExtent    = weatherMapExtent_;
-        c.skew             = windDirXZ_ * skew_;
+        c.skew             = SharedLighting().weatherField.windDirXZ * skew_;
         c.extinction       = extinction_;
         c.hgForward        = hgForward_;
         c.hgBackward       = hgBackward_;
@@ -892,7 +952,7 @@ private:
         }
         const std::uint32_t sGen = shadowProg_->Generation();
         const float         sTol = 0.02f * (cloudShadowExtent_ / static_cast<float>(kShadowSize));
-        const glm::vec2     skew = windDirXZ_ * skew_;
+        const glm::vec2     skew = SharedLighting().weatherField.windDirXZ * skew_;
         const bool dirty = shadowMapDirty_ || weatherUpdated || !sh.cloudShadowValid || ctx.renderOriginShifted ||
                            sGen != lastShadowGen_ ||
                            glm::length(shadowOriginRel_ - lastShadowOriginRel_) > 1e-2f ||
@@ -991,6 +1051,8 @@ private:
     float               cloudShadowOpacity_  = 1.0f;
     bool                weatherMapDirty_     = true;
     std::uint32_t       lastWeatherGen_      = 0;
+    std::uint32_t       lastWeatherFieldGen_ = 0;
+    bool                lastAutonomous_      = false;
     glm::vec2           lastWeatherCenterMod_{0.0f};
     float               lastWeatherExtent_   = -1.0f;
     float               lastFrontScale_      = -1.0f;
@@ -1046,7 +1108,6 @@ private:
     glm::vec4           prevWeather_{0.0f};
     CloudParams         cloudParams_;
     bool                noiseReady_ = false;
-    double              windOffset_[2] = {0.0, 0.0};  ///< m, accumulé (double : monde infini)
     double              frontPeriod_   = 1.0;
     glm::vec2           weatherOriginRel_{0.0f};
     glm::vec2           weatherCenterMod_{0.0f};
@@ -1060,8 +1121,6 @@ private:
     float               cloudSize_        = 2500.0f;
     float               curlStrength_     = 0.35f;
     float               skew_             = 500.0f;
-    glm::vec2           windDirXZ_{1.0f, 0.0f};
-    glm::vec2           windDeltaXZ_{0.0f};
 
     // Paramètres (OnGui)
     bool  cloudsEnabled_    = true;

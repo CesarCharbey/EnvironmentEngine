@@ -29,6 +29,7 @@
 #include "core/gpu/ShaderManager.hpp"
 #include "core/gpu/Texture2D.hpp"
 #include "core/gpu/GpuBuffer.hpp"
+#include "render_engine/LightingShared.hpp"
 
 namespace env::render {
 namespace {
@@ -117,6 +118,12 @@ public:
         readEnvFloat("ENV_WEATHER_WIND", 0.0f, 40.0f, windSpeed_);
         readEnvFloat("ENV_SUN_ELEVATION", -89.0f, 89.0f, sunElevation_);
         if (rain_ > 0.0f) surfaceWetness_ = std::max(surfaceWetness_, rain_ * 0.7f);
+        if (const char* a = std::getenv("ENV_WEATHER_AUTONOMOUS")) {
+            if (std::strtof(a, nullptr) > 0.5f && std::getenv("ENV_WEATHER_RAIN") == nullptr &&
+                std::getenv("ENV_WEATHER_SNOW") == nullptr && std::getenv("ENV_WEATHER_SAND") == nullptr) {
+                SharedLighting().weatherField.autonomous = true;
+            }
+        }
     }
 
     void Update(EngineContext& ctx) override {
@@ -175,29 +182,52 @@ public:
             DirToAzimuthElevation(moonDir, moonAzimuth_, moonElevation_);
         }
 
+        // Azimut vent (0 = -Z, 90 = +X) -> vecteur 2D horizontal (X, Z) unitaire
+        const float     windRad = glm::radians(windDirectionDeg_);
+        const glm::vec2 windDirXZ(std::sin(windRad), -std::cos(windRad));
+
+        // Évaluation CPU de la carte météo glissante à la position caméra (sans readback GPU).
+        const glm::dvec2 camAbsXZ(
+            static_cast<double>(ctx.renderOriginChunk.x) * kChunkSizeMeters + ctx.environment.cameraPosition.x,
+            static_cast<double>(ctx.renderOriginChunk.y) * kChunkSizeMeters + ctx.environment.cameraPosition.z);
+        lastCamAbsXZ_ = camAbsXZ;
+        const glm::vec2 fwdXZ(-ctx.environment.invView[2].x, -ctx.environment.invView[2].z);
+        if (glm::dot(fwdXZ, fwdXZ) > 1e-6f) lastCamFwdXZ_ = glm::normalize(fwdXZ);
+
+        WeatherFieldState& wf = SharedLighting().weatherField;
+        AdvanceWeatherWind(wf, windDirXZ, windSpeed_, dt, ctx.time.frameIndex);
+        wf.cameraSample = SampleWeatherAt(camAbsXZ, wf, cloudCoverage_, cloudDensity_, rain_);
+
+        float effectiveCoverage = std::max(cloudCoverage_, std::max(rain_, snow_) * 0.98f);
+        float effectiveDensity  = cloudDensity_;
+        float effectiveHumidity = humidity_;
+        float effectiveWind     = windSpeed_;
+        effectiveRain_          = rain_;
+        if (wf.autonomous) {
+            effectiveRain_     = wf.cameraSample.precip;
+            effectiveCoverage  = std::max(wf.cameraSample.regionalCoverage, snow_ * 0.98f);
+            effectiveDensity   = wf.cameraSample.density;
+            effectiveHumidity  = std::max(humidity_, effectiveRain_ * 0.90f);
+            effectiveWind      = windSpeed_ * (1.0f + 0.75f * effectiveRain_);
+        }
+
         // Machine à états Météo : accumulation et séchage de l'humidité au sol, en deux phases.
         // Sous kPuddleThreshold (même seuil que terrain_wetness.glsl) : film d'eau en surface, qui se
         // forme et sèche vite. Au-dessus : eau stockée dans les flaques, qui se remplissent
         // progressivement et s'évaporent lentement (elles survivent au sol déjà sec en surface).
         constexpr float kPuddleThreshold = 0.35f;
         const bool      puddlePhase      = surfaceWetness_ > kPuddleThreshold;
-        if (rain_ > 0.01f) {
-            surfaceWetness_ = std::min(1.0f, surfaceWetness_ + rain_ * (puddlePhase ? 0.04f : 0.15f) * dt);
+        if (effectiveRain_ > 0.01f) {
+            surfaceWetness_ = std::min(1.0f, surfaceWetness_ + effectiveRain_ * (puddlePhase ? 0.04f : 0.15f) * dt);
         } else {
             const float sunHeat = std::max(0.0f, std::sin(glm::radians(sunElevation_)));
-            const float dryRate = (0.01f + 0.02f * sunHeat + 0.002f * windSpeed_) * (1.0f - humidity_ * 0.7f);
+            const float dryRate = (0.01f + 0.02f * sunHeat + 0.002f * effectiveWind) * (1.0f - effectiveHumidity * 0.7f);
             surfaceWetness_ = std::max(0.0f, surfaceWetness_ - dryRate * (puddlePhase ? 0.5f : 1.5f) * dt);
         }
-
-        const float effectiveCoverage = std::max(cloudCoverage_, std::max(rain_, snow_) * 0.98f);
 
         // Écriture dans ctx.environment
         const glm::vec3 sunDir  = AzimuthElevationToDir(sunAzimuth_,  sunElevation_);
         const glm::vec3 moonDir = AzimuthElevationToDir(moonAzimuth_, moonElevation_);
-
-        // Azimut vent (0 = -Z, 90 = +X) -> vecteur 2D horizontal (X, Z) unitaire
-        const float windRad = glm::radians(windDirectionDeg_);
-        const glm::vec2 windDirXZ(std::sin(windRad), -std::cos(windRad));
 
         // Phase lunaire : 0 = nouvelle lune (facteur 0), 0.5 = pleine lune (facteur 1)
         const float phaseFactor = 0.5f * (1.0f - std::cos(moonPhase_ * 2.0f * glm::pi<float>()));
@@ -210,11 +240,11 @@ public:
         ubo.moonDirPhase      = glm::vec4(moonDir, moonPhase_);
         ubo.moonParams        = glm::vec4(effectiveMoonLux, glm::radians(moonAngularRadiusDeg_), earthshine_, 0.0f);
         // Layout exact de WorldContracts.hpp : xy = dir horizontale (X, Z), z = vitesse, w = turbulence
-        ubo.windDirSpeed      = glm::vec4(windDirXZ.x, windDirXZ.y, windSpeed_, windTurbulence_);
+        ubo.windDirSpeed      = glm::vec4(windDirXZ.x, windDirXZ.y, effectiveWind, windTurbulence_);
         // Layout exact de WorldContracts.hpp : x = fréquence rafales, y = force rafales, zw = 0
         ubo.windGust          = glm::vec4(gustFrequency_, gustStrength_, 0.0f, 0.0f);
-        ubo.weather           = glm::vec4(rain_, snow_, sandstorm_, humidity_);
-        ubo.weatherExtra      = glm::vec4(effectiveCoverage, cloudDensity_, fogDensity_, surfaceWetness_);
+        ubo.weather           = glm::vec4(effectiveRain_, snow_, sandstorm_, effectiveHumidity);
+        ubo.weatherExtra      = glm::vec4(effectiveCoverage, effectiveDensity, fogDensity_, surfaceWetness_);
     }
 
     void Render(EngineContext& ctx) override {
@@ -224,7 +254,7 @@ public:
         // Turbidité = multiplicateur de la densité d'aérosols (Mie). 1 = atmosphère claire de référence
         // (Hillaire 2020). Le brouillard au sol (fogDensity_) n'en fait PAS partie : c'est un brouillard
         // de hauteur local, appliqué par la passe d'éclairage, pas une propriété de toute l'atmosphère.
-        const float weatherTurbidity = mieTurbidity_ * (1.0f + rain_ * 2.0f + sandstorm_ * 8.0f);
+        const float weatherTurbidity = mieTurbidity_ * (1.0f + effectiveRain_ * 2.0f + sandstorm_ * 8.0f);
 
         AtmosphereParamsUBO params{};
         params.radiiAndScaleHeights = glm::vec4(
@@ -258,7 +288,7 @@ public:
         // Passe 1 & 2 : Transmittance (256x64) et Multi-Scattering (32x32)
         // Recalculées si un paramètre d'atmosphère ou la turbidité météo a changé
         bool skyViewDirty = skyViewDirty_ || skyViewGen != lastSkyViewGen_;
-        if (atmoParamsDirty_ || std::abs(weatherTurbidity - lastTurbidity_) > 1e-3f) {
+        if (atmoParamsDirty_ || std::abs(weatherTurbidity - lastTurbidity_) > 0.015f) {
             if (transmittanceProg_->IsValid()) {
                 transmittanceLUT_.BindImage(env::bind::image::AtmoLutOut, GL_WRITE_ONLY);
                 transmittanceProg_->Dispatch(gpu::ShaderProgram::GroupCount(256, 8), gpu::ShaderProgram::GroupCount(64, 8));
@@ -365,12 +395,45 @@ public:
         ImGui::SliderFloat("Force rafales", &gustStrength_, 0.0f, 1.0f);
 
         ImGui::SeparatorText("Meteo");
+        WeatherFieldState& wf = SharedLighting().weatherField;
+        if (ImGui::Checkbox("Carte meteo autonome (fronts)", &wf.autonomous)) {
+            ++wf.generation;
+        }
+        ImGui::SetItemTooltip("Les fronts de la carte meteo pilotent localement pluie, nuages et humidite selon votre position.");
+        if (wf.autonomous) {
+            ImGui::SliderFloat("Biais climatique", &wf.autonomousBias, -0.35f, 0.35f, "%+.2f");
+            ImGui::SliderFloat("Densite de base", &wf.baseDensity, 0.1f, 1.0f);
+            ImGui::Text("Local camera : pluie %.0f%% | couverture %.0f%%",
+                        wf.cameraSample.precip * 100.0f, wf.cameraSample.regionalCoverage * 100.0f);
+            if (wf.cameraSample.precip >= 0.80f) {
+                ImGui::TextColored(ImVec4(0.55f, 0.80f, 1.0f, 1.0f), "Dans une cellule orageuse !");
+            } else {
+                const NearestStormInfo storm = FindNearestStorm(lastCamAbsXZ_, wf);
+                if (storm.found) {
+                    float deg = glm::degrees(std::atan2(storm.dirXZ.x, -storm.dirXZ.y));
+                    if (deg < 0.0f) deg += 360.0f;
+                    static constexpr const char* kDirs[8] = {"N", "NE", "E", "SE", "S", "SO", "O", "NO"};
+                    const char*                  card     = kDirs[static_cast<int>(std::floor(deg / 45.0f + 0.5f)) % 8];
+                    ImGui::TextDisabled("Orage le plus proche : %.1f km (%s, pluie %.0f%%)",
+                                        storm.distMeters * 0.001f, card, storm.precip * 100.0f);
+                } else {
+                    ImGui::TextDisabled("Aucune cellule orageuse dans un rayon de 16 km");
+                }
+            }
+            if (ImGui::Button("Amener un orage a 2,8 km devant")) {
+                AlignStormAheadOfCamera(lastCamAbsXZ_, lastCamFwdXZ_, wf, 2800.0f);
+            }
+        }
+        ImGui::BeginDisabled(wf.autonomous);
         ImGui::SliderFloat("Pluie", &rain_, 0.0f, 1.0f);
+        ImGui::EndDisabled();
         ImGui::SliderFloat("Neige", &snow_, 0.0f, 1.0f);
         ImGui::SliderFloat("Tempete de sable", &sandstorm_, 0.0f, 1.0f);
         ImGui::SliderFloat("Humidite", &humidity_, 0.0f, 1.0f);
+        ImGui::BeginDisabled(wf.autonomous);
         ImGui::SliderFloat("Couverture nuageuse", &cloudCoverage_, 0.0f, 1.0f);
         ImGui::SliderFloat("Densite nuageuse", &cloudDensity_, 0.0f, 1.0f);
+        ImGui::EndDisabled();
         ImGui::SliderFloat("Brouillard", &fogDensity_, 0.0f, 0.01f, "%.5f /m", ImGuiSliderFlags_Logarithmic);
         ImGui::SliderFloat("Humidite de surface", &surfaceWetness_, 0.0f, 1.0f);
 
@@ -441,6 +504,9 @@ private:
     float gustFrequency_         = 0.2f;
     float gustStrength_          = 0.35f;
     float rain_                  = 0.0f;
+    float effectiveRain_         = 0.0f;
+    glm::dvec2 lastCamAbsXZ_{0.0, 0.0};
+    glm::vec2  lastCamFwdXZ_{0.0f, -1.0f};
     float snow_                  = 0.0f;
     float sandstorm_             = 0.0f;
     float humidity_              = 0.5f;

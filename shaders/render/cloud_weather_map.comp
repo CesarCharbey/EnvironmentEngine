@@ -26,6 +26,9 @@ uniform float uExtent;          // m : côté de la fenêtre
 uniform float uFrontScale;      // m : taille des cellules de fronts
 uniform bool  uLocalVariation;  // false : météo uniforme
 uniform int   uCloudCells;      // empreintes : nombre de cellules sur la période (entier : périodique)
+uniform bool  uAutonomous;      // true : fronts autonomes (ignore les curseurs globaux pluie / couverture)
+uniform float uAutonomousBias;  // biais climatique [-0.35, +0.35] en mode autonome
+uniform float uBaseDensity;     // densité nuageuse de base en mode autonome
 
 uvec3 Pcg3d(uvec3 v) {
     v = v * 1664525u + 1013904223u;
@@ -110,26 +113,39 @@ void main() {
     float rain  = clamp(uEnv.weather.x, 0.0, 1.0);
 
     // Fronts (0,5 = neutre) : régions où l'air permet aux nuages de se former, et type de nuages.
-    float front       = uLocalVariation ? FrontsFbm(world, 3u) : 0.5;
-    float conv        = uLocalVariation ? FrontsFbm(world * 2.0, 17u) : 0.5;
+    bool  evalFronts  = uAutonomous || uLocalVariation;
+    float front       = evalFronts ? FrontsFbm(world, 3u) : 0.5;
+    float conv        = evalFronts ? FrontsFbm(world * 2.0, 17u) : 0.5;
     float frontSpread = clamp((front - 0.28) / 0.44, 0.0, 1.0);
     float convSpread  = clamp((conv - 0.28) / 0.44, 0.0, 1.0);
     float fp          = CloudFootprints(world);
 
-    // Couverture régionale : la valeur globale, répartie par les fronts (zones dégagées / bouchées).
-    float regional = clamp(cover + (frontSpread - 0.5) * (uLocalVariation ? 0.9 : 0.0), 0.0, 1.0);
+    float fShift   = frontSpread;
+    float regional;
+    float precip;
+    float baseDens = dens;
+    if (uAutonomous) {
+        fShift        = clamp(frontSpread + uAutonomousBias, 0.0, 1.0);
+        regional      = smoothstep(0.12, 0.78, fShift);
+        float cellMod = mix(0.75, 1.25, convSpread);
+        precip        = smoothstep(0.54, 0.88, fShift * cellMod);
+        baseDens      = uBaseDensity;
+    } else {
+        // Couverture régionale et pluie modulées par les curseurs Celestial.
+        regional = clamp(cover + (frontSpread - 0.5) * (uLocalVariation ? 0.9 : 0.0), 0.0, 1.0);
+        precip   = rain * clamp(0.35 + (frontSpread - 0.45) * 3.0, 0.0, 1.0) * smoothstep(0.4, 0.8, regional);
+    }
+
     // Couverture locale : évite un plafond plat à 1,0 partout sous forte couverture pour garder du relief.
     float covBase  = clamp((fp - (1.0 - regional)) / 0.45 + regional * regional * 0.35, 0.0, 1.0);
     float coverage = mix(covBase, mix(0.55 + 0.45 * fp, 1.0, smoothstep(0.92, 1.0, regional)),
                          smoothstep(0.72, 0.96, regional));
     coverage *= smoothstep(0.0, 0.08, regional);
-    // Pluie concentrée au cœur des fronts (là où la couverture est forte), toujours pilotée par le curseur.
-    float precip = rain * clamp(0.35 + (frontSpread - 0.45) * 3.0, 0.0, 1.0) * smoothstep(0.4, 0.8, regional);
     // Type (Nubis : 0 stratus, 0,5 stratocumulus, 1 cumulus) : contraste étalé sur [0, 1].
     float type = clamp(convSpread * 0.85 + (fp - 0.5) * 0.35 + precip * 0.45, 0.0, 1.0);
     type = mix(type, 0.12 + 0.25 * fp, smoothstep(0.88, 1.0, regional) * (1.0 - precip));
     // Densité / humidité : variation organique par cellule et front (évite les bases uniformes).
-    float density = clamp(dens * (0.55 + 0.70 * fp) + precip * 0.55 + (frontSpread - 0.5) * 0.4, 0.05, 1.0);
+    float density = clamp(baseDens * (0.55 + 0.70 * fp) + precip * 0.55 + (fShift - 0.5) * 0.4, 0.05, 1.0);
 
     vec4 macro = SampleMacroBiome(world);
     coverage = clamp(coverage * macro.x, 0.0, 1.0);
