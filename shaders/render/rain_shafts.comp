@@ -1,8 +1,9 @@
 #version 460 core
 //  shaders/render/rain_shafts.comp                                     [DEV 2]
-//  Rideaux de pluie volumétriques lointains en demi-résolution : relient la base
-//  des nuages (uCloudBottom) au relief/océan sous les cellules précipitantes de
-//  clouds.weatherMap, éclairés par le ciel, le soleil et les éclairs d'orage.
+//  Rideaux de pluie volumétriques lointains (trombes d'eau) en demi-résolution :
+//  colonnes localisées entre la base des nuages (uCloudBottom) et le relief sous
+//  les cellules précipitantes de clouds.weatherMap, atténuées par la brume de
+//  premier plan et éclairées par la diffusion nuageuse et les éclairs d'orage.
 #include "common/global_ubo.glsl"
 #include "render/atmo_common.glsl"
 #include "render/sky_lighting.glsl"
@@ -27,10 +28,35 @@ float ShaftJitter(vec2 pixel) {
     return fract(52.9829189 * fract(dot(pixel, vec2(0.06711056, 0.00583715))));
 }
 
+float ShaftHash2(ivec2 c) {
+    uint h = uint(c.x) * 374761393u + uint(c.y) * 668265263u;
+    h = (h ^ (h >> 13u)) * 1274126177u;
+    return float((h ^ (h >> 16u)) & 0x00FFFFFFu) * (1.0 / 16777216.0);
+}
+
+float ShaftNoise2D(vec2 p) {
+    vec2  fl = floor(p);
+    vec2  f  = p - fl;
+    vec2  u  = f * f * (3.0 - 2.0 * f);
+    ivec2 i  = ivec2(fl);
+    float a  = ShaftHash2(i);
+    float b  = ShaftHash2(i + ivec2(1, 0));
+    float c  = ShaftHash2(i + ivec2(0, 1));
+    float d  = ShaftHash2(i + ivec2(1, 1));
+    return mix(mix(a, b, u.x), mix(c, d, u.x), u.y);
+}
+
 void main() {
     ivec2 id   = ivec2(gl_GlobalInvocationID.xy);
     ivec2 size = imageSize(uRainShaftsOut);
     if (any(greaterThanEqual(id, size))) return;
+
+    // Sous pluie torrentielle autour de la caméra, la brume d'averse domine déjà tout l'horizon.
+    float outsideRain = 1.0 - smoothstep(0.30, 0.80, clamp(envRain(), 0.0, 1.0));
+    if (outsideRain <= 1e-3) {
+        imageStore(uRainShaftsOut, id, vec4(0.0, 0.0, 0.0, 1.0));
+        return;
+    }
 
     vec2 uv  = (vec2(id) + 0.5) / vec2(size);
     vec3 cam = envCameraPosition();
@@ -44,69 +70,90 @@ void main() {
     float d        = textureLod(uSceneDepth, uv, 0.0).r;
     float geomDist = envIsSky(d) ? 1.0e30 : length(envWorldPosFromDepth(uv, d) - cam);
 
-    float tMin = 220.0;
+    float tMin = 240.0;
     float tMax = min(geomDist, uMaxDistance);
     if (cam.y < uCloudBottom + 120.0 && dir.y > 1e-4) {
         tMax = min(tMax, (uCloudBottom + 120.0 - cam.y) / dir.y);
     }
-    if (tMax <= tMin + 10.0) {
+    if (tMax <= tMin + 20.0) {
         imageStore(uRainShaftsOut, id, vec4(0.0, 0.0, 0.0, 1.0));
         return;
     }
 
-    const int kSteps = 16;
+    const int kSteps = 32;
     float frame  = float(uEnv.frameInfo.x % 64u);
     float jitter = ShaftJitter(vec2(id) + 5.588238 * frame);
-    float dt     = (tMax - tMin) / float(kSteps);
 
-    vec3  skyAmb = SkyAverage();
-    vec3  sunDir = normalize(envSunDirection());
+    vec3  skyAmb  = SkyAverage();
+    float stormSunAtten;
+    vec3  stormAmb = WeatherFogAmbient(skyAmb, stormSunAtten);
+    // Quand la caméra est encore au sec, garde une teinte gris-orage neutre sans bleu saturé.
+    float ambLum   = Luminance(skyAmb);
+    vec3  greyStorm = vec3(ambLum) * vec3(0.86, 0.90, 0.96);
+    vec3  baseAmb   = mix(greyStorm, stormAmb, 0.5);
+
+    vec3  sunDir  = normalize(envSunDirection());
     vec3  moonDir = normalize(envMoonDirection());
-    bool  sunUp  = sunDir.y > -0.02;
-    vec3  L      = sunUp ? sunDir : moonDir;
-    vec3  E0     = sunUp ? (SunIlluminanceTOA() * uSunScale) : (MoonIlluminanceTOA() * uMoonScale);
-    float angR   = sunUp ? SunAngularRadius() : MoonAngularRadius();
-    float phase  = PhaseHenyeyGreenstein(dot(dir, L), 0.55);
+    bool  sunUp   = sunDir.y > -0.02;
+    vec3  L       = sunUp ? sunDir : moonDir;
+    vec3  E0      = sunUp ? (SunIlluminanceTOA() * uSunScale) : (MoonIlluminanceTOA() * uMoonScale);
+    float angR    = sunUp ? SunAngularRadius() : MoonAngularRadius();
+    float phase   = PhaseHenyeyGreenstein(dot(dir, L), 0.65);
 
     vec2  wDir   = length(envWindDirection()) > 1e-4 ? normalize(envWindDirection()) : vec2(1.0, 0.0);
-    vec2  perpXZ = vec2(-wDir.y, wDir.x);
     float wSpd   = envWindSpeed();
     float seaMin = envOceanLevel() - 10.0;
 
-    float ambLum = Luminance(skyAmb);
     float sunRef = max(sunDir.y, 0.0) * uEnv.sunDirIlluminance.w * uSunScale / PI;
     float refLum = max(ambLum, max(0.18 * sunRef, 0.02));
+    float range  = max(tMax - tMin, 1.0);
 
     vec3  Lsum = vec3(0.0);
     float T    = 1.0;
 
     for (int i = 0; i < kSteps; ++i) {
         if (T < 0.02) break;
-        float t = tMin + (float(i) + jitter) * dt;
-        vec3  p = cam + dir * t;
+        float u0    = clamp((float(i) + jitter) / float(kSteps), 0.0, 1.0);
+        float u1    = clamp((float(i) + 1.0 + jitter) / float(kSteps), 0.0, 1.0);
+        float t     = tMin + range * (u0 * (0.45 + 0.55 * u0));
+        float tNext = tMin + range * (u1 * (0.45 + 0.55 * u1));
+        float dt    = max(tNext - t, 1.0);
+
+        vec3 p = cam + dir * t;
         if (p.y > uCloudBottom + 120.0 || p.y < seaMin) continue;
 
         vec2 wUv = (p.xz - uWeatherOriginRel) / max(uWeatherExtent, 1.0) + 0.5;
         if (any(lessThan(wUv, vec2(0.0))) || any(greaterThan(wUv, vec2(1.0)))) continue;
 
         float precip = textureLod(uWeatherMap, wUv, 0.0).g;
-        if (precip <= 0.20) continue;
+        if (precip <= 0.18) continue;
 
-        float fallT   = max(uCloudBottom - p.y, 0.0) / 14.0;
-        vec2  driftXZ = p.xz - wDir * (wSpd * fallT * 0.15 + envTime() * max(wSpd, 4.0) * 0.4);
-        float colWave = 0.5 + 0.5 * sin(dot(driftXZ, perpXZ) * 0.011 + 1.1 * sin(dot(driftXZ, wDir) * 0.006));
-        float fallWav = 0.5 + 0.5 * sin(p.y * 0.035 + envTime() * 11.0 + dot(driftXZ, wDir) * 0.015);
-        float streaks = 0.68 + 0.22 * colWave + 0.10 * fallWav;
+        // Inclinaison réaliste des trombes sous le vent (traîne vers l'aval en descendant).
+        float dropFrac = clamp((uCloudBottom - p.y) / max(uCloudBottom - seaMin, 200.0), 0.0, 1.0);
+        vec2  slantedXZ = p.xz - wDir * (dropFrac * (120.0 + wSpd * 18.0));
+        vec2  advectXZ  = slantedXZ - wDir * (envTime() * max(wSpd, 4.0) * 0.45);
 
-        float nearFade = smoothstep(220.0, 650.0, t);
-        float topFade  = smoothstep(uCloudBottom + 120.0, uCloudBottom - 200.0, p.y);
+        // Colonnes discrètes (500-800 m) + stries verticales fines (60-110 m).
+        float macroCol  = 0.65 * ShaftNoise2D(advectXZ / 620.0 + vec2(3.1, 7.4))
+                        + 0.35 * ShaftNoise2D(advectXZ / 280.0 - vec2(5.2, 1.9));
+        float fineCol   = ShaftNoise2D(advectXZ / 85.0 + vec2(0.0, envTime() * 0.25));
+        float fallWave  = 0.5 + 0.5 * sin(p.y * 0.022 + envTime() * 9.5 + fineCol * 6.2831);
+        float streaks   = mix(0.35, 1.25, fineCol) * (0.78 + 0.22 * fallWave);
+
+        float precipMask = smoothstep(0.18, 0.90, precip);
+        float columnMask = smoothstep(0.28, 0.82, macroCol * mix(0.65, 1.15, precipMask));
+        if (columnMask <= 1e-3) continue;
+
+        float nearFade = smoothstep(tMin, tMin + 450.0, t);
+        float topFade  = smoothstep(uCloudBottom + 120.0, uCloudBottom - 180.0, p.y);
         float farFade  = 1.0 - smoothstep(uMaxDistance * 0.72, uMaxDistance, t);
-        float sigma    = uStrength * pow(smoothstep(0.20, 0.92, precip), 1.35) * 0.00055 * streaks * nearFade
-                       * topFade * farFade;
+        float sigma    = uStrength * outsideRain * precipMask * columnMask * streaks * 0.00135
+                       * nearFade * topFade * farFade;
         if (sigma <= 1e-6) continue;
 
-        vec3 direct = E0 * LightTransmittance(p.y, L, angR) * CloudShadowSample(p, L, false) * phase * 0.35;
-        vec3 lGlow  = vec3(0.0);
+        float cloudVis = CloudShadowSample(p, L, false);
+        vec3  direct   = E0 * LightTransmittance(p.y, L, angR) * cloudVis * phase * 0.45;
+        vec3  lGlow    = vec3(0.0);
         if (uLightningIntensity > 0.001) {
             float dL = length(p - uLightningPos);
             if (dL < 5000.0) {
@@ -114,9 +161,11 @@ void main() {
                 lGlow    = vec3(0.72, 0.84, 1.0) * (uLightningIntensity * max(refLum * 4.5, 0.4) * fl * fl * fl);
             }
         }
-        vec3  S     = sigma * (skyAmb * vec3(0.76, 0.82, 0.90) * 0.55 + direct + lGlow);
+        // Plus sombre au cœur de la trombe, bords argentés à contre-jour.
+        vec3  S     = sigma * (baseAmb * mix(0.62, 0.95, cloudVis) + direct + lGlow);
+        float fgFog = exp(-max(WeatherFogOpticalDepth(t, dir.y), 0.0));
         float Tstep = exp(-sigma * dt);
-        Lsum += T * (S - S * Tstep) / max(sigma, 1e-7);
+        Lsum += T * fgFog * (S - S * Tstep) / max(sigma, 1e-7);
         T *= Tstep;
     }
 

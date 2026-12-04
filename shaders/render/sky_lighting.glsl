@@ -124,9 +124,11 @@ vec3 WeatherFogSunTint() {
     return mix(vec3(1.0), vec3(1.14, 0.90, 0.62), sandFog * 0.70);
 }
 
-// Distance effective de traversée de la brume météo pour un rayon de ciel (plafond ~220 m au-dessus).
+// Distance effective de traversée de la brume météo pour un rayon de ciel (plafond relevé sous orage pour fondre les crêtes).
 float WeatherFogSkyDistance(vec3 dir) {
-    return min(220.0 / max(dir.y, 0.04), 4000.0);
+    float storm   = max(max(clamp(envRain(), 0.0, 1.0), clamp(envSnow(), 0.0, 1.0)), clamp(envSandstorm(), 0.0, 1.0));
+    float ceiling = mix(250.0, 1200.0, smoothstep(0.15, 0.85, storm));
+    return min(ceiling / max(dir.y, 0.04), 6000.0);
 }
 
 #endif  // ENV_SKY_LIGHTING_GLSL
