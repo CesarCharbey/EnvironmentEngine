@@ -1,0 +1,67 @@
+#version 460 core
+//  shaders/render/exposure_histogram.comp                              [DEV 2]
+//  Histogramme de luminance logarithmique (256 classes, [-10, +16] EV en log2)
+//  en demi-résolution sur scene.color (HDR) + nuages, avec pondération
+//  centrée sur le paysage (bas/centre de l'image).
+#include "common/global_ubo.glsl"
+#include "render/color_utils.glsl"
+
+layout(local_size_x = 16, local_size_y = 16, local_size_z = 1) in;
+
+layout(binding = TEX_SceneColor)      uniform sampler2D uSceneColor;
+layout(binding = TEX_SceneDepth)      uniform sampler2D uSceneDepth;
+layout(binding = TEX_CloudWeatherMap) uniform sampler2D uCloudsTex;
+
+layout(std430, binding = SSBO_ExposureHistogram) buffer ExposureHistogramBlock {
+    uint  bins[256];
+    float adaptedLum;
+    float adaptedExposure;
+    uint  initialized;
+    uint  pad;
+} uExposureHist;
+
+uniform bool  uCloudsAvailable;
+uniform ivec2 uSampleSize;
+
+const float kMinLogLum   = -10.0;
+const float kMaxLogLum   = 16.0;
+const float kLogLumRange = kMaxLogLum - kMinLogLum;  // 26.0
+
+shared uint sBins[256];
+
+void main() {
+    uint lid = gl_LocalInvocationIndex;
+    sBins[lid] = 0u;
+    barrier();
+
+    ivec2 id = ivec2(gl_GlobalInvocationID.xy);
+    if (all(lessThan(id, uSampleSize))) {
+        vec2  uv  = (vec2(id) + 0.5) / vec2(uSampleSize);
+        vec3  rgb = textureLod(uSceneColor, uv, 0.0).rgb;
+        float d   = textureLod(uSceneDepth, uv, 0.0).r;
+        if (uCloudsAvailable && envIsSky(d)) {
+            vec4 cl = textureLod(uCloudsTex, uv, 0.0);
+            rgb     = rgb * cl.a + cl.rgb;
+        }
+
+        // Pondération paysage : centre et moitié basse plus forts que les bords/sommet du ciel.
+        uint weight = 1u;
+        vec2 distC  = abs(uv - vec2(0.5, 0.42));
+        if (distC.x < 0.35 && distC.y < 0.35) weight = 2u;
+        if (distC.x < 0.22 && uv.y > 0.12 && uv.y < 0.65) weight = 3u;
+
+        float lum = Luminance(max(rgb, vec3(0.0)));
+        uint  bin = 0u;
+        if (lum >= 1e-5) {
+            float t = clamp((log2(lum) - kMinLogLum) / kLogLumRange, 0.0, 1.0);
+            bin     = clamp(uint(t * 254.0 + 1.0), 1u, 255u);
+        }
+        atomicAdd(sBins[bin], weight);
+    }
+
+    barrier();
+    uint count = sBins[lid];
+    if (count > 0u) {
+        atomicAdd(uExposureHist.bins[lid], count);
+    }
+}

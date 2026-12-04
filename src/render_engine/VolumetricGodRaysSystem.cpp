@@ -84,11 +84,16 @@ public:
         lightningBoltProg_  = &ctx.shaders.LoadGraphics("render.lightning_bolt", "render/lightning_bolt.vert",
                                                         "render/lightning_bolt.frag");
         lightningBloomProg_ = &ctx.shaders.LoadCompute("render.lightning_bloom", "render/lightning_bloom.comp");
+        exposureHistProg_   = &ctx.shaders.LoadCompute("render.exposure_histogram", "render/exposure_histogram.comp");
+        exposureAdaptProg_  = &ctx.shaders.LoadCompute("render.exposure_adapt", "render/exposure_adapt.comp");
         cloudUbo_.Create(sizeof(CloudParamsUbo), GL_DYNAMIC_STORAGE_BIT, nullptr, "clouds.paramsUbo");
         surfaceLightingUbo_.Create(sizeof(SurfaceLightingUbo), GL_DYNAMIC_STORAGE_BIT, nullptr,
                                    "godrays.surfaceLightingUbo");
         boltSegmentsBuffer_.Create(static_cast<GLsizeiptr>(kMaxLightningSegments * sizeof(LightningSegmentGpu)),
                                    GL_DYNAMIC_STORAGE_BIT, nullptr, "lightning.segments");
+        exposureHistogramBuffer_.Create(static_cast<GLsizeiptr>(256u * sizeof(std::uint32_t) + 16u),
+                                        GL_DYNAMIC_STORAGE_BIT, nullptr, "exposure.histogram");
+        exposureHistogramBuffer_.ClearZero();
         // Les textures sont allouées au premier Render() (Init n'émet aucune commande GPU).
     }
 
@@ -439,6 +444,9 @@ public:
         // --- Éclairs nuage-sol + halo bloom ---
         const bool boltRendered = RenderLightningBolt(ctx);
 
+        // --- Histogramme GPU de luminance (exposition automatique temporelle) ---
+        const bool useHist = ComputeExposureHistogram(ctx, clouds);
+
         display_.Bind();
         glDisable(GL_DEPTH_TEST);
         glDepthMask(GL_FALSE);
@@ -453,6 +461,8 @@ public:
         p.Set("uDataView",      sh.dataView);
         p.Set("uAutoExposure",  autoExposure_);
         p.Set("uManualEv100",   exposureEv_);
+        p.Set("uUseHistogramExposure", useHist);
+        if (useHist) exposureHistogramBuffer_.BindBase(GL_SHADER_STORAGE_BUFFER, env::bind::ssbo::ExposureHistogram);
         p.Set("uTonemapper",    tonemapper_);
         p.Set("uWhitePoint",    whitePoint_);
         p.Set("uCloudsAvailable", clouds);
@@ -515,13 +525,14 @@ public:
         lightningBloom_[0].Destroy();
         lightningBloom_[1].Destroy();
         boltSegmentsBuffer_.Destroy();
+        exposureHistogramBuffer_.Destroy();
         SharedLighting().godRayDistance = 0.0f;
         SharedLighting().lightning      = {};
         shadowMap_.Destroy();
         cloudUbo_.Destroy();
         surfaceLightingUbo_.Destroy();
         tonemapProg_ = noiseProg_ = weatherProg_ = cloudsProg_ = shadowProg_ = reprojectProg_ = godRaysProg_ =
-            lightningBoltProg_ = lightningBloomProg_ = nullptr;
+            lightningBoltProg_ = lightningBloomProg_ = exposureHistProg_ = exposureAdaptProg_ = nullptr;
         // [DEV 2 WORKSPACE] — Spécification fonctionnelle
         // Entrées  : ressources créées par Init.
         // Sorties  : clés clouds.*, volumetrics.godRays et scene.display retirées ; textures et cibles
@@ -628,10 +639,20 @@ public:
         LightingShared& sh = SharedLighting();
         ImGui::Checkbox("Exposition automatique", &autoExposure_);
         ImGui::BeginDisabled(!autoExposure_);
+        if (ImGui::Checkbox("Histogramme GPU (auto-exposition)", &histogramExposure_)) {
+            if (histogramExposure_) resetExposureHist_ = true;
+        }
         ImGui::SliderFloat("Compensation", &sh.exposureCompensationEv, -4.0f, 4.0f, "%+.1f EV");
         ImGui::SliderFloat("Adaptation a l'obscurite", &sh.nightAdaptation, 0.0f, 1.0f, "%.2f");
         ImGui::SetItemTooltip("Part de l'obscurite compensee par l'exposition (sous EV 0).\n"
                               "0 = nuit noire, 1 = nuit ramenee au gris moyen (jour bleute).");
+        if (histogramExposure_) {
+            ImGui::SliderFloat("Vitesse eclaircissement", &adaptSpeedUp_, 0.2f, 10.0f, "%.1f /s");
+            ImGui::SliderFloat("Vitesse assombrissement", &adaptSpeedDown_, 0.2f, 10.0f, "%.1f /s");
+            ImGui::SliderFloat("Troncature basse", &histLowPct_, 0.0f, 0.45f, "%.2f");
+            ImGui::SliderFloat("Troncature haute", &histHighPct_, 0.55f, 1.0f, "%.2f");
+            histHighPct_ = std::max(histHighPct_, histLowPct_ + 0.10f);
+        }
         ImGui::EndDisabled();
         ImGui::BeginDisabled(autoExposure_);
         ImGui::SliderFloat("Exposition (EV100)", &exposureEv_, -6.0f, 18.0f, "%.2f EV");
@@ -883,6 +904,48 @@ private:
         return true;
     }
 
+    /// Calcul de l'histogramme de luminance GPU (256 classes) et adaptation temporelle EV100.
+    bool ComputeExposureHistogram(EngineContext& ctx, bool clouds) {
+        const LightingShared& sh = SharedLighting();
+        if (!autoExposure_ || !histogramExposure_ || sh.dataView) return false;
+        if (!exposureHistProg_ || !exposureHistProg_->IsValid() || !exposureAdaptProg_ || !exposureAdaptProg_->IsValid()) {
+            return false;
+        }
+        if (!display_.IsValid() || !exposureHistogramBuffer_.IsValid()) return false;
+
+        const GLsizei sw = (display_.Width() + 1) / 2;
+        const GLsizei shPix = (display_.Height() + 1) / 2;
+
+        const core::RenderBlackboard& bb = ctx.blackboard;
+        bb.BindTexture(env::bb::SceneColor, env::bind::tex::SceneColor);
+        bb.BindTexture(env::bb::SceneDepth, env::bind::tex::SceneDepth);
+        if (clouds) cloudTargets_[current_].BindUnit(env::bind::tex::CloudWeatherMap);
+        exposureHistogramBuffer_.BindBase(GL_SHADER_STORAGE_BUFFER, env::bind::ssbo::ExposureHistogram);
+
+        const gpu::ShaderProgram& hp = *exposureHistProg_;
+        hp.Set("uCloudsAvailable", clouds);
+        hp.Set("uSampleSize", glm::ivec2(sw, shPix));
+        hp.Use();
+        glDispatchCompute(static_cast<GLuint>((sw + 15) / 16), static_cast<GLuint>((shPix + 15) / 16), 1u);
+        glMemoryBarrier(GL_SHADER_STORAGE_BARRIER_BIT);
+
+        const gpu::ShaderProgram& ap = *exposureAdaptProg_;
+        ap.Set("uDt",                    static_cast<float>(ctx.time.dt));
+        ap.Set("uSpeedUp",               adaptSpeedUp_);
+        ap.Set("uSpeedDown",             adaptSpeedDown_);
+        ap.Set("uLowPercentile",         histLowPct_);
+        ap.Set("uHighPercentile",        histHighPct_);
+        ap.Set("uExposureCompensation",  sh.exposureCompensationEv);
+        ap.Set("uNightAdaptation",       sh.nightAdaptation);
+        ap.Set("uLightningIntensity",    lightningIntensity_);
+        ap.Set("uReset",                 resetExposureHist_);
+        ap.Use();
+        glDispatchCompute(1u, 1u, 1u);
+        glMemoryBarrier(GL_SHADER_STORAGE_BARRIER_BIT);
+        resetExposureHist_ = false;
+        return true;
+    }
+
     /// Pixel raymarché dans chaque bloc à la frame `frame` (matrices de Bayer : les B² positions sont
     /// visitées en B² frames, dans un ordre qui disperse les pixels frais successifs).
     static glm::ivec2 BayerOffset(int block, std::uint64_t frame) {
@@ -1083,6 +1146,8 @@ private:
     gpu::ShaderProgram* godRaysProg_        = nullptr;
     gpu::ShaderProgram* lightningBoltProg_  = nullptr;
     gpu::ShaderProgram* lightningBloomProg_ = nullptr;
+    gpu::ShaderProgram* exposureHistProg_   = nullptr;
+    gpu::ShaderProgram* exposureAdaptProg_  = nullptr;
     gpu::Texture2D      godRaysTargets_[2];
     int                 godRaysCurrent_      = 0;
     glm::ivec2          godRaysSize_{0};
@@ -1090,6 +1155,7 @@ private:
     gpu::Texture2D      lightningBloom_[2];
     glm::ivec2          lightningBloomSize_{0};
     gpu::GpuBuffer      boltSegmentsBuffer_;
+    gpu::GpuBuffer      exposureHistogramBuffer_;
     std::vector<LightningSegmentGpu> boltSegments_;
     std::size_t         boltSegmentCount_    = 0;
     glm::ivec2          boltOriginChunk_{0};
@@ -1166,9 +1232,15 @@ private:
     float godRayAnisotropy_ = 0.8f;
     int   godRaySteps_      = 24;
     float godRaySkyShafts_  = 1.0f;
-    float exposureEv_       = 13.0f;  // EV100 manuel (journée ensoleillée ≈ 15)
-    bool  autoExposure_     = true;
-    int   tonemapper_       = 0;      // ACES : même rendu qu'avant la passe de tonemap
+    float exposureEv_        = 13.0f;  // EV100 manuel (journée ensoleillée ≈ 15)
+    bool  autoExposure_      = true;
+    bool  histogramExposure_ = true;
+    bool  resetExposureHist_ = true;
+    float adaptSpeedUp_      = 3.0f;
+    float adaptSpeedDown_    = 1.2f;
+    float histLowPct_        = 0.15f;
+    float histHighPct_       = 0.92f;
+    int   tonemapper_        = 0;      // ACES : même rendu qu'avant la passe de tonemap
     float whitePoint_       = 8.0f;
 };
 

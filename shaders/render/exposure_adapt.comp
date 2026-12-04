@@ -1,0 +1,93 @@
+#version 460 core
+//  shaders/render/exposure_adapt.comp                                  [DEV 2]
+//  Réduction de l'histogramme de luminance (troncature des quantiles extrêmes)
+//  et adaptation temporelle exponentielle (freinée pendant un éclair).
+#include "common/global_ubo.glsl"
+
+layout(local_size_x = 256, local_size_y = 1, local_size_z = 1) in;
+
+layout(std430, binding = SSBO_ExposureHistogram) buffer ExposureHistogramBlock {
+    uint  bins[256];
+    float adaptedLum;
+    float adaptedExposure;
+    uint  initialized;
+    uint  pad;
+} uExposureHist;
+
+uniform float uDt;
+uniform float uSpeedUp;
+uniform float uSpeedDown;
+uniform float uLowPercentile;
+uniform float uHighPercentile;
+uniform float uExposureCompensation;
+uniform float uNightAdaptation;
+uniform float uLightningIntensity;
+uniform bool  uReset;
+
+const float kMinLogLum   = -10.0;
+const float kMaxLogLum   = 16.0;
+const float kLogLumRange = kMaxLogLum - kMinLogLum;
+
+shared uint sCounts[256];
+
+void main() {
+    uint i = gl_LocalInvocationIndex;
+    sCounts[i] = uExposureHist.bins[i];
+    uExposureHist.bins[i] = 0u;
+    barrier();
+
+    if (i != 0u) return;
+
+    float total = 0.0;
+    for (uint b = 1u; b < 256u; ++b) {
+        total += float(sCounts[b]);
+    }
+
+    float targetLum = exp2(kMinLogLum);
+    if (total > 0.0) {
+        float lowCut  = total * clamp(uLowPercentile, 0.0, 0.45);
+        float highCut = total * clamp(uHighPercentile, 0.55, 1.0);
+        if (highCut <= lowCut + 1.0) highCut = total;
+
+        float cum       = 0.0;
+        float wSum      = 0.0;
+        float logLumSum = 0.0;
+        for (uint b = 1u; b < 256u; ++b) {
+            float c = float(sCounts[b]);
+            if (c <= 0.0) continue;
+            float nextCum = cum + c;
+            float keepLo  = max(cum, lowCut);
+            float keepHi  = min(nextCum, highCut);
+            float kept    = max(keepHi - keepLo, 0.0);
+            if (kept > 0.0) {
+                float binLogLum = kMinLogLum + ((float(b) - 0.5) / 254.0) * kLogLumRange;
+                logLumSum += kept * binLogLum;
+                wSum      += kept;
+            }
+            cum = nextCum;
+        }
+        if (wSum > 0.0) {
+            targetLum = exp2(logLumSum / wSum);
+        }
+    }
+
+    float adapted = targetLum;
+    if (uExposureHist.initialized == 0u || uReset) {
+        uExposureHist.initialized = 1u;
+    } else {
+        float prev  = max(uExposureHist.adaptedLum, 1e-8);
+        float speed = targetLum > prev ? uSpeedUp : uSpeedDown;
+        if (uLightningIntensity > 0.1 && targetLum > prev) {
+            speed *= 0.15;  // évite le pompage d'exposition sur un éclair bref
+        }
+        float tau = 1.0 - exp(-clamp(uDt, 0.0, 0.25) * max(speed, 0.01));
+        adapted   = mix(prev, targetLum, tau);
+    }
+
+    float ev100 = log2(max(adapted, 1e-8) * 100.0 / 12.5);
+    if (ev100 < 0.0) ev100 *= uNightAdaptation;
+    ev100 = clamp(ev100, -10.0, 16.0) - uExposureCompensation;
+
+    uExposureHist.adaptedLum      = adapted;
+    uExposureHist.adaptedExposure = 1.0 / (1.2 * exp2(ev100));
+}
