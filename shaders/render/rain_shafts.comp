@@ -1,9 +1,9 @@
 #version 460 core
 //  shaders/render/rain_shafts.comp                                     [DEV 2]
 //  Rideaux de pluie volumétriques lointains (trombes d'eau) en demi-résolution :
-//  colonnes localisées entre la base des nuages (uCloudBottom) et le relief sous
-//  les cellules précipitantes de clouds.weatherMap, atténuées par la brume de
-//  premier plan et éclairées par la diffusion nuageuse et les éclairs d'orage.
+//  grille fixe indépendante du relief, colonnes ancrées sur les coordonnées absolues
+//  de la carte météo advectées par le vent, et suréchantillonnage bilatéral dans
+//  tonemap.frag pour des contours propres sans ébullition en mouvement.
 #include "common/global_ubo.glsl"
 #include "render/atmo_common.glsl"
 #include "render/sky_lighting.glsl"
@@ -17,6 +17,7 @@ layout(binding = TEX_SceneDepth)      uniform sampler2D uSceneDepth;
 layout(binding = TEX_CloudWeatherMap) uniform sampler2D uWeatherMap;
 
 uniform vec2  uWeatherOriginRel;
+uniform vec2  uWeatherCenterMod;
 uniform float uWeatherExtent;
 uniform float uCloudBottom;
 uniform float uStrength;
@@ -51,7 +52,6 @@ void main() {
     ivec2 size = imageSize(uRainShaftsOut);
     if (any(greaterThanEqual(id, size))) return;
 
-    // Sous pluie torrentielle autour de la caméra, la brume d'averse domine déjà tout l'horizon.
     float outsideRain = 1.0 - smoothstep(0.30, 0.80, clamp(envRain(), 0.0, 1.0));
     if (outsideRain <= 1e-3) {
         imageStore(uRainShaftsOut, id, vec4(0.0, 0.0, 0.0, 1.0));
@@ -70,8 +70,8 @@ void main() {
     float d        = textureLod(uSceneDepth, uv, 0.0).r;
     float geomDist = envIsSky(d) ? 1.0e30 : length(envWorldPosFromDepth(uv, d) - cam);
 
-    float tMin = 240.0;
-    float tMax = min(geomDist, uMaxDistance);
+    const float tMin = 240.0;
+    float       tMax = min(geomDist, uMaxDistance);
     if (cam.y < uCloudBottom + 120.0 && dir.y > 1e-4) {
         tMax = min(tMax, (uCloudBottom + 120.0 - cam.y) / dir.y);
     }
@@ -80,15 +80,15 @@ void main() {
         return;
     }
 
-    const int kSteps = 32;
-    float frame  = float(uEnv.frameInfo.x % 64u);
-    float jitter = ShaftJitter(vec2(id) + 5.588238 * frame);
+    const int   kSteps    = 32;
+    const float fullRange = max(uMaxDistance - tMin, 1.0);
+    // Jitter spatial fixe (sans variation temporelle) : évite toute ébullition en mouvement.
+    float jitter = ShaftJitter(vec2(id));
 
-    vec3  skyAmb  = SkyAverage();
+    vec3  skyAmb = SkyAverage();
     float stormSunAtten;
-    vec3  stormAmb = WeatherFogAmbient(skyAmb, stormSunAtten);
-    // Quand la caméra est encore au sec, garde une teinte gris-orage neutre sans bleu saturé.
-    float ambLum   = Luminance(skyAmb);
+    vec3  stormAmb  = WeatherFogAmbient(skyAmb, stormSunAtten);
+    float ambLum    = Luminance(skyAmb);
     vec3  greyStorm = vec3(ambLum) * vec3(0.86, 0.90, 0.96);
     vec3  baseAmb   = mix(greyStorm, stormAmb, 0.5);
 
@@ -98,7 +98,7 @@ void main() {
     vec3  L       = sunUp ? sunDir : moonDir;
     vec3  E0      = sunUp ? (SunIlluminanceTOA() * uSunScale) : (MoonIlluminanceTOA() * uMoonScale);
     float angR    = sunUp ? SunAngularRadius() : MoonAngularRadius();
-    float phase   = PhaseHenyeyGreenstein(dot(dir, L), 0.65);
+    float phase   = PhaseHenyeyGreenstein(dot(dir, L), 0.60);
 
     vec2  wDir   = length(envWindDirection()) > 1e-4 ? normalize(envWindDirection()) : vec2(1.0, 0.0);
     float wSpd   = envWindSpeed();
@@ -106,18 +106,22 @@ void main() {
 
     float sunRef = max(sunDir.y, 0.0) * uEnv.sunDirIlluminance.w * uSunScale / PI;
     float refLum = max(ambLum, max(0.18 * sunRef, 0.02));
-    float range  = max(tMax - tMin, 1.0);
 
     vec3  Lsum = vec3(0.0);
     float T    = 1.0;
 
     for (int i = 0; i < kSteps; ++i) {
         if (T < 0.02) break;
-        float u0    = clamp((float(i) + jitter) / float(kSteps), 0.0, 1.0);
-        float u1    = clamp((float(i) + 1.0 + jitter) / float(kSteps), 0.0, 1.0);
-        float t     = tMin + range * (u0 * (0.45 + 0.55 * u0));
-        float tNext = tMin + range * (u1 * (0.45 + 0.55 * u1));
-        float dt    = max(tNext - t, 1.0);
+
+        // Grille fixe sur [tMin, uMaxDistance] : aucun glissement des pas sur les crêtes ou la caméra.
+        float u0 = clamp((float(i) + jitter) / float(kSteps), 0.0, 1.0);
+        float u1 = clamp((float(i) + 1.0 + jitter) / float(kSteps), 0.0, 1.0);
+        float t0 = tMin + fullRange * (u0 * (0.35 + 0.65 * u0));
+        if (t0 >= tMax) break;
+        float t1 = min(tMin + fullRange * (u1 * (0.35 + 0.65 * u1)), tMax);
+        float dt = max(t1 - t0, 0.0);
+        if (dt <= 0.0) continue;
+        float t  = 0.5 * (t0 + t1);
 
         vec3 p = cam + dir * t;
         if (p.y > uCloudBottom + 120.0 || p.y < seaMin) continue;
@@ -126,33 +130,30 @@ void main() {
         if (any(lessThan(wUv, vec2(0.0))) || any(greaterThan(wUv, vec2(1.0)))) continue;
 
         float precip = textureLod(uWeatherMap, wUv, 0.0).g;
-        if (precip <= 0.18) continue;
+        if (precip <= 0.28) continue;
 
-        // Inclinaison réaliste des trombes sous le vent (traîne vers l'aval en descendant).
-        float dropFrac = clamp((uCloudBottom - p.y) / max(uCloudBottom - seaMin, 200.0), 0.0, 1.0);
-        vec2  slantedXZ = p.xz - wDir * (dropFrac * (120.0 + wSpd * 18.0));
-        vec2  advectXZ  = slantedXZ - wDir * (envTime() * max(wSpd, 4.0) * 0.45);
+        // Coordonnées ancrées au monde + advection du vent (identiques à cloud_weather_map.comp).
+        vec2  mapXZ     = uWeatherCenterMod + (p.xz - uWeatherOriginRel);
+        float dropFrac  = clamp((uCloudBottom - p.y) / max(uCloudBottom - seaMin, 200.0), 0.0, 1.0);
+        vec2  slantedXZ = mapXZ - wDir * (dropFrac * (160.0 + wSpd * 12.0));
+        vec2  flowXZ    = slantedXZ - wDir * (envTime() * 14.0);
 
-        // Colonnes discrètes (500-800 m) + stries verticales fines (60-110 m).
-        float macroCol  = 0.65 * ShaftNoise2D(advectXZ / 620.0 + vec2(3.1, 7.4))
-                        + 0.35 * ShaftNoise2D(advectXZ / 280.0 - vec2(5.2, 1.9));
-        float fineCol   = ShaftNoise2D(advectXZ / 85.0 + vec2(0.0, envTime() * 0.25));
-        float fallWave  = 0.5 + 0.5 * sin(p.y * 0.022 + envTime() * 9.5 + fineCol * 6.2831);
-        float streaks   = mix(0.35, 1.25, fineCol) * (0.78 + 0.22 * fallWave);
+        float macroCol = 0.65 * ShaftNoise2D(slantedXZ / 850.0 + vec2(3.1, 7.4))
+                       + 0.35 * ShaftNoise2D(flowXZ / 380.0 - vec2(5.2, 1.9));
 
-        float precipMask = smoothstep(0.18, 0.90, precip);
-        float columnMask = smoothstep(0.28, 0.82, macroCol * mix(0.65, 1.15, precipMask));
+        float precipMask = smoothstep(0.28, 0.88, precip);
+        float columnMask = smoothstep(0.32, 0.78, macroCol * mix(0.65, 1.15, precipMask));
         if (columnMask <= 1e-3) continue;
 
         float nearFade = smoothstep(tMin, tMin + 450.0, t);
-        float topFade  = smoothstep(uCloudBottom + 120.0, uCloudBottom - 180.0, p.y);
+        float topFade  = smoothstep(uCloudBottom + 120.0, uCloudBottom - 200.0, p.y);
         float farFade  = 1.0 - smoothstep(uMaxDistance * 0.72, uMaxDistance, t);
-        float sigma    = uStrength * outsideRain * precipMask * columnMask * streaks * 0.00135
+        float sigma    = uStrength * outsideRain * precipMask * columnMask * 0.00095
                        * nearFade * topFade * farFade;
         if (sigma <= 1e-6) continue;
 
         float cloudVis = CloudShadowSample(p, L, false);
-        vec3  direct   = E0 * LightTransmittance(p.y, L, angR) * cloudVis * phase * 0.45;
+        vec3  direct   = E0 * LightTransmittance(p.y, L, angR) * cloudVis * phase * 0.25;
         vec3  lGlow    = vec3(0.0);
         if (uLightningIntensity > 0.001) {
             float dL = length(p - uLightningPos);
@@ -161,8 +162,7 @@ void main() {
                 lGlow    = vec3(0.72, 0.84, 1.0) * (uLightningIntensity * max(refLum * 4.5, 0.4) * fl * fl * fl);
             }
         }
-        // Plus sombre au cœur de la trombe, bords argentés à contre-jour.
-        vec3  S     = sigma * (baseAmb * mix(0.62, 0.95, cloudVis) + direct + lGlow);
+        vec3  S     = sigma * (baseAmb * mix(0.70, 0.98, cloudVis) + direct + lGlow);
         float fgFog = exp(-max(WeatherFogOpticalDepth(t, dir.y), 0.0));
         float Tstep = exp(-sigma * dt);
         Lsum += T * fgFog * (S - S * Tstep) / max(sigma, 1e-7);

@@ -988,6 +988,7 @@ private:
         const gpu::ShaderProgram& p  = *rainShaftsProg_;
         p.Set("uAtmoAvailable",      sh.atmoAvailable);
         p.Set("uWeatherOriginRel",   weatherOriginRel_);
+        p.Set("uWeatherCenterMod",   weatherCenterMod_);
         p.Set("uWeatherExtent",      weatherMapExtent_);
         p.Set("uCloudBottom",        cloudBottom_);
         p.Set("uStrength",           rainShaftsStrength_);

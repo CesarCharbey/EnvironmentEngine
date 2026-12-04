@@ -98,10 +98,10 @@ float LinearSceneDepth(vec2 uv) {
     return envIsSky(d) ? 1.0e7 : envLinearDepth(d);
 }
 
-// Suréchantillonnage bilatéral 3 × 3 des god rays : poids spatial × ressemblance de profondeur relative
-// (évite les blocs 2 × 2 sur les angles rasants tout en préservant les silhouettes de montagnes).
-vec4 GodRaysAt(vec2 uv, float centerDepth) {
-    ivec2 size = textureSize(uGodRays, 0);
+// Suréchantillonnage bilatéral 3 × 3 générique (god rays et rideaux de pluie demi-résolution) :
+// poids spatial × ressemblance de profondeur relative (préserve netteté des silhouettes de montagnes).
+vec4 BilateralHalfResAt(sampler2D halfTex, vec2 uv, float centerDepth) {
+    ivec2 size = textureSize(halfTex, 0);
     vec2  st   = uv * vec2(size) - 0.5;
     ivec2 c    = ivec2(floor(st + 0.5));
     float z0   = envIsSky(centerDepth) ? 1.0e7 : envLinearDepth(centerDepth);
@@ -114,7 +114,7 @@ vec4 GodRaysAt(vec2 uv, float centerDepth) {
             float zq = LinearSceneDepth((vec2(q) + 0.5) / vec2(size));
             float dz = abs(zq - z0) / max(z0, 1.0);
             float w  = exp(-dot(dq, dq) * 0.65 - min(dz, 2.0) * 6.0) + 1e-4;
-            acc  += texelFetch(uGodRays, q, 0) * w;
+            acc  += texelFetch(halfTex, q, 0) * w;
             wsum += w;
         }
     return acc / wsum;
@@ -130,7 +130,7 @@ void main() {
     float Tpart      = clamp(sc.a, 0.0, 1.0);
     float sceneDepth = textureLod(uSceneDepth, vUv, 0.0).r;
     bool  skyPixel   = envIsSky(sceneDepth);
-    vec4  gr         = uGodRaysAvailable ? GodRaysAt(vUv, sceneDepth) : vec4(0.0, 0.0, 0.0, 1.0);
+    vec4  gr         = uGodRaysAvailable ? BilateralHalfResAt(uGodRays, vUv, sceneDepth) : vec4(0.0, 0.0, 0.0, 1.0);
     float sigmaW     = WeatherFogSigma();
     bool  drawClouds = uCloudsAvailable && !GeometryInFrontOfClouds(vUv, sceneDepth);
 
@@ -186,7 +186,7 @@ void main() {
         }
     }
     if (uRainShaftsAvailable) {
-        vec4 rs = textureLod(uRainShafts, vUv, 0.0);
+        vec4 rs = BilateralHalfResAt(uRainShafts, vUv, sceneDepth);
         hdr = hdr * rs.a + rs.rgb;
     }
     hdr += gr.rgb;  // soleil diffusé par le brouillard, ombré par les nuages et le relief (géométrie)
