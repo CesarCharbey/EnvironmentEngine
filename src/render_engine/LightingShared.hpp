@@ -54,6 +54,17 @@ struct CloudParams {
     glm::ivec2 originChunk{0};
 };
 
+/// État de l'éclair courant (intra-nuageux ou arc nuage-sol), publié par VolumetricGodRaysSystem (Update).
+struct LightningState {
+    glm::vec3  startPosRel{0.0f};      ///< sommet de l'éclair (dans le nuage), relatif à originChunk
+    glm::vec3  endPosRel{0.0f};        ///< pied de l'éclair (sol / océan), relatif à originChunk
+    float      intensity = 0.0f;       ///< enveloppe courante [0, ~2] (0 = inactif)
+    float      branchIntensity = 0.0f; ///< enveloppe des branches secondaires
+    float      progress = 1.0f;        ///< progression du traceur [0, 1]
+    bool       hasBolt = false;        ///< true = arc nuage-sol, false = intra-nuageux
+    glm::ivec2 originChunk{0};         ///< origine de rendu associée
+};
+
 struct LightingShared {
     // --- Réglages (panneau de DeferredLightingSystem) ---
     float sunScale               = 1.0f;
@@ -83,6 +94,9 @@ struct LightingShared {
 
     // --- Nuages : écrit par VolumetricGodRaysSystem avec la carte météo, lu par la capture de l'IBL ---
     CloudParams clouds;
+
+    // --- Éclairage dynamique d'orage : écrit par VolumetricGodRaysSystem (Update), lu par surfaces/eau/pluie ---
+    LightningState lightning;
 
     // --- Réglages d'exposition (panneau de VolumetricGodRaysSystem) ---
     float exposureCompensationEv = 1.0f;
@@ -158,13 +172,16 @@ struct alignas(16) SurfaceLightingUbo {
     glm::vec4  focusChunkOrigin{0.0f};  ///< xyz=focusChunkOrigin, w=0
     glm::vec4  cloudShadow0{0.0f};   ///< xy=cloudShadowOrigin + shift, z=cloudLayerAltitude, w=cloudShadowExtent
     glm::vec4  cloudShadow1{0.0f};   ///< xyz=cloudShadowLight, w=0
+    glm::vec4  lightning0{0.0f};     ///< xyz=startPos + shift, w=intensity
+    glm::vec4  lightning1{0.0f};     ///< xyz=endPos + shift,   w=hasBolt ? 1.0f : 0.0f
 };
-static_assert(sizeof(SurfaceLightingUbo) == 8 * 16, "SurfaceLightingUbo: layout std140");
+static_assert(sizeof(SurfaceLightingUbo) == 10 * 16, "SurfaceLightingUbo: layout std140");
 
 /// Construit l'UBO d'éclairage de surface pour la frame courante.
 inline SurfaceLightingUbo BuildSurfaceLightingUbo(glm::ivec2 renderOriginChunk) {
-    const LightingShared& s     = SharedLighting();
-    const glm::vec2       shift = glm::vec2(s.cloudShadowOriginChunk - renderOriginChunk) * kChunkSizeMeters;
+    const LightingShared& s      = SharedLighting();
+    const glm::vec2       shift  = glm::vec2(s.cloudShadowOriginChunk - renderOriginChunk) * kChunkSizeMeters;
+    const glm::vec2       lShift = glm::vec2(s.lightning.originChunk - renderOriginChunk) * kChunkSizeMeters;
     SurfaceLightingUbo    u;
     u.flags0 = {s.gbufferAvailable ? 1 : 0, s.iblAvailable ? 1 : 0, s.cloudShadowAvailable ? 1 : 0,
                 s.specularOcclusion ? 1 : 0};
@@ -176,6 +193,10 @@ inline SurfaceLightingUbo BuildSurfaceLightingUbo(glm::ivec2 renderOriginChunk) 
     u.focusChunkOrigin = glm::vec4(s.focusChunkOrigin, 0.0f);
     u.cloudShadow0     = glm::vec4(s.cloudShadowOrigin + shift, s.cloudLayerAltitude, s.cloudShadowExtent);
     u.cloudShadow1     = glm::vec4(s.cloudShadowLight, 0.0f);
+    u.lightning0       = glm::vec4(s.lightning.startPosRel + glm::vec3(lShift.x, 0.0f, lShift.y),
+                                   s.lightning.intensity);
+    u.lightning1       = glm::vec4(s.lightning.endPosRel + glm::vec3(lShift.x, 0.0f, lShift.y),
+                                   s.lightning.hasBolt ? 1.0f : 0.0f);
     return u;
 }
 

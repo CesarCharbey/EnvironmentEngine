@@ -301,6 +301,12 @@ void main() {
     float pSun  = diffuseWeight * max(sunDir.y, 0.05) + forwardBoost * PhaseHenyeyGreenstein(dot(viewDir, sunDir), hgG);
     float pMoon = diffuseWeight * max(moonDir.y, 0.05) + forwardBoost * PhaseHenyeyGreenstein(dot(viewDir, moonDir), hgG);
     vec3  lit   = albedo * (skyIrr / PI * skyBoost + sunE * pSun + moonE * pMoon);
+    if (uSurfLightningIntensity > 0.001) {
+        vec3  lightL;
+        vec3  lightE = LightningIlluminanceAt(P, lightL);
+        float pLight = diffuseWeight + forwardBoost * 0.6 * PhaseHenyeyGreenstein(dot(viewDir, lightL), hgG);
+        lit += albedo * lightE * pLight;
+    }
 
     vec2 corner = kQuad[gl_VertexID];
     vec3 worldV = P + rightVec * corner.x + upVec * corner.y;

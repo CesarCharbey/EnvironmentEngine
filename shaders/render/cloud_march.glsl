@@ -236,16 +236,18 @@ vec4 MarchClouds(vec3 cam, vec3 dir, float tA, float tB, int steps, int lightSte
             vec3 S = sigma * (E * ms + skyAmb * mix(0.35, 1.0, hFrac) * ambDepth * ambAO);
 
             // Lueur interne d'éclair (Nubis Evolved 2022) : rayon fini (zéro fuite au loin)
-            // et intensité calée sur la luminance du ciel (cohérente avec l'auto-exposition jour/nuit).
+            // et intensité calée sur la luminance de référence jour/nuit (cohérente avec l'auto-exposition).
             if (uLightningIntensity > 0.001) {
-                const float kLightningRadius = 4500.0;  // m : portée maximale stricte de l'éclair
+                const float kLightningRadius = 5500.0;  // m : portée maximale stricte de l'éclair
                 float dL = length(p - uLightningPos);
                 if (dL < kLightningRadius) {
                     float falloff    = 1.0 - dL / kLightningRadius;
                     float atten      = falloff * falloff * falloff;  // décroissance douce -> 0 exact au bord
                     float ambLum     = dot(skyAmb, vec3(0.2126, 0.7152, 0.0722));
-                    float flashScale = max(ambLum * 8.0, 0.6);       // adapté au jour comme à la nuit
-                    float hGrad      = mix(0.35, 1.0, hFrac);
+                    float sunRef     = max(sunDir.y, 0.0) * uEnv.sunDirIlluminance.w / PI;
+                    float refLum     = max(ambLum, max(0.18 * sunRef, 0.02));
+                    float flashScale = max(refLum * 12.0, 0.8);      // adapté au jour comme à la nuit
+                    float hGrad      = mix(0.65, 1.0, hFrac);
                     float glow       = uLightningIntensity * flashScale * hGrad * atten
                                      * (0.35 + 0.65 * clamp(dimProfile, 0.0, 1.0));
                     S += sigma * vec3(0.72, 0.84, 1.0) * glow;

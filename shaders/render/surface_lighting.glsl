@@ -27,6 +27,8 @@ layout(std140, binding = UBO_PostParams) uniform SurfaceLightingBlock {
     vec4  focusChunkOrigin;
     vec4  cloudShadow0;
     vec4  cloudShadow1;
+    vec4  lightning0;
+    vec4  lightning1;
 } uLight;
 
 #define uGBufferAvailable     (uLight.flags0.x != 0)
@@ -53,6 +55,10 @@ layout(std140, binding = UBO_PostParams) uniform SurfaceLightingBlock {
 #define uCloudLayerAltitude   (uLight.cloudShadow0.z)
 #define uCloudShadowExtent    (uLight.cloudShadow0.w)
 #define uCloudShadowLight     (uLight.cloudShadow1.xyz)
+#define uSurfLightningStart     (uLight.lightning0.xyz)
+#define uSurfLightningIntensity (uLight.lightning0.w)
+#define uSurfLightningEnd       (uLight.lightning1.xyz)
+#define uSurfLightningHasBolt   (uLight.lightning1.w > 0.5)
 
 const float kHalfMax = 65000.0;  // borne du RGBA16F de scene.color
 
@@ -121,6 +127,43 @@ vec3 DirectLight(Surface s, vec3 V, vec3 L, vec3 E) {
     vec3 specular = D_GGX(NoH, s.alpha) * V_SmithGGXCorrelated(NoV, NoL, s.alpha) * F;
     vec3 diffuse  = (vec3(1.0) - F) * s.diffuseColor / PI;
     return (diffuse + specular) * E * NoL;
+}
+
+// Éclairement (lux) et direction vers la source d'éclair (segment nuage-sol ou point intra-nuageux).
+vec3 LightningIlluminanceAt(vec3 P, out vec3 outL) {
+    outL = vec3(0.0, 1.0, 0.0);
+    if (uSurfLightningIntensity <= 0.001) return vec3(0.0);
+
+    vec3 Q = uSurfLightningStart;
+    if (uSurfLightningHasBolt) {
+        vec3  seg     = uSurfLightningEnd - uSurfLightningStart;
+        float segLen2 = max(dot(seg, seg), 1e-4);
+        float tSeg    = clamp(dot(P - uSurfLightningStart, seg) / segLen2, 0.0, 1.0) * 0.80;
+        Q = uSurfLightningStart + seg * tSeg;
+    }
+
+    vec3  toQ   = Q - P;
+    float d     = length(toQ);
+    outL        = d > 1e-3 ? toQ / d : vec3(0.0, 1.0, 0.0);
+    float range = uSurfLightningHasBolt ? 7500.0 : 9500.0;
+    if (d >= range) return vec3(0.0);
+
+    float ratio      = d / range;
+    float win        = max(1.0 - ratio * ratio, 0.0);
+    float atten      = (win * win) / (1.0 + (d / 1100.0) * (d / 1100.0));
+    float skyLum     = Luminance(SkyAverage());
+    float sunRef     = max(normalize(envSunDirection()).y, 0.0) * uEnv.sunDirIlluminance.w * uSunScale / PI;
+    float refLum     = max(skyLum, max(0.18 * sunRef, 0.02));
+    float nightBoost = mix(3.2, 1.0, smoothstep(0.05, 5.0, skyLum));
+    float scale      = uSurfLightningHasBolt ? 4.2 : 1.6;
+    return vec3(0.72, 0.84, 1.0) * (uSurfLightningIntensity * refLum * PI * scale * nightBoost * atten);
+}
+
+vec3 LightningDirect(Surface s, vec3 P, vec3 V) {
+    if (uSurfLightningIntensity <= 0.001) return vec3(0.0);
+    vec3 L;
+    vec3 E = LightningIlluminanceAt(P, L);
+    return DirectLight(s, V, L, E);
 }
 
 // Ombre des nuages (clouds.shadowMap, VolumetricGodRaysSystem / cloud_shadow.comp, mêmes formules) :
@@ -405,6 +448,16 @@ vec3 ApplyHeightFog(vec3 color, vec3 P, vec3 rayDir, float dist, float sunShadow
 
     vec3 sunTerm, moonTerm;
     vec3 ambient = FogInscatter(P, rayDir, sunTerm, moonTerm);
+    if (uSurfLightningIntensity > 0.001) {
+        vec3  lDir       = normalize(uSurfLightningStart - envCameraPosition());
+        float cosL       = max(dot(rayDir, lDir), 0.0);
+        float skyLum     = Luminance(SkyAverage());
+        float sunRef     = max(normalize(envSunDirection()).y, 0.0) * uEnv.sunDirIlluminance.w * uSunScale / PI;
+        float refLum     = max(skyLum, max(0.18 * sunRef, 0.02));
+        float nightBoost = mix(3.2, 1.0, smoothstep(0.05, 5.0, skyLum));
+        ambient += vec3(0.72, 0.84, 1.0) * uSurfLightningIntensity * refLum * nightBoost
+                 * (0.12 + 0.35 * pow(cosL, 4.0));
+    }
     // Part de l'astre dominant : tronçon [0, dist] entier, ou seulement [uGodRayDistance, dist] quand les god
     // rays (ombres des nuages et du relief) calculent déjà le premier tronçon (pas de double compte).
     float mainWeight = fog;

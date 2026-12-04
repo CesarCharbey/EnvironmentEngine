@@ -28,6 +28,13 @@ uniform bool  uGodRaysAvailable;
 // a facteur des rayons crépusculaires appliqué à la sky-view (ciel seulement ; 1 sur la géométrie).
 layout(binding = TEX_GodRays) uniform sampler2D uGodRays;
 uniform float uCloudBottom;  // m : base de la couche (rejet du relief situé devant les nuages)
+// Cible et bloom de l'arc d'éclair (liés sur des slots inutilisés par le tonemap).
+layout(binding = TEX_CloudShadow) uniform sampler2D uLightningTex;
+layout(binding = TEX_BlueNoise)   uniform sampler2D uLightningBloom;
+uniform bool  uLightningBoltAvailable;
+uniform vec3  uLightningPos;
+uniform float uLightningIntensity;
+uniform bool  uLightningHasBolt;
 
 uniform bool  uDataView;      // vue de debug « données brutes » : ni exposition ni tonemap
 uniform int   uTonemapper;    // 0 ACES, 1 AgX, 2 Reinhard étendu, 3 Khronos PBR Neutral
@@ -152,7 +159,21 @@ void main() {
             float tauW    = WeatherFogOpticalDepth(distSky, sinElev);
             float fogSky  = 1.0 - exp(-max(tauW, 0.0));
             float sunAtten;
-            bg = mix(bg, WeatherFogAmbient(SkyAverage(), sunAtten), fogSky);
+            vec3  fogAmb  = WeatherFogAmbient(SkyAverage(), sunAtten);
+            // Diffusion de l'éclair dans la brume de pluie : évite que le brouillard d'averse
+            // n'éteigne complètement les éclairs intra-nuageux et illumine localement la couche.
+            if (uLightningIntensity > 0.001) {
+                vec3  lDir       = normalize(uLightningPos - envCameraPosition());
+                float cosL       = max(dot(dir, lDir), 0.0);
+                float skyLum     = Luminance(SkyAverage());
+                float sunRef     = max(normalize(envSunDirection()).y, 0.0) * uEnv.sunDirIlluminance.w * uSunScale / PI;
+                float refLum     = max(skyLum, max(0.18 * sunRef, 0.02));
+                float nightBoost = mix(2.2, 1.0, smoothstep(0.05, 5.0, skyLum));
+                fogAmb += vec3(0.72, 0.84, 1.0) * uLightningIntensity * refLum * nightBoost
+                        * (0.20 + 2.4 * pow(cosL, 6.0)) * (uLightningHasBolt ? 1.35 : 1.0);
+                fogSky *= 1.0 - 0.35 * clamp(uLightningIntensity, 0.0, 1.0) * pow(cosL, 4.0);
+            }
+            bg = mix(bg, fogAmb, fogSky);
         }
         hdr = part + Tpart * bg;
     } else {
@@ -163,6 +184,10 @@ void main() {
         }
     }
     hdr += gr.rgb;  // soleil diffusé par le brouillard, ombré par les nuages et le relief (géométrie)
+    if (uLightningBoltAvailable) {
+        hdr += textureLod(uLightningTex, vUv, 0.0).rgb
+             + textureLod(uLightningBloom, vUv, 0.0).rgb * 0.75;
+    }
     if (uMoonlightShift) hdr = MoonlightShift(hdr);
     vec3 c = hdr * vExposure;
     if      (uTonemapper == 1) c = AgX(c);

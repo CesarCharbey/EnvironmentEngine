@@ -235,8 +235,9 @@ void main() {
                    * sunCloud * sunShadow * uSunScale;
         vec3 moonE = MoonIlluminanceTOA() * LightTransmittance(P.y, moonDir, MoonAngularRadius())
                    * moonCloud * moonShadow * uMoonScale;
-        vec3 sunL  = DirectLight(s, V, sunDir, sunE);
-        vec3 moonL = DirectLight(s, V, moonDir, moonE);
+        vec3 sunL       = DirectLight(s, V, sunDir, sunE);
+        vec3 moonL      = DirectLight(s, V, moonDir, moonE);
+        vec3 lightningL = LightningDirect(s, P, V);
 
         // --- Ambiant ---
         vec3 ambD, ambS;
@@ -256,7 +257,7 @@ void main() {
             case 9:  color = vec3(sunShadow, moonShadow, sunShadow); break;  // blanc = éclairé, vert = lune seule
             case 10: color = vec3(gVxao); break;                             // VXAO : 1 = ciel entièrement visible
             case 11: color = gVxgiRadiance; break;                           // lumière indirecte reçue (E/π)
-            default: color = ApplyHeightFog(sunL + moonL + ambient, P, rayDir, dist, sunShadow, moonShadow); break;
+            default: color = ApplyHeightFog(sunL + moonL + lightningL + ambient, P, rayDir, dist, sunShadow, moonShadow); break;
         }
     }
 

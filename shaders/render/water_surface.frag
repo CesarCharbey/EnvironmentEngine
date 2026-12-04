@@ -247,7 +247,10 @@ void main() {
                * CloudShadow(P, sunDir) * uSunScale;
     vec3 moonE = MoonIlluminanceTOA() * LightTransmittance(P.y, moonDir, MoonAngularRadius())
                * CloudShadow(P, moonDir) * uMoonScale;
-    vec3 specDirect = DirectLight(s, V, sunDir, sunE * sunShadow) + DirectLight(s, V, moonDir, moonE * moonShadow);
+    vec3 specDirect = DirectLight(s, V, sunDir, sunE * sunShadow) + DirectLight(s, V, moonDir, moonE * moonShadow)
+                    + LightningDirect(s, P, V);
+    vec3 lightDirL  = vec3(0.0, 1.0, 0.0);
+    vec3 lightE     = uSurfLightningIntensity > 0.001 ? LightningIlluminanceAt(P, lightDirL) : vec3(0.0);
 
     // --- Réflexion de l'environnement ---
     vec3 R = reflect(rayDir, N);
@@ -310,8 +313,8 @@ void main() {
     // Diffusion simple : soleil (transmis par la surface) + ciel, diffusés vers l'œil (phase ~ isotrope,
     // la lumière s'atténue aussi en descendant : facteur 1/2 pour un milieu épais).
     vec3 skyIrr  = (uIblAvailable ? texture(uIblIrradiance, up).rgb * PI : PI * SkyAverage()) * uIblScale;
-    vec3 inLight = (sunE * sunShadow * max(sunDir.y, 0.0) + moonE * moonShadow * max(moonDir.y, 0.0)) * (1.0 - kWaterF0)
-                 + skyIrr;
+    vec3 inLight = (sunE * sunShadow * max(sunDir.y, 0.0) + moonE * moonShadow * max(moonDir.y, 0.0)
+                  + lightE * max(lightDirL.y, 0.0)) * (1.0 - kWaterF0) + skyIrr;
     vec3 scatter = sigmaS / max(sigmaT, vec3(1e-4)) * inLight / (4.0 * PI) * 0.5 * (1.0 - Tview);
     vec3 under   = bottom * Tview * Tdown + scatter;
 
@@ -322,7 +325,7 @@ void main() {
     // Écume : diffuseur blanc (océan).
     if (foam > 0.0) {
         vec3 foamL = 0.85 * (sunE * sunShadow * max(dot(N, sunDir), 0.0) + moonE * moonShadow * max(dot(N, moonDir), 0.0)
-                           + skyIrr) / PI;
+                           + lightE * max(dot(N, lightDirL), 0.0) + skyIrr) / PI;
         color = mix(color, foamL, foam * 0.9);
     }
 

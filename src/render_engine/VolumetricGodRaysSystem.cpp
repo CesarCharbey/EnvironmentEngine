@@ -39,6 +39,8 @@
 #include <algorithm>
 #include <cmath>
 #include <cstdint>
+#include <span>
+#include <vector>
 
 #include "contracts/ISystemModule.hpp"
 #include "contracts/WorldContracts.hpp"
@@ -51,6 +53,7 @@
 #include "core/gpu/Texture2D.hpp"
 #include "core/gpu/Texture3D.hpp"
 #include "render_engine/LightingShared.hpp"
+#include "render_engine/LightningBolt.hpp"
 
 namespace env::render {
 namespace {
@@ -80,11 +83,16 @@ public:
         weatherProg_ = &ctx.shaders.LoadCompute("render.cloud_weather_map", "render/cloud_weather_map.comp");
         cloudsProg_  = &ctx.shaders.LoadCompute("render.volumetric_clouds", "render/volumetric_clouds.comp");
         shadowProg_  = &ctx.shaders.LoadCompute("render.cloud_shadow", "render/cloud_shadow.comp");
-        reprojectProg_ = &ctx.shaders.LoadCompute("render.cloud_reproject", "render/cloud_reproject.comp");
-        godRaysProg_   = &ctx.shaders.LoadCompute("render.volumetric_godrays", "render/volumetric_godrays.comp");
+        reprojectProg_      = &ctx.shaders.LoadCompute("render.cloud_reproject", "render/cloud_reproject.comp");
+        godRaysProg_        = &ctx.shaders.LoadCompute("render.volumetric_godrays", "render/volumetric_godrays.comp");
+        lightningBoltProg_  = &ctx.shaders.LoadGraphics("render.lightning_bolt", "render/lightning_bolt.vert",
+                                                        "render/lightning_bolt.frag");
+        lightningBloomProg_ = &ctx.shaders.LoadCompute("render.lightning_bloom", "render/lightning_bloom.comp");
         cloudUbo_.Create(sizeof(CloudParamsUbo), GL_DYNAMIC_STORAGE_BIT, nullptr, "clouds.paramsUbo");
         surfaceLightingUbo_.Create(sizeof(SurfaceLightingUbo), GL_DYNAMIC_STORAGE_BIT, nullptr,
                                    "godrays.surfaceLightingUbo");
+        boltSegmentsBuffer_.Create(static_cast<GLsizeiptr>(kMaxLightningSegments * sizeof(LightningSegmentGpu)),
+                                   GL_DYNAMIC_STORAGE_BIT, nullptr, "lightning.segments");
         // Les textures sont allouées au premier Render() (Init n'émet aucune commande GPU).
     }
 
@@ -143,41 +151,109 @@ public:
         cirrusOffset_ = glm::vec2(static_cast<float>(WrapPositive(originX - 1.6 * windOffset_[0], dc)),
                                   static_cast<float>(WrapPositive(originZ - 1.6 * windOffset_[1], dc)));
 
-        // --- Éclairs internes (orage : forte pluie + couverture, ou bouton manuel) ---
+        // --- Éclairs (intra-nuageux + arcs nuage-sol à pluie max) ---
         if (hasPrevFrame_ && ctx.renderOriginShifted && lightningTimer_ > 0.0f) {
             const glm::vec2 shift = glm::vec2(lastOriginChunk_ - ctx.renderOriginChunk) * kChunkSizeMeters;
-            lightningPosRel_.x += shift.x;
-            lightningPosRel_.z += shift.y;
+            lightningPosRel_.x    += shift.x;
+            lightningPosRel_.z    += shift.y;
+            lightningEndPosRel_.x += shift.x;
+            lightningEndPosRel_.z += shift.y;
         }
-        lightningIntensity_ = 0.0f;
+        constexpr float kLightningDuration = 0.42f;
+        lightningIntensity_       = 0.0f;
+        lightningBranchIntensity_ = 0.0f;
+        lightningProgress_        = 1.0f;
         if (lightningEnabled_) {
-            const float dt    = static_cast<float>(ctx.time.dt);
-            const bool  storm = ctx.environment.weather.x > 0.45f && ctx.environment.weatherExtra.x > 0.55f;
+            const float dt      = static_cast<float>(ctx.time.dt);
+            const float rain    = std::clamp(ctx.environment.weather.x, 0.0f, 1.0f);
+            const float cov     = std::clamp(ctx.environment.weatherExtra.x, 0.0f, 1.0f);
+            const bool  storm   = rain > 0.45f && cov > 0.45f;
+            const bool  maxRain = rain >= 0.85f && cov >= 0.60f;
+            if (storm && !wasStorm_) {
+                lightningCooldown_ = std::min(lightningCooldown_, 1.2f);
+            }
+            wasStorm_ = storm;
+
             auto NextRand = [&]() {
                 lightningRng_ = lightningRng_ * 1664525u + 1013904223u;
                 return static_cast<float>(lightningRng_ >> 8u) * (1.0f / 16777216.0f);
             };
+            const bool manualTrigger = triggerCloud_ || triggerBolt_;
             if (lightningTimer_ <= 0.0f) {
                 if (storm) lightningCooldown_ -= dt;
-                if (triggerLightning_ || (storm && lightningCooldown_ <= 0.0f)) {
-                    triggerLightning_ = false;
-                    // Position autour de la caméra (2 à 10 km), au cœur de la couche nuageuse.
-                    const float angle = NextRand() * 6.2831853f;
-                    const float dist  = 2000.0f + NextRand() * 8000.0f;
-                    const float alt   = cloudBottom_ + (0.35f + 0.35f * NextRand()) * (cloudTop_ - cloudBottom_);
-                    lightningPosRel_  = glm::vec3(ctx.environment.cameraPosition.x + std::cos(angle) * dist, alt,
-                                                  ctx.environment.cameraPosition.z + std::sin(angle) * dist);
-                    lightningTimer_    = 0.38f;
-                    lightningCooldown_ = 2.0f + NextRand() * 5.0f;
+                if (manualTrigger || (storm && lightningCooldown_ <= 0.0f)) {
+                    const bool hasBolt =
+                        triggerBolt_ || (!triggerCloud_ && boltEnabled_ && maxRain && NextRand() < boltChance_);
+                    triggerCloud_ = false;
+                    triggerBolt_  = false;
+
+                    const glm::vec3 camFwd = -glm::vec3(ctx.environment.invView[2]);
+                    const float     camYaw = std::atan2(camFwd.z, camFwd.x);
+                    const float     angle  = (manualTrigger || NextRand() < 0.80f)
+                                               ? camYaw + (NextRand() - 0.5f) * glm::radians(100.0f)
+                                               : NextRand() * 6.2831853f;
+                    const float thick = std::max(cloudTop_ - cloudBottom_, 100.0f);
+
+                    if (hasBolt) {
+                        const float dist     = 650.0f + NextRand() * 2400.0f;
+                        const float startAlt = cloudBottom_ + (0.12f + 0.25f * NextRand()) * thick;
+                        lightningPosRel_     = glm::vec3(ctx.environment.cameraPosition.x + std::cos(angle) * dist,
+                                                         startAlt,
+                                                         ctx.environment.cameraPosition.z + std::sin(angle) * dist);
+                        const float footX    = lightningPosRel_.x + (NextRand() - 0.5f) * 500.0f;
+                        const float footZ    = lightningPosRel_.z + (NextRand() - 0.5f) * 500.0f;
+                        const float endY     = ctx.environment.waterTime.x - 80.0f;
+                        lightningEndPosRel_  = glm::vec3(footX, endY, footZ);
+                        GenerateLightningBolt(lightningPosRel_, lightningEndPosRel_, lightningRng_, boltSegments_);
+                        boltSegmentCount_    = boltSegments_.size();
+                        boltOriginChunk_     = ctx.renderOriginChunk;
+                        boltBufferDirty_     = true;
+                    } else {
+                        const float dist     = 1200.0f + NextRand() * 3800.0f;
+                        const float startAlt = cloudBottom_ + (0.20f + 0.35f * NextRand()) * thick;
+                        lightningPosRel_     = glm::vec3(ctx.environment.cameraPosition.x + std::cos(angle) * dist,
+                                                         startAlt,
+                                                         ctx.environment.cameraPosition.z + std::sin(angle) * dist);
+                        lightningEndPosRel_  = lightningPosRel_;
+                        boltSegmentCount_    = 0;
+                    }
+
+                    lightningHasBolt_  = hasBolt;
+                    lightningTimer_    = kLightningDuration;
+                    lightningCooldown_ = maxRain ? (1.4f + NextRand() * 3.0f) : (2.2f + NextRand() * 4.5f);
                 }
             } else {
                 lightningTimer_ = std::max(0.0f, lightningTimer_ - dt);
-                // Double flash réaliste sur 0,38 s (stable avec la reprojection 2×2).
-                const float u  = 1.0f - lightningTimer_ / 0.38f;
-                const float p1 = std::exp(-std::pow((u - 0.12f) / 0.08f, 2.0f));
-                const float p2 = 0.85f * std::exp(-std::pow((u - 0.42f) / 0.14f, 2.0f));
-                lightningIntensity_ = p1 + p2;  // enveloppe normalisée (mise à l'échelle dans le shader)
             }
+
+            if (lightningTimer_ > 0.0f) {
+                const float u          = 1.0f - lightningTimer_ / kLightningDuration;
+                lightningProgress_     = lightningHasBolt_ ? std::clamp(u / 0.10f, 0.05f, 1.0f) : 1.0f;
+                const float p1         = std::exp(-std::pow((u - 0.14f) / 0.07f, 2.0f));
+                const float p2         = 0.80f * std::exp(-std::pow((u - 0.46f) / 0.13f, 2.0f));
+                const float leaderFade = 1.0f - glm::smoothstep(0.08f, 0.14f, u);
+                const float leaderGlow = lightningHasBolt_ ? (0.25f * leaderFade) : 0.0f;
+                lightningIntensity_       = (p1 + p2 + leaderGlow) * lightningStrength_;
+                lightningBranchIntensity_ = (p1 + 0.45f * p2 + 0.60f * leaderGlow) * lightningStrength_;
+            } else {
+                lightningHasBolt_ = false;
+            }
+        } else {
+            lightningTimer_   = 0.0f;
+            lightningHasBolt_ = false;
+            wasStorm_         = false;
+            triggerCloud_     = false;
+            triggerBolt_      = false;
+        }
+        {
+            LightningState& ls = SharedLighting().lightning;
+            ls.startPosRel     = lightningPosRel_;
+            ls.endPosRel       = lightningEndPosRel_;
+            ls.intensity       = lightningIntensity_;
+            ls.branchIntensity = lightningBranchIntensity_;
+            ls.progress        = lightningProgress_;
+            ls.hasBolt         = lightningHasBolt_ && lightningIntensity_ > 0.0f;
+            ls.originChunk     = ctx.renderOriginChunk;
         }
 
         // --- Ombre des nuages : carte centrée sur la caméra, calée sur un texel (coordonnées absolues) ---
@@ -223,6 +299,34 @@ public:
             godRaysSize_         = gs;
             godRaysHistoryValid_ = false;
             ctx.blackboard.PublishTexture(env::bb::VolumetricGodRays, godRaysTargets_[godRaysCurrent_], kProducer);
+        }
+
+        // --- Éclairs nuage-sol : cible pleine résolution + bloom quart de résolution ---
+        if (!lightningFbo_.IsValid()) {
+            gpu::Framebuffer::Desc d;
+            d.width       = w;
+            d.height      = h;
+            d.depthFormat = 0;
+            d.colors      = {{GL_RGBA16F, {}, "lightning.color"}};
+            d.debugName   = "lightning.fbo";
+            lightningFbo_.Create(d);
+        } else {
+            lightningFbo_.Resize(w, h);
+        }
+        const glm::ivec2 bs((w + 3) / 4, (h + 3) / 4);
+        if (bs != lightningBloomSize_) {
+            gpu::Texture2D::Desc d;
+            d.width          = bs.x;
+            d.height         = bs.y;
+            d.internalFormat = GL_RGBA16F;
+            d.debugName      = "lightning.bloom0";
+            lightningBloom_[0].Create(d);
+            d.debugName      = "lightning.bloom1";
+            lightningBloom_[1].Create(d);
+            const float zero[4] = {0.0f, 0.0f, 0.0f, 0.0f};
+            lightningBloom_[0].Clear(GL_RGBA, GL_FLOAT, zero);
+            lightningBloom_[1].Clear(GL_RGBA, GL_FLOAT, zero);
+            lightningBloomSize_ = bs;
         }
         // Distance prise en charge par les god rays : l'éclairage n'y diffuse plus l'astre dominant dans son
         // brouillard (pas de double compte). 0 sans tonemap (repli LDR de l'éclairage) ou god rays coupés.
@@ -286,6 +390,9 @@ public:
         // --- God rays volumétriques (demi-résolution) ---
         const bool godRays = godRaysActive_ && RenderGodRays(ctx);
 
+        // --- Éclairs nuage-sol + halo bloom ---
+        const bool boltRendered = RenderLightningBolt(ctx);
+
         display_.Bind();
         glDisable(GL_DEPTH_TEST);
         glDepthMask(GL_FALSE);
@@ -305,10 +412,18 @@ public:
         p.Set("uCloudsAvailable", clouds);
         p.Set("uCloudBottom",   cloudBottom_);
         p.Set("uGodRaysAvailable", godRays);
+        p.Set("uLightningBoltAvailable", boltRendered);
+        p.Set("uLightningPos",           lightningPosRel_);
+        p.Set("uLightningIntensity",     lightningIntensity_);
+        p.Set("uLightningHasBolt",       lightningHasBolt_ && lightningIntensity_ > 0.001f);
         ctx.blackboard.BindTexture(env::bb::SceneDepth, env::bind::tex::SceneDepth);
         // Le slot TEX_GodRays porte l'historique des nuages pendant leurs passes ; ici, les god rays.
         if (godRays) godRaysTargets_[godRaysCurrent_].BindUnit(env::bind::tex::GodRays);
         if (clouds)  cloudTargets_[current_].BindUnit(env::bind::tex::CloudWeatherMap);
+        if (boltRendered) {
+            lightningFbo_.Color(0).BindUnit(env::bind::tex::CloudShadow);
+            lightningBloom_[1].BindUnit(env::bind::tex::BlueNoise);
+        }
         p.Use();
         emptyVao_.Bind();
         glDrawArrays(GL_TRIANGLES, 0, 3);
@@ -350,11 +465,17 @@ public:
         cloudTargets_[1].Destroy();
         godRaysTargets_[0].Destroy();
         godRaysTargets_[1].Destroy();
+        lightningFbo_.Destroy();
+        lightningBloom_[0].Destroy();
+        lightningBloom_[1].Destroy();
+        boltSegmentsBuffer_.Destroy();
         SharedLighting().godRayDistance = 0.0f;
+        SharedLighting().lightning      = {};
         shadowMap_.Destroy();
         cloudUbo_.Destroy();
         surfaceLightingUbo_.Destroy();
-        tonemapProg_ = noiseProg_ = weatherProg_ = cloudsProg_ = shadowProg_ = reprojectProg_ = godRaysProg_ = nullptr;
+        tonemapProg_ = noiseProg_ = weatherProg_ = cloudsProg_ = shadowProg_ = reprojectProg_ = godRaysProg_ =
+            lightningBoltProg_ = lightningBloomProg_ = nullptr;
         // [DEV 2 WORKSPACE] — Spécification fonctionnelle
         // Entrées  : ressources créées par Init.
         // Sorties  : clés clouds.*, volumetrics.godRays et scene.display retirées ; textures et cibles
@@ -401,9 +522,14 @@ public:
         ImGui::SetItemTooltip("0 = stries (streaky), 0.5 = filaments (wispy), 1 = moutonne (round).");
         ImGui::SliderFloat("Altitude cirrus", &cirrusAltitude_, 5000.0f, 12000.0f, "%.0f m");
         ImGui::SliderFloat("Echelle cirrus", &cirrusScale_, 8000.0f, 60000.0f, "%.0f m", ImGuiSliderFlags_Logarithmic);
-        ImGui::Checkbox("Eclairs internes (orage)", &lightningEnabled_);
+        ImGui::Checkbox("Eclairs (orage)", &lightningEnabled_);
         ImGui::SameLine();
-        if (ImGui::Button("Declencher un eclair")) triggerLightning_ = true;
+        ImGui::Checkbox("Arcs nuage-sol (pluie max)", &boltEnabled_);
+        ImGui::SliderFloat("Probabilite d'arc", &boltChance_, 0.0f, 1.0f, "%.2f");
+        ImGui::SliderFloat("Intensite eclairs", &lightningStrength_, 0.2f, 3.0f, "x%.2f");
+        if (ImGui::Button("Eclair nuage")) triggerCloud_ = true;
+        ImGui::SameLine();
+        if (ImGui::Button("Eclair sol (arc)")) triggerBolt_ = true;
 
         ImGui::SeparatorText("Ombre des nuages au sol (clouds.shadowMap)");
         ImGui::Checkbox("Ombres des nuages", &cloudShadowsEnabled_);
@@ -624,6 +750,79 @@ private:
         return true;
     }
 
+    /// Rendu HDR de l'arc d'éclair nuage-sol et de son halo quart de résolution.
+    bool RenderLightningBolt(EngineContext& ctx) {
+        if (!lightningEnabled_ || !lightningHasBolt_ || lightningIntensity_ <= 0.001f || boltSegmentCount_ == 0) {
+            return false;
+        }
+        if (!lightningBoltProg_ || !lightningBoltProg_->IsValid() || !lightningFbo_.IsValid()) {
+            return false;
+        }
+        if (boltBufferDirty_) {
+            boltSegmentsBuffer_.UploadSpan(std::span<const LightningSegmentGpu>(boltSegments_));
+            boltBufferDirty_ = false;
+        }
+
+        const GLboolean wasCull = glIsEnabled(GL_CULL_FACE);
+
+        lightningFbo_.Bind();
+        lightningFbo_.ClearColor(0, 0.0f, 0.0f, 0.0f, 0.0f);
+
+        glEnable(GL_BLEND);
+        glBlendFunc(GL_ONE, GL_ONE);
+        glDisable(GL_DEPTH_TEST);
+        glDepthMask(GL_FALSE);
+        glDisable(GL_CULL_FACE);
+
+        const core::RenderBlackboard& bb = ctx.blackboard;
+        bb.BindTexture(env::bb::SceneDepth,           env::bind::tex::SceneDepth);
+        bb.BindTexture(env::bb::AtmoTransmittanceLUT, env::bind::tex::AtmoTransmittance);
+        bb.BindTexture(env::bb::AtmoSkyViewLUT,      env::bind::tex::AtmoSkyView);
+        boltSegmentsBuffer_.BindBase(GL_SHADER_STORAGE_BUFFER, env::bind::ssbo::LightList);
+
+        const glm::vec2           boltShift = glm::vec2(boltOriginChunk_ - ctx.renderOriginChunk) * kChunkSizeMeters;
+        const LightingShared&     sh        = SharedLighting();
+        const gpu::ShaderProgram& bp        = *lightningBoltProg_;
+        bp.Set("uAtmoAvailable",   sh.atmoAvailable);
+        bp.Set("uBoltOriginShift", boltShift);
+        bp.Set("uProgress",        lightningProgress_);
+        bp.Set("uMainIntensity",   lightningIntensity_);
+        bp.Set("uBranchIntensity", lightningBranchIntensity_);
+        bp.Set("uSunScale",        sh.sunScale);
+        bp.Set("uCloudBottom",     cloudBottom_);
+        bp.Use();
+        emptyVao_.Bind();
+        glDrawArraysInstanced(GL_TRIANGLES, 0, 6, static_cast<GLsizei>(boltSegmentCount_));
+        glBindVertexArray(0);
+        glDisable(GL_BLEND);
+
+        if (lightningBloomProg_ && lightningBloomProg_->IsValid() &&
+            lightningBloom_[0].IsValid() && lightningBloom_[1].IsValid()) {
+            const gpu::ShaderProgram& bl = *lightningBloomProg_;
+            const GLuint gx = static_cast<GLuint>((lightningBloomSize_.x + 7) / 8);
+            const GLuint gy = static_cast<GLuint>((lightningBloomSize_.y + 7) / 8);
+
+            lightningFbo_.Color(0).BindUnit(env::bind::tex::CloudShadow);
+            lightningBloom_[0].BindImage(env::bind::image::VolumetricOut, GL_WRITE_ONLY);
+            bl.Set("uPass", 0);
+            bl.Use();
+            glDispatchCompute(gx, gy, 1);
+            glMemoryBarrier(GL_SHADER_IMAGE_ACCESS_BARRIER_BIT | GL_TEXTURE_FETCH_BARRIER_BIT);
+
+            lightningBloom_[0].BindUnit(env::bind::tex::CloudShadow);
+            lightningBloom_[1].BindImage(env::bind::image::VolumetricOut, GL_WRITE_ONLY);
+            bl.Set("uPass", 1);
+            bl.Use();
+            glDispatchCompute(gx, gy, 1);
+            glMemoryBarrier(GL_TEXTURE_FETCH_BARRIER_BIT);
+        }
+
+        if (wasCull) glEnable(GL_CULL_FACE);
+        glEnable(GL_DEPTH_TEST);
+        glDepthMask(GL_TRUE);
+        return true;
+    }
+
     /// Pixel raymarché dans chaque bloc à la frame `frame` (matrices de Bayer : les B² positions sont
     /// visitées en B² frames, dans un ordre qui disperse les pixels frais successifs).
     static glm::ivec2 BayerOffset(int block, std::uint64_t frame) {
@@ -818,11 +1017,21 @@ private:
     gpu::Texture2D      cloudTargets_[2];       ///< ping-pong : courante / historique
     int                 current_ = 0;
     glm::ivec2          cloudTargetSize_{0};
-    gpu::ShaderProgram* reprojectProg_ = nullptr;
-    gpu::ShaderProgram* godRaysProg_   = nullptr;
+    gpu::ShaderProgram* reprojectProg_      = nullptr;
+    gpu::ShaderProgram* godRaysProg_        = nullptr;
+    gpu::ShaderProgram* lightningBoltProg_  = nullptr;
+    gpu::ShaderProgram* lightningBloomProg_ = nullptr;
     gpu::Texture2D      godRaysTargets_[2];
     int                 godRaysCurrent_      = 0;
     glm::ivec2          godRaysSize_{0};
+    gpu::Framebuffer    lightningFbo_;
+    gpu::Texture2D      lightningBloom_[2];
+    glm::ivec2          lightningBloomSize_{0};
+    gpu::GpuBuffer      boltSegmentsBuffer_;
+    std::vector<LightningSegmentGpu> boltSegments_;
+    std::size_t         boltSegmentCount_    = 0;
+    glm::ivec2          boltOriginChunk_{0};
+    bool                boltBufferDirty_     = false;
     bool                godRaysActive_       = false;
     bool                godRaysHistoryValid_ = false;
     bool                historyValid_  = false;
@@ -876,13 +1085,22 @@ private:
     float cirrusType_       = 0.5f;     ///< 0 = streaky, 0.5 = wispy, 1 = round
     float cirrusScale_      = 24000.0f;
     glm::vec2 cirrusOffset_{0.0f};
-    bool lightningEnabled_   = true;
-    bool triggerLightning_   = false;
-    float lightningTimer_     = 0.0f;   ///< temps restant sur l'éclair en cours (s)
-    float lightningCooldown_  = 3.0f;   ///< attente avant le prochain éclair (s)
-    glm::vec3 lightningPosRel_{0.0f};
-    float lightningIntensity_ = 0.0f;
-    std::uint32_t lightningRng_= 1337u;
+    bool          lightningEnabled_         = true;
+    bool          boltEnabled_              = true;
+    float         boltChance_               = 0.55f;
+    float         lightningStrength_        = 1.0f;
+    bool          triggerCloud_             = false;
+    bool          triggerBolt_              = false;
+    bool          wasStorm_                 = false;
+    bool          lightningHasBolt_         = false;
+    float         lightningTimer_           = 0.0f;   ///< temps restant sur l'éclair en cours (s)
+    float         lightningCooldown_        = 1.5f;   ///< attente avant le prochain éclair (s)
+    glm::vec3     lightningPosRel_{0.0f};
+    glm::vec3     lightningEndPosRel_{0.0f};
+    float         lightningIntensity_       = 0.0f;
+    float         lightningBranchIntensity_ = 0.0f;
+    float         lightningProgress_        = 1.0f;
+    std::uint32_t lightningRng_             = 1337u;
     bool  godRaysEnabled_   = true;
     float godRayIntensity_  = 1.0f;
     float godRayMaxDistance_= 2500.0f;
