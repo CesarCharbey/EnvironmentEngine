@@ -82,7 +82,7 @@ struct LightingShared {
     bool  voxelGI                = true;
     float giIntensity            = 1.0f;
     float voxelShadowSoftnessDeg = 2.3f;     // tan ≈ 0,04
-    float fogHeightFalloff       = 0.005f;   // hauteur d'échelle 200 m
+    float fogHeightFalloff       = 0.0018f;  // hauteur d'échelle ~555 m
     bool  fogShadows             = true;     // ombre volumétrique du brouillard (VXGI)
 
     // --- Ombre des nuages : écrit par VolumetricGodRaysSystem avec la carte (lue à la frame suivante) ---

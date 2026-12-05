@@ -141,15 +141,15 @@ vec3 StarField(vec3 dir) {
 }
 
 vec3 ShadeSky(vec3 rayDir) {
-    float sigmaW   = WeatherFogSigma();
-    float stormOcc = sigmaW > 1e-8 ? exp(-sigmaW * 1400.0 / max(rayDir.y, 0.15)) : 1.0;
-    float overOcc  = 1.0 - 0.995 * smoothstep(0.65, 0.97, uEnv.weatherExtra.x);
-    float diskVis  = stormOcc * overOcc;
+    float stormOcc, overCover;
+    vec3  skyL    = DampedStormSky(rayDir, stormOcc, overCover);
+    float overOcc = 1.0 - smoothstep(0.55, 0.90, uEnv.weatherExtra.x);
+    float diskVis = stormOcc * overOcc;
 
     gMoonDisk  = MoonDisk(rayDir, gMoonPeak) * uMoonScale * diskVis;
     gMoonPeak *= uMoonScale * diskVis;
     vec3 sun   = SunDisk(rayDir) * uSunScale * diskVis;
-    vec3 sky   = SkyLuminance(rayDir) + sun + gMoonDisk;
+    vec3 sky   = skyL + sun + gMoonDisk;
 
     // Étoiles : apparaissent quand le soleil passe sous -4° (pleinement sous -10°), hors disques,
     // masquées par l'épaisseur de tempête/couverture et atténuées vers l'horizon.
@@ -224,12 +224,14 @@ void main() {
         if (sunLit && (sunCloud > 0.001 || uDebugView == 9)) {
             sunShadow = ComputeTerrainAndContactShadow(P, s.N, sunDir, vUv);
             if (sunShadow > 0.001) sunShadow = min(sunShadow, VoxelShadow(P, s.N, sunDir, shadowNoise));
+            if (sunShadow > 0.001) sunShadow = min(sunShadow, ScreenSpaceMountainShadow(P, sunDir, shadowNoise, 20));
         }
         float moonShadow = 0.0;
         bool  moonRelevant = moonLit && (sunDir.y < 0.05 || uDebugView == 9) && (moonCloud > 0.001 || uDebugView == 9);
         if (moonRelevant) {
             moonShadow = ComputeTerrainAndContactShadow(P, s.N, moonDir, vUv);
             if (moonShadow > 0.001) moonShadow = min(moonShadow, VoxelShadow(P, s.N, moonDir, shadowNoise));
+            if (moonShadow > 0.001) moonShadow = min(moonShadow, ScreenSpaceMountainShadow(P, moonDir, shadowNoise, 20));
         }
         vec3 sunE  = SunIlluminanceTOA()  * LightTransmittance(P.y, sunDir, SunAngularRadius())
                    * sunCloud * sunShadow * uSunScale;
@@ -257,7 +259,7 @@ void main() {
             case 9:  color = vec3(sunShadow, moonShadow, sunShadow); break;  // blanc = éclairé, vert = lune seule
             case 10: color = vec3(gVxao); break;                             // VXAO : 1 = ciel entièrement visible
             case 11: color = gVxgiRadiance; break;                           // lumière indirecte reçue (E/π)
-            default: color = ApplyHeightFog(sunL + moonL + lightningL + ambient, P, rayDir, dist, sunShadow, moonShadow); break;
+            default: color = ApplyHeightFog(sunL + moonL + lightningL + ambient, P, rayDir, dist, sunShadow, moonShadow, shadowNoise); break;
         }
     }
 

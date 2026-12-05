@@ -115,9 +115,11 @@ float CloudDensity(vec3 pRel, float alt, bool detail, float stepDt, out float di
     vec4  shape      = textureLod(uShapeNoise, sp, shapeLod);
     float fbm    = shape.g * 0.625 + shape.b * 0.25 + shape.a * 0.125;
     float base   = clamp(Remap(shape.r, fbm - 1.0, 1.0, 0.0, 1.0), 0.0, 1.0);
-    // Creuse doucement le socle pour éviter les bases en galettes ou lobes uniformes.
-    float baseCarve = (1.0 - smoothstep(0.0, 0.28, hLocal)) * 0.22 * (1.0 - shape.g);
+    // Creuse doucement le socle hors averse ; sous cellule précipitante, garantit un plafond continu sans trou de ciel.
+    float stormDeck = smoothstep(0.15, 0.70, max(w.g, clamp(envSnow(), 0.0, 1.0) * smoothstep(0.65, 0.95, coverage)));
+    float baseCarve = (1.0 - smoothstep(0.0, 0.28, hLocal)) * 0.22 * (1.0 - shape.g) * (1.0 - 0.8 * stormDeck);
     base  = smoothstep(0.20, 0.96, max(base - baseCarve, 0.0)) * mix(0.75, 1.25, macroMod);
+    base  = max(base, stormDeck * (0.28 + 0.14 * macroMod));
     base *= heightGrad;
     base  = clamp(Remap(base, 1.0 - coverage, 1.0, 0.0, 1.0), 0.0, 1.0) * coverage;
     if (base <= 0.0) return 0.0;

@@ -148,21 +148,36 @@ void main() {
         vec3 part = vec3(0.0);
         vec3 bg   = hdr;
         if (Tpart < 0.999) {
-            vec3  skyEst  = SkyLuminance(dir);
+            float stormOcc, overCover;
+            vec3  skyEst  = DampedStormSky(dir, stormOcc, overCover);
+            float skyDamp = clamp(max(overCover, 1.0 - stormOcc), 0.0, 1.0);
             float pAlpha  = 1.0 - Tpart;
             vec3  sunDir  = normalize(envSunDirection());
             vec3  moonDir = normalize(envMoonDirection());
             float camY    = envCameraPosition().y;
-            vec3  maxLit  = SkyAverage() * 6.0;
-            if (sunDir.y  > -0.02) maxLit += SunIlluminanceTOA()  * LightTransmittance(camY, sunDir,  SunAngularRadius())  * uSunScale  * 0.35;
-            if (moonDir.y > -0.02) maxLit += MoonIlluminanceTOA() * LightTransmittance(camY, moonDir, MoonAngularRadius()) * uMoonScale * 0.35;
+            float pSunAtten;
+            WeatherFogAmbient(vec3(1.0), pSunAtten);
+            float directVis = pSunAtten * (1.0 - 0.85 * overCover);
+            vec3  maxLit    = SkyAverage() * mix(6.0, 2.5, skyDamp)
+                            + vec3(Luminance(SkyAverage()) * 8.0 * uLightningIntensity);
+            if (sunDir.y  > -0.02) maxLit += SunIlluminanceTOA()  * LightTransmittance(camY, sunDir,  SunAngularRadius())  * uSunScale  * 0.35 * directVis;
+            if (moonDir.y > -0.02) maxLit += MoonIlluminanceTOA() * LightTransmittance(camY, moonDir, MoonAngularRadius()) * uMoonScale * 0.35 * directVis;
             part = min(max(hdr - Tpart * skyEst, vec3(0.0)), pAlpha * maxLit);
             bg   = skyEst;
         }
         bg *= gr.a;  // rayons crépusculaires dans la brume (sky-view seule, avant les nuages)
         if (drawClouds) {
-            vec4 cl = SampleClouds(vUv, sceneDepth, skyPixel);
-            bg = bg * cl.a + cl.rgb;
+            vec4  cl        = SampleClouds(vUv, sceneDepth, skyPixel);
+            vec3  sunDir    = normalize(envSunDirection());
+            vec3  moonDir   = normalize(envMoonDirection());
+            float diskCone  = smoothstep(0.985, 0.9985, max(dot(dir, sunDir), dot(dir, moonDir)));
+            float bgLum     = Luminance(bg);
+            float lumCap    = max(Luminance(SkyAverage()) * 6.0, 0.25);
+            float diffFrac  = (diskCone > 0.001 && bgLum > lumCap) ? mix(1.0, lumCap / bgLum, diskCone) : 1.0;
+            vec3  bgDiffuse = bg * diffFrac;
+            vec3  bgPeak    = bg - bgDiffuse;
+            float peakTrans = smoothstep(0.18, 0.88, cl.a);
+            bg = bgDiffuse * cl.a + bgPeak * (cl.a * peakTrans * peakTrans) + cl.rgb;
         }
         if (sigmaW > 1e-8) {
             float sinElev = max(dir.y, 0.0);
@@ -196,7 +211,23 @@ void main() {
     }
     if (uRainShaftsAvailable) {
         vec4 rs = BilateralHalfResAt(uRainShafts, vUv, sceneDepth);
-        hdr = hdr * mix(1.0, rs.a, Tpart) + Tpart * rs.rgb;
+        if (skyPixel && rs.a < 0.95) {
+            vec3  dir       = envViewRayWorld(vUv);
+            vec3  sunDir    = normalize(envSunDirection());
+            vec3  moonDir   = normalize(envMoonDirection());
+            float diskCone  = smoothstep(0.985, 0.9985, max(dot(dir, sunDir), dot(dir, moonDir)));
+            float hdrLum    = Luminance(hdr);
+            float lumCap    = max(Luminance(SkyAverage()) * 6.0, 0.25);
+            float diffFrac  = (diskCone > 0.001 && hdrLum > lumCap) ? mix(1.0, lumCap / hdrLum, diskCone) : 1.0;
+            vec3  hdrDiff   = hdr * diffFrac;
+            vec3  hdrPeak   = hdr - hdrDiff;
+            float peakTrans = smoothstep(0.25, 0.92, rs.a);
+            hdr = hdrDiff * mix(1.0, rs.a, Tpart)
+                + hdrPeak * mix(1.0, rs.a * peakTrans * peakTrans, Tpart)
+                + Tpart * rs.rgb;
+        } else {
+            hdr = hdr * mix(1.0, rs.a, Tpart) + Tpart * rs.rgb;
+        }
     }
     hdr += gr.rgb;  // soleil diffusé par le brouillard, ombré par les nuages et le relief (géométrie)
     if (uLightningBoltAvailable) {

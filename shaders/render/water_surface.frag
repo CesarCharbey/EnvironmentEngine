@@ -97,8 +97,8 @@ float OceanFilteredSlopeVariance(float footprint, int c0, int c1) {
 // position des impacts trouvés. Longueur du rayon proportionnelle à la distance de l'eau.
 vec4 TraceScreenReflection(vec3 P, vec3 R, float distToCam) {
     const int kRefine = 3;
-    int   steps   = int(mix(24.0, 10.0, clamp(distToCam / 400.0, 0.0, 1.0)));
-    float maxDist = clamp(2.0 * distToCam + 40.0, 60.0, 600.0);
+    int   steps   = int(mix(24.0, 14.0, clamp(distToCam / 1600.0, 0.0, 1.0)));
+    float maxDist = clamp(3.0 * distToCam + 250.0, 150.0, 8000.0);
     vec4  c0 = uEnv.viewProj * vec4(P, 1.0);
     vec4  c1 = uEnv.viewProj * vec4(P + R * maxDist, 1.0);
     if (c1.w < 0.05) c1 = mix(c0, c1, (c0.w - 0.05) / max(c0.w - c1.w, 1e-6));  // ne pas passer derrière l'œil
@@ -241,10 +241,12 @@ void main() {
     if (sunDir.y > -0.01) {
         sunShadow = HeightfieldShadow(P + up * 0.15, sunDir, noise);
         if (sunShadow > 0.0) sunShadow = min(sunShadow, WaterVoxelShadow(P, sunDir, noise));
+        if (sunShadow > 0.0) sunShadow = min(sunShadow, ScreenSpaceMountainShadow(P + up * 0.15, sunDir, noise, 22));
     }
     if (moonDir.y > -0.01 && sunDir.y < 0.05) {
         moonShadow = HeightfieldShadow(P + up * 0.15, moonDir, noise);
         if (moonShadow > 0.0) moonShadow = min(moonShadow, WaterVoxelShadow(P, moonDir, noise));
+        if (moonShadow > 0.0) moonShadow = min(moonShadow, ScreenSpaceMountainShadow(P + up * 0.15, moonDir, noise, 22));
     }
     vec3 sunE  = SunIlluminanceTOA()  * LightTransmittance(P.y, sunDir, SunAngularRadius())
                * CloudShadow(P, sunDir) * uSunScale;
@@ -266,11 +268,20 @@ void main() {
     } else {
         env = SkyLuminanceAbove(R);
     }
-    // 1) SSR jusqu'à 400 m, pour les rayons proches de l'horizon : au-delà de la distance, ou vers le haut
-    //    du ciel, ils ne traversent presque que du ciel à l'écran (coût sans gain).
+    // Si l'eau est dans l'ombre d'un relief face à un astre bas, atténue l'auréole solaire réfléchie du ciel/IBL.
+    bool  mainSun = sunDir.y > -0.02;
+    vec3  mainL   = mainSun ? sunDir : moonDir;
+    float mainSh  = mainSun ? sunShadow : moonShadow;
+    if (mainSh < 0.99 && mainL.y < 0.45) {
+        float toward = smoothstep(0.50, 0.95, dot(R, mainL));
+        if (toward > 0.0) {
+            env = mix(env, SkyAverage() * mix(1.0, 0.65, toward), (1.0 - mainSh) * toward * 0.85);
+        }
+    }
+    // 1) SSR étendu jusqu'à 2400 m : capture la silhouette des montagnes lointaines dans l'eau.
     float ssrConf = 0.0;
     vec3  ssrRgb  = vec3(0.0);
-    if (uWater.riverParams.w > 0.5 && uGBufferAvailable && dist < 400.0 && roughness <= 0.35) {
+    if (uWater.riverParams.w > 0.5 && uGBufferAvailable && dist < 2400.0 && roughness <= 0.35) {
         // Rayon SSR selon une normale adoucie : des rayons cohérents d'un pixel à l'autre donnent un reflet
         // stable (miroir ondulé) au lieu d'impacts épars ; la rugosité fine reste dans le spéculaire.
         vec3 Rs = reflect(rayDir, normalize(mix(N, up, 0.6)));
@@ -279,7 +290,7 @@ void main() {
         if (Rs.y < 0.6) {
             vec4 ssr = TraceScreenReflection(P, Rs, dist);
             ssrRgb  = ssr.rgb;
-            ssrConf = ssr.a * (1.0 - smoothstep(300.0, 400.0, dist)) * (1.0 - smoothstep(0.45, 0.6, Rs.y));
+            ssrConf = ssr.a * (1.0 - smoothstep(1600.0, 2400.0, dist)) * (1.0 - smoothstep(0.45, 0.6, Rs.y));
         }
     }
     // 2) Relief hors écran (collines, rives lointaines) : cône VXGI (LOD >= 1 -> cache L2) jusqu'à 600 m.
@@ -332,6 +343,6 @@ void main() {
         color = mix(color, foamL, foam * 0.9);
     }
 
-    color = ApplyHeightFog(color, P, rayDir, dist, sunShadow, moonShadow);
+    color = ApplyHeightFog(color, P, rayDir, dist, sunShadow, moonShadow, noise);
     oColor = vec4(min(color, vec3(kHalfMax)), 1.0);
 }

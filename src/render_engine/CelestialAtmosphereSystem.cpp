@@ -117,9 +117,17 @@ public:
         readEnvFloat("ENV_WEATHER_SAND", 0.0f, 1.0f, sandstorm_);
         readEnvFloat("ENV_WEATHER_WIND", 0.0f, 40.0f, windSpeed_);
         readEnvFloat("ENV_SUN_ELEVATION", -89.0f, 89.0f, sunElevation_);
+        readEnvFloat("ENV_SUN_AZIMUTH", 0.0f, 360.0f, sunAzimuth_);
+        readEnvFloat("ENV_CLOUD_COVERAGE", 0.0f, 1.0f, cloudCoverage_);
         if (rain_ > 0.0f)      surfaceWetness_   = std::max(surfaceWetness_, rain_ * 0.7f);
         if (snow_ > 0.0f)      snowAccumulation_ = std::max(snowAccumulation_, snow_ * 0.85f);
         if (sandstorm_ > 0.0f) dustAccumulation_ = std::max(dustAccumulation_, sandstorm_ * 0.80f);
+        if (const char* s = std::getenv("ENV_STORM_AHEAD")) {
+            if (std::strtof(s, nullptr) > 0.5f) {
+                SharedLighting().weatherField.autonomous = true;
+                alignStormOnFirstUpdate_                 = true;
+            }
+        }
         if (const char* a = std::getenv("ENV_WEATHER_AUTONOMOUS")) {
             if (std::strtof(a, nullptr) > 0.5f && std::getenv("ENV_WEATHER_RAIN") == nullptr &&
                 std::getenv("ENV_WEATHER_SNOW") == nullptr && std::getenv("ENV_WEATHER_SAND") == nullptr) {
@@ -197,6 +205,10 @@ public:
         if (glm::dot(fwdXZ, fwdXZ) > 1e-6f) lastCamFwdXZ_ = glm::normalize(fwdXZ);
 
         WeatherFieldState& wf = SharedLighting().weatherField;
+        if (alignStormOnFirstUpdate_) {
+            AlignStormAheadOfCamera(camAbsXZ, lastCamFwdXZ_, wf, 3200.0f);
+            alignStormOnFirstUpdate_ = false;
+        }
         AdvanceWeatherWind(wf, windDirXZ, windSpeed_, dt, ctx.time.frameIndex);
         wf.cameraSample = SampleWeatherAt(camAbsXZ, wf, cloudCoverage_, cloudDensity_, rain_);
 
@@ -527,12 +539,13 @@ private:
     float effectiveRain_         = 0.0f;
     glm::dvec2 lastCamAbsXZ_{0.0, 0.0};
     glm::vec2  lastCamFwdXZ_{0.0f, -1.0f};
+    bool       alignStormOnFirstUpdate_ = false;
     float snow_                  = 0.0f;
     float sandstorm_             = 0.0f;
     float humidity_              = 0.5f;
     float cloudCoverage_         = 0.35f;
     float cloudDensity_          = 0.5f;
-    float fogDensity_            = 0.0006f;
+    float fogDensity_            = 0.00015f;
     float surfaceWetness_        = 0.0f;
     float snowAccumulation_      = 0.0f;
     float dustAccumulation_      = 0.0f;

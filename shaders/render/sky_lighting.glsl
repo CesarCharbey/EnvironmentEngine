@@ -79,15 +79,18 @@ float WeatherFogSigma() {
     float r = clamp(envRain(),      0.0, 1.0);
     float s = clamp(envSnow(),      0.0, 1.0);
     float d = clamp(envSandstorm(), 0.0, 1.0);
-    return r * r * 0.0042 + s * s * 0.0038 + d * d * 0.0052;
+    return mix(r, r * r, 0.40) * 0.0052
+         + mix(s, s * s, 0.45) * 0.0042
+         + mix(d, d * d, 0.45) * 0.0056;
 }
 
 // Épaisseur optique d'une couche σ0 exp(-k y) entre camY et la distance t selon dirY.
 float ExpFogOpticalDepth(float sigma0, float k, float camY, float t, float dirY) {
     if (sigma0 <= 0.0 || t <= 0.0) return 0.0;
+    float y0    = max(camY, 0.0);
     float kd    = k * dirY * t;
     float shape = abs(kd) > 1e-4 ? (1.0 - exp(-kd)) / kd : 1.0;
-    return sigma0 * exp(clamp(-k * camY, -80.0, 80.0)) * t * shape;
+    return sigma0 * exp(clamp(-k * y0, -80.0, 80.0)) * t * shape;
 }
 
 float WeatherFogOpticalDepth(float t, float dirY) {
@@ -127,8 +130,20 @@ vec3 WeatherFogSunTint() {
 // Distance effective de traversée de la brume météo pour un rayon de ciel (plafond relevé sous orage pour fondre les crêtes).
 float WeatherFogSkyDistance(vec3 dir) {
     float storm   = max(max(clamp(envRain(), 0.0, 1.0), clamp(envSnow(), 0.0, 1.0)), clamp(envSandstorm(), 0.0, 1.0));
-    float ceiling = mix(250.0, 1200.0, smoothstep(0.15, 0.85, storm));
+    float ceiling = mix(550.0, 1750.0, smoothstep(0.08, 0.75, storm));
     return min(ceiling / max(dir.y, 0.04), 6000.0);
+}
+
+// Fond de ciel atténué sous forte couverture ou précipitations (partagé entre deferred_lighting et tonemap
+// pour que le dé-prémultipliage des particules météo s'annule exactement sans fuite de ciel).
+vec3 DampedStormSky(vec3 dir, out float outStormOcc, out float outOverCover) {
+    float sigmaW = WeatherFogSigma();
+    outStormOcc  = sigmaW > 1e-8 ? exp(-sigmaW * 1600.0 / max(dir.y, 0.08)) : 1.0;
+    outOverCover = smoothstep(0.50, 0.92, uEnv.weatherExtra.x);
+    float damp   = clamp(max(outOverCover, 1.0 - outStormOcc), 0.0, 1.0);
+    float unusedSunAtten;
+    vec3  stormBase = WeatherFogAmbient(SkyAverage(), unusedSunAtten);
+    return mix(SkyLuminance(dir), stormBase, damp * 0.92);
 }
 
 #endif  // ENV_SKY_LIGHTING_GLSL

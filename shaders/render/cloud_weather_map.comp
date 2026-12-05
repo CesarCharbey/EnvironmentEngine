@@ -155,16 +155,24 @@ void main() {
         precip        = smoothstep(0.54, 0.88, fShift * cellMod);
         baseDens      = uBaseDensity;
     } else {
-        // Couverture régionale et pluie modulées par les curseurs Celestial.
-        regional = clamp(cover + (frontSpread - 0.5) * (uLocalVariation ? 0.9 : 0.0), 0.0, 1.0);
+        // Couverture régionale et pluie modulées par les curseurs Celestial :
+        // sous pluie/neige active, évite que la variation locale n'ouvre des trous de ciel bleu.
+        float precipGlobal = max(rain, clamp(envSnow(), 0.0, 1.0));
+        float varAmp       = (uLocalVariation ? 0.9 : 0.0) * (1.0 - 0.75 * smoothstep(0.15, 0.75, precipGlobal));
+        float minReg       = smoothstep(0.15, 0.75, precipGlobal) * 0.86;
+        regional = clamp(cover + (frontSpread - 0.5) * varAmp, minReg, 1.0);
         precip   = rain * clamp(0.35 + (frontSpread - 0.45) * 3.0, 0.0, 1.0) * smoothstep(0.4, 0.8, regional);
     }
 
-    // Couverture locale : évite un plafond plat à 1,0 partout sous forte couverture pour garder du relief.
+    // Couverture locale : évite un plafond plat à 1,0 partout sous forte couverture pour garder du relief,
+    // tout en garantissant un plafond nuageux continu au-dessus des zones de pluie (jamais de trou bleu sous averse).
     float covBase  = clamp((fp - (1.0 - regional)) / 0.45 + regional * regional * 0.35, 0.0, 1.0);
     float coverage = mix(covBase, mix(0.55 + 0.45 * fp, 1.0, smoothstep(0.92, 1.0, regional)),
                          smoothstep(0.72, 0.96, regional));
     coverage *= smoothstep(0.0, 0.08, regional);
+    float rainDeck = max(smoothstep(0.05, 0.45, precip),
+                         (!uAutonomous ? smoothstep(0.15, 0.70, max(rain, clamp(envSnow(), 0.0, 1.0))) : 0.0));
+    coverage = max(coverage, rainDeck * (0.84 + 0.16 * fp));
     // Type (Nubis : 0 stratus, 0,5 stratocumulus, 1 cumulus) : contraste étalé sur [0, 1].
     float type = clamp(convSpread * 0.85 + (fp - 0.5) * 0.35 + precip * 0.45, 0.0, 1.0);
     type = mix(type, 0.12 + 0.25 * fp, smoothstep(0.88, 1.0, regional) * (1.0 - precip));

@@ -220,6 +220,7 @@ vec4 MarchClouds(vec3 cam, vec3 dir, float tA, float tB, float gapA, float gapB,
     float T    = 1.0;
     float tWeighted = 0.0, wSum = 0.0;
     int   zeroCount = 0;
+    float maxStorm  = 0.0;
 
     for (int i = 0; i < steps; ++i) {
         if (gapLen > 0.0 && t >= gapA && t < gapB) {
@@ -268,10 +269,23 @@ vec4 MarchClouds(vec3 cam, vec3 dir, float tA, float tB, float gapA, float gapB,
                 float qAlt = length(pp + off) - Rm;
                 od += CloudDensity(p + off, qAlt, false) * uExtinction * thick * 0.5;
             }
+            // Couche d'orage horizontale (soleil/lune bas) : épaisseur de cellule précipitante le long de L.
+            float localPrecip = SampleWeather(p.xz).g;
+            maxStorm          = max(maxStorm, localPrecip);
+            float lowSunFrac  = 1.0 - smoothstep(0.0, 0.35, L.y);
+            float stormWall   = localPrecip;
+            if (lowSunFrac > 0.01) {
+                vec4 w1 = SampleWeather(p.xz + L.xz * 4500.0);
+                vec4 w2 = SampleWeather(p.xz + L.xz * 10000.0);
+                float covWall = 0.5 * (w1.r + w2.r);
+                stormWall     = max(localPrecip, 0.5 * (w1.g + w2.g));
+                od += lowSunFrac * smoothstep(0.35, 0.90, covWall) * (2.0 + 9.0 * stormWall);
+            }
             // Éclairement de l'astre à cette altitude (transmittance atmosphérique, ombre de la planète).
             vec3 E = lightTOA * LightTransmittance(alt, L, angR);
-            // Sous plafond très couvert au coucher du soleil, la couche épaisse bloque et désature les rayons orange rasants.
-            float lowSunOvercast = smoothstep(0.55, 0.95, uEnv.weatherExtra.x) * (1.0 - smoothstep(0.0, 0.28, L.y));
+            // Sous plafond très couvert ou cellule orageuse au coucher du soleil, la couche épaisse bloque et désature les rayons orange rasants.
+            float lowSunOvercast = max(smoothstep(0.55, 0.95, uEnv.weatherExtra.x), smoothstep(0.25, 0.80, stormWall))
+                                 * (1.0 - smoothstep(0.0, 0.28, L.y));
             if (lowSunOvercast > 1e-4) {
                 float lumE = dot(E, vec3(0.2126, 0.7152, 0.0722));
                 E = mix(E, vec3(lumE) * 0.25, lowSunOvercast * 0.90);
@@ -279,24 +293,32 @@ vec4 MarchClouds(vec3 cam, vec3 dir, float tA, float tB, float gapA, float gapB,
 
             // Probabilité d'in-scattering (Nubis 2017, remplace le « powder » de 2015) : peu de lumière
             // diffusée plusieurs fois arrive sur les bords peu denses et à la base des nuages.
-            float hFrac    = clamp((alt - uCloudBottom) / thick, 0.0, 1.0);
-            float depthP   = 0.05 + pow(clamp(den, 0.0, 1.0), Remap(hFrac, 0.3, 0.85, 0.5, 2.0));
-            float vertP    = pow(clamp(Remap(hFrac, 0.07, 0.14, 0.1, 1.0), 0.1, 1.0), 0.8);
+            float hFrac     = clamp((alt - uCloudBottom) / thick, 0.0, 1.0);
+            float depthP    = clamp(0.28 + 0.72 * pow(clamp(den, 0.0, 1.0), Remap(hFrac, 0.3, 0.85, 0.45, 1.4)), 0.28, 1.0);
+            float vertP     = pow(clamp(Remap(hFrac, 0.05, 0.22, 0.42, 1.0), 0.42, 1.0), 0.75);
             float inscatter = mix(1.0, depthP * vertP, clamp(uPowder * 0.5, 0.0, 1.0));
 
             // Diffusion simple + diffusion multiple approchée (octaves de Wrenninge : fonctions de phase
-            // précalculées hors boucle) ; les octaves multiples subissent l'in-scattering.
-            float ms = phase * exp(-od) + silver * exp(-od) * (1.0 - clamp(den, 0.0, 1.0));
-            ms += (0.5 * exp(-od * 0.25) * phase1 + 0.25 * exp(-od * 0.0625) * phase2) * inscatter;
+            // précalculées hors boucle) ; les octaves multiples subissent l'in-scattering et sont atténuées
+            // dans les murs d'orage à contre-jour.
+            float stormDamp     = 1.0 - 0.68 * smoothstep(0.30, 0.88, stormWall) * lowSunFrac;
+            float precipFwdDamp = 1.0 - 0.75 * smoothstep(0.35, 0.90, localPrecip);
+            float ms = phase * exp(-od) * precipFwdDamp + silver * exp(-od) * (1.0 - clamp(den, 0.0, 1.0)) * stormDamp * precipFwdDamp;
+            ms += (0.5 * exp(-od * 0.25) * phase1 + 0.25 * exp(-od * 0.0625) * phase2) * inscatter * stormDamp;
             // Transmission diffuse des nuages épais (approximation de diffusion, 1 / (1 + 0,75 τ (1 - g))).
-            ms += (1.0 - exp(-0.5 * od)) / (1.0 + 0.75 * (1.0 - 0.85) * od) * (1.0 / PI) * inscatter;
+            ms += (1.0 - exp(-0.5 * od)) / (1.0 + 0.75 * (1.0 - 0.85) * od) * (1.0 / PI) * mix(0.65, 1.0, inscatter) * stormDamp;
 
-            // Ambiant du ciel (Nubis Evolved 2022) : occlusion par le profil dimensionnel (cœur dense
-            // plus sombre, bords plus lumineux), combinée à la hauteur et à l'atténuation en profondeur.
+            // Ambiant du ciel (Nubis Evolved 2022) : plancher réaliste pour éviter des bases charbon,
+            // tout en gardant les cellules orageuses plus sombres et neutres.
             // skyAmb reste le ciel clair (jamais l'IBL) pour éviter toute boucle de rétroaction.
-            float ambAO    = pow(1.0 - clamp(dimProfile, 0.0, 1.0), 0.5);
-            float ambDepth = 0.25 + 0.75 * exp(-0.04 * od);
-            vec3 S = sigma * (E * ms + skyAmb * mix(0.35, 1.0, hFrac) * ambDepth * ambAO);
+            float ambAO         = mix(0.45, 1.0, pow(1.0 - clamp(dimProfile, 0.0, 1.0), 0.5));
+            float ambDepth      = 0.45 + 0.55 * exp(-0.03 * od);
+            float stormAmbDesat = smoothstep(0.20, 0.70, max(stormWall, clamp(envRain(), 0.0, 1.0)));
+            float skyAmbLum     = dot(skyAmb, vec3(0.2126, 0.7152, 0.0722));
+            float stormDarken   = mix(1.0, 0.68, smoothstep(0.35, 0.92, localPrecip));
+            vec3  stormAmbGrey  = vec3(skyAmbLum) * vec3(0.96, 0.99, 1.03) * stormDarken;
+            vec3  cloudAmb      = mix(skyAmb, stormAmbGrey, stormAmbDesat);
+            vec3 S = sigma * (E * ms + cloudAmb * mix(0.55, 1.0, hFrac) * ambDepth * ambAO);
 
             // Lueur interne d'éclair (Nubis Evolved 2022) : rayon fini (zéro fuite au loin)
             // et intensité calée sur la luminance de référence jour/nuit (cohérente avec l'auto-exposition).
@@ -309,7 +331,7 @@ vec4 MarchClouds(vec3 cam, vec3 dir, float tA, float tB, float gapA, float gapB,
                     float ambLum     = dot(skyAmb, vec3(0.2126, 0.7152, 0.0722));
                     float sunRef     = max(sunDir.y, 0.0) * uEnv.sunDirIlluminance.w / PI;
                     float refLum     = max(ambLum, max(0.18 * sunRef, 0.02));
-                    float flashScale = max(refLum * 12.0, 0.8);      // adapté au jour comme à la nuit
+                    float flashScale = max(refLum * 15.0, 1.0);      // adapté au jour comme à la nuit
                     float hGrad      = mix(0.65, 1.0, hFrac);
                     float glow       = uLightningIntensity * flashScale * hGrad * atten
                                      * (0.35 + 0.65 * clamp(dimProfile, 0.0, 1.0));
@@ -338,10 +360,20 @@ vec4 MarchClouds(vec3 cam, vec3 dir, float tA, float tB, float gapA, float gapB,
     // Perspective aérienne des nuages volumétriques bas.
     // Sous forte couverture, on rabat le ciel de fondu vers skyAmb (sans halo solaire de Mie)
     // pour éviter que le soleil couchant ne perce artificiellement un plafond opaque à l'horizon.
-    float dCloud   = wSum > 0.0 ? tWeighted / wSum : tA;
-    float fade     = exp(-dCloud / max(uFadeDistance, 1.0));
-    float overcast = smoothstep(0.4, 0.9, uEnv.weatherExtra.x) * (1.0 - T);
-    vec3  farSky   = mix(SkyLuminance(dir), skyAmb, overcast);
+    float dCloud      = wSum > 0.0 ? tWeighted / wSum : tA;
+    float fade        = exp(-dCloud / max(uFadeDistance, 1.0));
+    float lowSunF     = 1.0 - smoothstep(0.0, 0.35, L.y);
+    float lowSunHalo  = smoothstep(0.55, 0.98, cosT) * lowSunF;
+    float stormBlock  = max(smoothstep(0.45, 0.92, uEnv.weatherExtra.x), smoothstep(0.30, 0.85, maxStorm));
+    vec3  horizSky    = SkyLuminance(dir);
+    float horizLum    = dot(horizSky, vec3(0.2126, 0.7152, 0.0722));
+    vec3  horizGrey   = vec3(horizLum) * vec3(0.95, 0.98, 1.02);
+    vec3  baseFarSky  = mix(horizSky, horizGrey, stormBlock * 0.75);
+    // Uniquement à soleil bas ou sous plafond globalement bouché : coupe le halo Mie solaire dans le fondu lointain.
+    float glareClamp  = max(lowSunHalo * max(stormBlock, smoothstep(0.55, 0.95, 1.0 - T)),
+                            smoothstep(0.65, 0.95, uEnv.weatherExtra.x) * lowSunF) * (1.0 - T);
+    vec3  stormLowSun = vec3(dot(skyAmb, vec3(0.2126, 0.7152, 0.0722))) * vec3(0.92, 0.96, 1.02);
+    vec3  farSky      = mix(baseFarSky, stormLowSun, clamp(glareClamp, 0.0, 1.0));
     Lsum = mix(farSky * (1.0 - T), Lsum, fade);
 
     // Sous-couche Cirrus 2.5D en haute altitude (derrière les nuages bas, uniquement si T > 0).

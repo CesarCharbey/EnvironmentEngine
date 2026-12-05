@@ -52,7 +52,7 @@ void main() {
     ivec2 size = imageSize(uRainShaftsOut);
     if (any(greaterThanEqual(id, size))) return;
 
-    float outsideRain = 1.0 - smoothstep(0.30, 0.80, clamp(envRain(), 0.0, 1.0));
+    float outsideRain = 1.0 - smoothstep(0.10, 0.40, clamp(envRain(), 0.0, 1.0));
     float noSnowSand  = 1.0 - smoothstep(0.05, 0.35, max(clamp(envSnow(), 0.0, 1.0), clamp(envSandstorm(), 0.0, 1.0)));
     float shaftMask   = outsideRain * noSnowSand;
     if (shaftMask <= 1e-3) {
@@ -87,12 +87,9 @@ void main() {
     // Jitter spatial fixe (sans variation temporelle) : évite toute ébullition en mouvement.
     float jitter = ShaftJitter(vec2(id));
 
-    vec3  skyAmb = SkyAverage();
-    float stormSunAtten;
-    vec3  stormAmb  = WeatherFogAmbient(skyAmb, stormSunAtten);
-    float ambLum    = Luminance(skyAmb);
-    vec3  greyStorm = vec3(ambLum) * vec3(0.86, 0.90, 0.96);
-    vec3  baseAmb   = mix(greyStorm, stormAmb, 0.5);
+    vec3  skyAmb  = SkyAverage();
+    float ambLum  = Luminance(skyAmb);
+    vec3  baseAmb = vec3(ambLum) * vec3(0.72, 0.76, 0.82);
 
     vec3  sunDir  = normalize(envSunDirection());
     vec3  moonDir = normalize(envMoonDirection());
@@ -155,7 +152,7 @@ void main() {
         if (sigma <= 1e-6) continue;
 
         float cloudVis = CloudShadowSample(p, L, false);
-        vec3  direct   = E0 * LightTransmittance(p.y, L, angR) * cloudVis * phase * 0.25;
+        vec3  direct   = E0 * LightTransmittance(p.y, L, angR) * cloudVis * phase * 0.16 * mix(1.0, 0.35, precipMask);
         vec3  lGlow    = vec3(0.0);
         if (uLightningIntensity > 0.001) {
             float dL = length(p - uLightningPos);
@@ -164,7 +161,7 @@ void main() {
                 lGlow    = vec3(0.72, 0.84, 1.0) * (uLightningIntensity * max(refLum * 4.5, 0.4) * fl * fl * fl);
             }
         }
-        vec3  radiance  = baseAmb * mix(0.70, 0.98, cloudVis) + direct + lGlow;
+        vec3  radiance  = baseAmb * mix(0.55, 0.85, cloudVis) + direct + lGlow;
         float fgFog     = exp(-max(WeatherFogOpticalDepth(t, dir.y), 0.0));
         float Tstep     = exp(-sigma * dt);
         float alphaStep = (1.0 - Tstep) * fgFog;

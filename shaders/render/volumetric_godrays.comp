@@ -109,8 +109,21 @@ void main() {
     }
     vec3  E0    = sunUp ? SunIlluminanceTOA() * uSunScale : MoonIlluminanceTOA() * uMoonScale;
     float angR  = sunUp ? SunAngularRadius() : MoonAngularRadius();
-    float g     = mix(uAnisotropy, 0.6, clamp(envSandstorm(), 0.0, 1.0));
-    float phase = PhaseHenyeyGreenstein(dot(dir, L), g);
+    float sunHidden = 0.0;
+    if (uGBufferAvailable) {
+        vec4 clipSun = uEnv.viewProj * vec4(L, 0.0);
+        if (clipSun.w > 0.05) {
+            vec2 uvSun = clipSun.xy / clipSun.w * 0.5 + 0.5;
+            if (all(greaterThanEqual(uvSun, vec2(0.0))) && all(lessThanEqual(uvSun, vec2(1.0)))) {
+                float dSun = textureLod(uGDepth, uvSun, 0.0).r;
+                if (!envIsSky(dSun)) sunHidden = 1.0;
+            }
+        }
+    }
+    float gBase = mix(min(uAnisotropy, 0.62), 0.55, clamp(envSandstorm(), 0.0, 1.0));
+    float gEff  = mix(gBase, 0.22, sunHidden * (1.0 - smoothstep(0.28, 0.48, L.y)));
+    float cosDL = dot(dir, L);
+    float phase = mix(PhaseHenyeyGreenstein(cosDL, gEff), PhaseHenyeyGreenstein(cosDL, 0.35), 0.45);
     // Humidité : faisceaux renforcés en averse légère, puis atténués quand la tempête couvre tout le ciel.
     float sunAtten;
     WeatherFogAmbient(vec3(1.0), sunAtten);
@@ -132,7 +145,7 @@ void main() {
         StoreGodRays(id, uv, dir, depth, sky, vec4(0.0, 0.0, 0.0, skyFactor));
         return;
     }
-    // Ombre du relief (cône VXGI adouci et jitteré) sur kShadowPoints points, interpolée entre eux.
+    // Ombre du relief (cône VXGI adouci sur kShadowPoints + intervalle continu écran pour les montagnes).
     float terrainVis[kShadowPoints];
     bool  voxel = uVoxelShadows && uVoxelAvailable && uVoxel.uGridExtent.w > 0.5;
     for (int k = 0; k < kShadowPoints; ++k) {
@@ -140,6 +153,9 @@ void main() {
         terrainVis[k] = voxel && VoxelUvwInside(VoxelUvw(p, uVoxel.uGridMin.xyz))
                       ? VoxelConeVisibility(uVoxel.uGridMin.xyz, p, L, 0.08, 0.5 * VoxelSize(), 1500.0, 14, 1.0) : 1.0;
     }
+    float cosCam = max((uEnv.viewProj * vec4(dir, 0.0)).w, 1e-3);
+    float zShadMin, zShadMax;
+    float mtnOcc = ScreenSpaceMountainShadowInterval(uv, dist * cosCam, L, jitter, zShadMin, zShadMax);
 
     float stormMax   = max(max(rainVal, clamp(envSnow(), 0.0, 1.0)), clamp(envSandstorm(), 0.0, 1.0));
     float valleySkyW = smoothstep(0.0, 0.5, stormMax);
@@ -161,8 +177,19 @@ void main() {
         float kf  = clamp(t / dist * float(kShadowPoints) - 0.5, 0.0, float(kShadowPoints - 1));
         int   k0  = int(kf);
         float vis = mix(terrainVis[k0], terrainVis[min(k0 + 1, kShadowPoints - 1)], kf - float(k0));
+        if (mtnOcc > 0.001 && zShadMax > zShadMin) {
+            float z      = t * cosCam;
+            float softZ  = max(25.0, 0.03 * z);
+            float enterW = zShadMin <= 1.0 ? 1.0 : smoothstep(zShadMin - softZ, zShadMin + softZ, z);
+            float exitW  = zShadMax >= dist * cosCam - softZ ? 1.0 : (1.0 - smoothstep(zShadMax - softZ, zShadMax + softZ, z));
+            float inShad = enterW * exitW;
+            vis *= 1.0 - mtnOcc * inShad;
+        }
         vis *= CloudShadowSample(p, L, false);
-        acc += w * vis * LightTransmittance(p.y, L, angR);
+        // Auto-extinction rasante dans le brouillard de vallée (évite l'éblouissement blanc à soleil bas).
+        float fogFall = max(uFogHeightFalloff, 1e-5);
+        float fogSelf = exp(-ExpFogOpticalDepth(uEnv.weatherExtra.z, fogFall, max(p.y, 0.0), 30000.0, max(L.y, 0.025)));
+        acc += w * vis * fogSelf * LightTransmittance(p.y, L, angR);
     }
     vec3 rgb = acc * E0 * phase * boost * (sunUp ? WeatherFogSunTint() : vec3(1.0));
     StoreGodRays(id, uv, dir, depth, sky, vec4(min(rgb, vec3(65000.0)), skyFactor));

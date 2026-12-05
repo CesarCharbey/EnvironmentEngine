@@ -49,7 +49,7 @@ void main() {
     vec3  toPos  = fsIn.worldPos - envCameraPosition();
     float dist   = length(toPos);
     vec3  rayDir = dist > 1e-4 ? toPos / dist : vec3(0.0, 1.0, 0.0);
-    float fogAtt = exp(-max(WeatherFogOpticalDepth(dist, rayDir.y), 0.0) * 0.30);
+    float fogAtt = exp(-max(WeatherFogOpticalDepth(dist, rayDir.y), 0.0) * 0.18);
 
     vec3 color = boltCol * fsIn.intensity * cap * terrainFade * cloudEmerge * fogAtt;
     oColor = vec4(min(color, vec3(65000.0)), 1.0);

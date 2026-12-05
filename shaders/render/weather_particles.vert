@@ -256,13 +256,17 @@ void main() {
     // --- Éclairage physique HDR (cd/m²) par sommet ---
     vec3  sunDir  = normalize(envSunDirection());
     vec3  moonDir = normalize(envMoonDirection());
+    float weatherSunAtten;
+    WeatherFogAmbient(vec3(1.0), weatherSunAtten);
+    float overcastAtten = 1.0 - 0.88 * smoothstep(0.55, 0.95, uEnv.weatherExtra.x);
+    float directAtten   = weatherSunAtten * overcastAtten;
     vec3  sunE    = sunDir.y > -0.02
                   ? SunIlluminanceTOA() * LightTransmittance(P.y, sunDir, SunAngularRadius())
-                    * CloudShadowSample(P, sunDir, false) * uSunScale
+                    * CloudShadowSample(P, sunDir, false) * uSunScale * directAtten
                   : vec3(0.0);
     vec3  moonE   = moonDir.y > -0.02
                   ? MoonIlluminanceTOA() * LightTransmittance(P.y, moonDir, MoonAngularRadius())
-                    * CloudShadowSample(P, moonDir, false) * uMoonScale
+                    * CloudShadowSample(P, moonDir, false) * uMoonScale * directAtten
                   : vec3(0.0);
     vec3  skyIrr  = (uIblAvailable ? textureLod(uIblIrradiance, vec3(0.0, 1.0, 0.0), 0.0).rgb * PI : PI * SkyAverage())
                   * uIblScale;
@@ -273,17 +277,19 @@ void main() {
     float forwardBoost;
     float skyBoost;
     if (kind == 0 || kind == 4) {
-        albedo        = vec3(0.90, 0.94, 1.00);
+        float rainFrac = clamp(envRain(), 0.0, 1.0);
+        albedo        = vec3(0.93, 0.95, 0.98);
         hgG           = 0.68;
         diffuseWeight = 0.26 / PI;
-        forwardBoost  = 4.0;
-        skyBoost      = 1.80;
+        forwardBoost  = mix(3.2, 0.8, smoothstep(0.25, 0.85, rainFrac));
+        skyBoost      = mix(1.45, 0.92, smoothstep(0.20, 0.80, rainFrac));
     } else if (kind == 5) {
-        albedo        = vec3(0.84, 0.88, 0.94);
+        float rainFrac = clamp(envRain(), 0.0, 1.0);
+        albedo        = vec3(0.88, 0.90, 0.93);
         hgG           = 0.45;
         diffuseWeight = 0.35 / PI;
-        forwardBoost  = 1.6;
-        skyBoost      = 1.15;
+        forwardBoost  = mix(1.4, 0.4, smoothstep(0.25, 0.85, rainFrac));
+        skyBoost      = mix(1.05, 0.80, smoothstep(0.20, 0.80, rainFrac));
     } else if (kind == 1) {
         albedo        = kSnowAlbedo;
         hgG           = 0.35;
