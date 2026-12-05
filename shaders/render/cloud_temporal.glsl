@@ -20,27 +20,35 @@ uniform mat4  uPrevViewProj;   // viewProj de la frame précédente (repère de 
 uniform vec2  uOriginShift;    // m : (origine courante - origine précédente) en xz
 uniform vec2 uWindDelta;       // m : déplacement du vent en xz sur la dernière frame
 
-// Distance représentative des nuages le long du rayon : entrée dans la couche (parallaxe). -1 si le rayon
-// ne la rencontre pas (direction traitée comme à l'infini).
+// Distance représentative des nuages le long du rayon : altitude médiane de la couche quand la
+// profondeur mesurée est absente (ciel clair). -1 si le rayon ne rencontre pas la couche.
 float CloudLayerDistance(vec3 dir) {
-    float Rm = (AtmoValid() ? uAtmo.uRadiiAndScaleHeights.x : 6360.0) * 1000.0;
-    vec3  pc = vec3(0.0, envCameraPosition().y + Rm, 0.0);
-    float hb = Rm + uCloudBottom, ht = Rm + uCloudTop;
-    float b  = dot(pc, dir);
-    float r2 = dot(pc, pc);
-    float h  = length(pc);
-    if (h < hb) {                              // sous la couche : sortie de la sphère de base
-        return -b + sqrt(max(b * b - (r2 - hb * hb), 0.0));
+    float Rm   = (AtmoValid() ? uAtmo.uRadiiAndScaleHeights.x : 6360.0) * 1000.0;
+    vec3  pc   = vec3(0.0, envCameraPosition().y + Rm, 0.0);
+    float hb   = Rm + uCloudBottom;
+    float hMid = Rm + uCloudBottom + 0.30 * (uCloudTop - uCloudBottom);
+    float ht   = Rm + uCloudTop;
+    float b    = dot(pc, dir);
+    float r2   = dot(pc, pc);
+    float h    = length(pc);
+    if (h < hb) {  // sous la couche : altitude représentative (évite la sous-estimation de parallaxe)
+        return -b + sqrt(max(b * b - (r2 - hMid * hMid), 0.0));
     }
-    if (h <= ht) return 0.5 * (uCloudTop - uCloudBottom);  // dans la couche
-    float disc = b * b - (r2 - ht * ht);       // au-dessus : entrée par le sommet
-    return disc >= 0.0 && -b - sqrt(disc) > 0.0 ? -b - sqrt(disc) : -1.0;
+    if (h <= ht) {  // dans la couche : sortie vers le haut ou vers le bas
+        float dTop    = -b + sqrt(max(b * b - (r2 - ht * ht), 0.0));
+        float discBot = b * b - (r2 - hb * hb);
+        float dBot    = (discBot >= 0.0 && -b - sqrt(discBot) > 0.0) ? (-b - sqrt(discBot)) : 1e30;
+        return clamp(min(dTop, dBot), 800.0, 25000.0);
+    }
+    float discMid = b * b - (r2 - hMid * hMid);
+    if (discMid >= 0.0 && -b - sqrt(discMid) > 0.0) return -b - sqrt(discMid);
+    float discTop = b * b - (r2 - ht * ht);
+    return discTop >= 0.0 && -b - sqrt(discTop) > 0.0 ? -b - sqrt(discTop) : -1.0;
 }
 
-// UV de la frame précédente pour le rayon de direction `dir` (repère courant).
-vec2 ReprojectCloudUv(vec3 dir) {
-    float d = CloudLayerDistance(dir);
-    vec4  clip;
+// UV de la frame précédente pour le rayon `dir` en utilisant la distance de parallaxe `d`.
+vec2 ReprojectCloudUvAtDist(vec3 dir, float d) {
+    vec4 clip;
     if (d > 0.0) {
         vec3 X = envCameraPosition() + dir * d;
         // Position à la frame précédente : recalage d'origine + compensation du vent (Nubis Evolved 2022).
@@ -52,6 +60,8 @@ vec2 ReprojectCloudUv(vec3 dir) {
     if (clip.w <= 1e-6) return vec2(-1.0);
     return clip.xy / clip.w * 0.5 + 0.5;
 }
+
+vec2 ReprojectCloudUv(vec3 dir) { return ReprojectCloudUvAtDist(dir, CloudLayerDistance(dir)); }
 
 bool UvInside(vec2 uv) { return all(greaterThanEqual(uv, vec2(0.0))) && all(lessThanEqual(uv, vec2(1.0))); }
 

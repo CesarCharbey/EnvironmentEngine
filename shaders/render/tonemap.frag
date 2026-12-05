@@ -120,6 +120,15 @@ vec4 BilateralHalfResAt(sampler2D halfTex, vec2 uv, float centerDepth) {
     return acc / wsum;
 }
 
+// Échantillonnage des nuages : bilinéaire matériel en bas dans le ciel pur, bilatéral 3 × 3 près des
+// sommets / dans la couche nuageuse pour préserver les silhouettes nettes des montagnes.
+vec4 SampleClouds(vec2 uv, float sceneDepth, bool skyPixel) {
+    if (skyPixel && envCameraPosition().y < uCloudBottom - 50.0) {
+        return textureLod(uCloudsTex, uv, 0.0);
+    }
+    return BilateralHalfResAt(uCloudsTex, uv, sceneDepth);
+}
+
 void main() {
     vec4 sc = texture(uSceneColor, vUv);
     vec3 hdr = sc.rgb;
@@ -152,7 +161,7 @@ void main() {
         }
         bg *= gr.a;  // rayons crépusculaires dans la brume (sky-view seule, avant les nuages)
         if (drawClouds) {
-            vec4 cl = textureLod(uCloudsTex, vUv, 0.0);
+            vec4 cl = SampleClouds(vUv, sceneDepth, skyPixel);
             bg = bg * cl.a + cl.rgb;
         }
         if (sigmaW > 1e-8) {
@@ -181,7 +190,7 @@ void main() {
     } else {
         if (skyPixel) hdr *= gr.a;
         if (drawClouds) {
-            vec4 cl = textureLod(uCloudsTex, vUv, 0.0);
+            vec4 cl = SampleClouds(vUv, sceneDepth, skyPixel);
             hdr = hdr * cl.a + cl.rgb;
         }
     }

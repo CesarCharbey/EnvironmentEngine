@@ -38,26 +38,64 @@ float InterleavedGradientNoise(vec2 pixel) {
 float CloudPlanetRadius() { return (AtmoValid() ? uAtmo.uRadiiAndScaleHeights.x : 6360.0) * 1000.0; }
 
 // Segment [tA, tB] du rayon dans la coque [bas, haut] ; le sol de la planète l'arrête.
-// geomDist : distance de la géométrie opaque (1e30 : ciel). Relief DEVANT la couche (montagne sur le
-// ciel) : on marche quand même (behindRelief), la composition cache ces nuages au pixel près ; relief
-// DANS la couche : la marche s'arrête dessus. false : rien à marcher.
-bool CloudSegment(vec3 cam, vec3 dir, float geomDist, out float tA, out float tB, out bool behindRelief) {
+// Quand la caméra est dans ou au-dessus de la couche et regarde légèrement vers le bas sans toucher
+// le sol, le tronçon sous la base [gapA, gapB] est sauté pour conserver la bande de nuages lointaine.
+bool CloudSegment(vec3 cam, vec3 dir, float geomDist,
+                  out float tA, out float tB, out float gapA, out float gapB, out bool behindRelief) {
+    gapA = 1e30;
+    gapB = 1e30;
     float Rm  = CloudPlanetRadius();
     vec3  pc  = vec3(0.0, cam.y + Rm, 0.0);  // caméra dans le repère centré planète
     vec2  top = RaySphere(pc, dir, Rm + uCloudTop);
+    if (top.y <= 0.0) {
+        tA = 0.0;
+        tB = 0.0;
+        behindRelief = false;
+        return false;
+    }
     vec2  bot = RaySphere(pc, dir, Rm + uCloudBottom);
     vec2  gnd = RaySphere(pc, dir, Rm);
     tA = max(top.x, 0.0);
     tB = top.y;
     if (bot.y > 0.0) {
-        if (bot.x > tA) tB = min(tB, bot.x);  // la caméra est au-dessus de la base : on s'arrête en y entrant
-        else            tA = max(tA, bot.y);  // la caméra est sous la base : on commence en sortant
+        if (bot.x > tA) {
+            // Caméra au-dessus de la base : entre dans la sphère de base à bot.x.
+            if (gnd.x > 0.0 && gnd.x <= bot.y) {
+                tB = min(tB, bot.x);  // touche le sol avant de ré-entrer dans la couche
+            } else {
+                if (gnd.x > 0.0) tB = min(tB, gnd.x);
+                if (bot.x < tB) {
+                    gapA = bot.x;
+                    gapB = min(bot.y, tB);
+                }
+            }
+        } else {
+            // Caméra sous la base : commence en sortant à bot.y.
+            tA = max(tA, bot.y);
+            if (gnd.x > 0.0) tB = min(tB, gnd.x);
+        }
+    } else if (gnd.x > 0.0) {
+        tB = min(tB, gnd.x);
     }
-    if (gnd.x > 0.0) tB = min(tB, gnd.x);
     behindRelief = geomDist < tA;
     if (!behindRelief) tB = min(tB, geomDist);
     tB = min(tB, tA + uMaxDistance);
-    return top.y > 0.0 && tB > tA;
+    if (gapB > gapA) {
+        if (tB <= gapA) {
+            gapA = 1e30;
+            gapB = 1e30;
+        } else if (tB <= gapB) {
+            tB   = gapA;
+            gapA = 1e30;
+            gapB = 1e30;
+        }
+    }
+    return tB > tA;
+}
+
+bool CloudSegment(vec3 cam, vec3 dir, float geomDist, out float tA, out float tB, out bool behindRelief) {
+    float gapA, gapB;
+    return CloudSegment(cam, dir, geomDist, tA, tB, gapA, gapB, behindRelief);
 }
 
 // Densité 2D des cirrus (Nubis Evolved 2022) : mélange de 3 motifs (streaky, wispy, round)
@@ -70,7 +108,8 @@ float SampleCirrusDensity(vec2 xz) {
     if (uCirrusType < 0.5) {
         vec2  windDir   = length(uSkew) > 1e-3 ? normalize(uSkew) : vec2(1.0, 0.0);
         vec2  windPerp  = vec2(-windDir.y, windDir.x);
-        vec2  uvStretch = vec2(dot(uv, windDir) * 0.35, dot(uv, windPerp) * 2.2);
+        vec2  uvStretch = vec2(dot(xz, windDir) * 0.35, dot(xz, windPerp) * 2.2) / max(uCirrusScale, 1.0)
+                        + uCirrusStretchOffset;
         float sShape    = textureLod(uShapeNoise, vec3(uvStretch, 0.25), 0.0).r;
         float sFine     = textureLod(uDetailNoise, vec3(uvStretch * 3.0, 0.5), 0.0).r;
         float streaky   = clamp(sShape * 0.75 + sFine * 0.25, 0.0, 1.0);
@@ -101,7 +140,8 @@ float SampleCirrusDensity(vec2 xz) {
 // Sous-couche Cirrus 2.5D : une seule intersection sphérique à uCirrusAltitude,
 // éclairage rasant au coucher de soleil (haute altitude) et 1 échantillon d'auto-ombrage.
 vec4 EvaluateCirrus(vec3 cam, vec3 dir, vec3 L, vec3 lightTOA, float angR, vec3 skyAmb) {
-    if (uCirrusCoverage <= 0.001 || dir.y <= 0.005) return vec4(0.0, 0.0, 0.0, 1.0);
+    float horizFade = smoothstep(0.0, 0.025, dir.y);
+    if (uCirrusCoverage <= 0.001 || horizFade <= 1e-4) return vec4(0.0, 0.0, 0.0, 1.0);
     float Rm = CloudPlanetRadius();
     vec3  pc = vec3(0.0, cam.y + Rm, 0.0);
     vec2  hit = RaySphere(pc, dir, Rm + uCirrusAltitude);
@@ -122,18 +162,17 @@ vec4 EvaluateCirrus(vec3 cam, vec3 dir, vec3 L, vec3 lightTOA, float angR, vec3 
     vec3  E     = lightTOA * LightTransmittance(uCirrusAltitude, L, angR);
     vec3  col   = E * exp(-od) * phase * 1.8 + skyAmb * 0.65;
 
-    // Opacité fine (les cirrus sont semi-transparents) + fondu lointain vers le ciel.
-    float alpha = clamp(1.0 - exp(-den * 1.15), 0.0, 0.85);
+    // Opacité fine (les cirrus sont semi-transparents) + fondu horizon/lointain vers le ciel.
+    float alpha = clamp(1.0 - exp(-den * 1.15), 0.0, 0.85) * horizFade;
     float fade  = exp(-tC / max(uFadeDistance * 1.8, 1.0));
     vec3  Lcir  = mix(SkyLuminance(dir) * alpha, col * alpha, fade);
     return vec4(Lcir, 1.0 - alpha);
 }
 
-// Marche de [tA, tB] : vec4(luminance diffusée (cd/m²), transmittance). jitter ∈ [0, 1) : décalage du
-// premier pas ; detail : bruit de détail + curl (et pour les 2 premiers pas de lumière) ; skyAmb :
-// radiance ambiante du ciel (E/π au zénith).
-vec4 MarchClouds(vec3 cam, vec3 dir, float tA, float tB, int steps, int lightSteps, bool detail, float jitter,
-                 vec3 skyAmb) {
+// Marche de [tA, tB] (avec saut éventuel de [gapA, gapB]) : vec4(luminance diffusée, transmittance).
+// outCloudDist : distance pondérée moyenne au nuage (m), ou -1 si aucun nuage touché.
+vec4 MarchClouds(vec3 cam, vec3 dir, float tA, float tB, float gapA, float gapB, int steps, int lightSteps,
+                 bool detail, float jitter, vec3 skyAmb, out float outCloudDist) {
     float Rm = CloudPlanetRadius();
     vec3  pc = vec3(0.0, cam.y + Rm, 0.0);
     // Astre dominant : le soleil tant qu'il éclaire, sinon la lune.
@@ -152,25 +191,47 @@ vec4 MarchClouds(vec3 cam, vec3 dir, float tA, float tB, int steps, int lightSte
     steps        = max(steps, 4);
     float thick  = uCloudTop - uCloudBottom;
 
-    // Taille de pas adaptative selon la distance (Nubis Evolved 2022) :
-    // pas fin de près (netteté des détails), pas croissant au loin (moins de pas vers l'horizon).
-    // stepScale adapte automatiquement les constantes pour behindRelief (32 pas) et l'IBL (20 pas).
+    // Taille de pas adaptative selon la distance (Nubis Evolved 2022), avec pente relevée si nécessaire
+    // pour toujours couvrir l'ensemble de [tA, tB] en `steps` itérations (ex. caméra dans la couche).
+    float gapLen = (gapB > gapA && gapB < tB) ? (gapB - gapA) : 0.0;
+    float effLen = max(tB - tA - gapLen, 1.0);
+
     const float kNearStep   = 28.0;     // m : pas fin près de la caméra
     const float kFarOffset  = 200.0;    // m : augmentation de pas à kAdjustDist
     const float kAdjustDist = 25000.0;  // m : distance de référence
     float stepScale = 64.0 / float(steps);
 
-    float dt0 = (kNearStep + (kFarOffset * tA) / kAdjustDist) * stepScale;
-    float t   = tA + dt0 * jitter;
+    float dtNear = (kNearStep + (kFarOffset * tA) / kAdjustDist) * stepScale;
+    float kSlope = (kFarOffset / kAdjustDist) * stepScale;
+    float ratio  = effLen / max(dtNear * float(steps), 1.0);
+    if (ratio > 1.05) {
+        float u = clamp(log(ratio) + 1.2, 0.1, 8.0);
+        for (int k = 0; k < 3; ++k) {
+            float eu = exp(u);
+            float f  = (eu - 1.0) / u - ratio;
+            float df = (eu * (u - 1.0) + 1.0) / (u * u);
+            u = clamp(u - f / max(df, 1e-4), 0.05, 8.0);
+        }
+        kSlope = max(kSlope, u / float(steps));
+    }
+
+    float t   = tA + dtNear * jitter;
     vec3  Lsum = vec3(0.0);
     float T    = 1.0;
     float tWeighted = 0.0, wSum = 0.0;
     int   zeroCount = 0;
 
     for (int i = 0; i < steps; ++i) {
+        if (gapLen > 0.0 && t >= gapA && t < gapB) {
+            float dtGap = dtNear + kSlope * max(gapA - tA, 0.0);
+            t = gapB + dtGap * jitter;
+            zeroCount = 0;
+        }
         if (t >= tB || T < 0.01) break;  // opaque ou fin de segment : arrêt anticipé
-        float dt     = (kNearStep + (kFarOffset * t) / kAdjustDist) * stepScale;
-        float stepDt = min(dt, tB - t);  // évite de dépasser tB sur le dernier pas
+        float sEff   = (t - tA) - ((gapLen > 0.0 && t >= gapB) ? gapLen : 0.0);
+        float dt     = dtNear + kSlope * max(sEff, 0.0);
+        float segEnd = (gapLen > 0.0 && t < gapA) ? gapA : tB;
+        float stepDt = min(dt, segEnd - t);  // évite de dépasser le segment / trou sur le pas
 
         vec3  p   = cam + dir * t;
         vec3  pp  = pc + dir * t;
@@ -179,7 +240,8 @@ vec4 MarchClouds(vec3 cam, vec3 dir, float tA, float tB, int steps, int lightSte
         float den = CloudDensity(p, alt, detail, stepDt, dimProfile);
         if (den > 0.0) {
             if (zeroCount >= 2) {
-                t = max(tA, t - dt);
+                float segStart = (gapLen > 0.0 && t >= gapB) ? gapB : tA;
+                t = max(segStart, t - dt);
                 zeroCount = 0;
                 continue;
             }
@@ -287,7 +349,14 @@ vec4 MarchClouds(vec3 cam, vec3 dir, float tA, float tB, int steps, int lightSte
         Lsum += T * cir.rgb;
         T    *= cir.a;
     }
+    outCloudDist = wSum > 0.0 ? (tWeighted / wSum) : -1.0;
     return vec4(min(Lsum, vec3(65000.0)), T);
+}
+
+vec4 MarchClouds(vec3 cam, vec3 dir, float tA, float tB, int steps, int lightSteps, bool detail, float jitter,
+                 vec3 skyAmb) {
+    float unusedDist;
+    return MarchClouds(cam, dir, tA, tB, 1e30, 1e30, steps, lightSteps, detail, jitter, skyAmb, unusedDist);
 }
 
 #endif  // ENV_CLOUD_MARCH_GLSL

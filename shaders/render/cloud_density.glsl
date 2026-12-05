@@ -20,6 +20,7 @@ layout(std140, binding = UBO_VolumetricParams) uniform CloudParamsBlock {
     vec4 cirrus0;
     vec4 cirrusAndLightning;
     vec4 lightningPos;
+    vec4 macroAndCirrusUV;
 } uCloud;
 
 #define uCloudBottom        (uCloud.layerAndScales.x)
@@ -45,8 +46,10 @@ layout(std140, binding = UBO_VolumetricParams) uniform CloudParamsBlock {
 #define uCirrusType         (uCloud.cirrus0.z)
 #define uCirrusScale        (uCloud.cirrus0.w)
 #define uCirrusOffset       (uCloud.cirrusAndLightning.xy)
-#define uLightningIntensity (uCloud.cirrusAndLightning.z)
-#define uLightningPos       (uCloud.lightningPos.xyz)
+#define uLightningIntensity  (uCloud.cirrusAndLightning.z)
+#define uLightningPos        (uCloud.lightningPos.xyz)
+#define uMacroOffset         (uCloud.macroAndCirrusUV.xy)
+#define uCirrusStretchOffset (uCloud.macroAndCirrusUV.zw)
 
 float Remap(float v, float a, float b, float c, float d) { return c + (v - a) / max(b - a, 1e-5) * (d - c); }
 
@@ -91,10 +94,12 @@ float CloudDensity(vec3 pRel, float alt, bool detail, float stepDt, out float di
     // forte couverture et fait onduler naturellement la hauteur de base de chaque nuage.
     const mat2 kMacroRot = mat2(0.7986355, -0.6018150, 0.6018150, 0.7986355);
     vec3  pShape   = p + uShapeOffset;
-    vec2  macroXZ  = kMacroRot * (pShape.xz / (uShapeScale * 2.37));
-    float macroMod = textureLod(uShapeNoise, vec3(macroXZ.x, h * 0.35, macroXZ.y), 1.0).r;
+    vec2  macroXZ  = kMacroRot * (p.xz / (uShapeScale * 2.37)) + uMacroOffset;
+    vec4  macroTex = textureLod(uShapeNoise, vec3(macroXZ.x, h * 0.35, macroXZ.y), 1.0);
+    float macroMod = macroTex.r;
+    float macroAlt = macroTex.g;
 
-    float baseLift = clamp(0.18 * (1.0 - coverage) + 0.14 * (macroMod - 0.5) + 0.05 * w.b, 0.0, 0.28);
+    float baseLift = clamp(0.16 * (1.0 - coverage) + 0.16 * (macroMod - 0.5) + 0.08 * (macroAlt - 0.5) + 0.04 * w.b, 0.0, 0.30);
     float hLocal   = (h - baseLift) / max(1.0 - baseLift, 0.2);
     if (hLocal <= 0.0 || hLocal >= 1.0) return 0.0;
 
@@ -103,12 +108,14 @@ float CloudDensity(vec3 pRel, float alt, bool detail, float stepDt, out float di
     dimProfile = heightGrad * coverage;
     if (dimProfile <= 0.01) return 0.0;
 
-    vec2  warpXZ = vec2(macroMod - 0.5, w.b - 0.5) * (0.14 * uShapeScale);
-    vec3  sp     = vec3(pShape.x + warpXZ.x, (alt - uCloudBottom) * 1.65 + uShapeOffset.y, pShape.z + warpXZ.y) / uShapeScale;
+    vec2  warpXZ = vec2(macroMod - 0.5, macroAlt - 0.5) * (0.22 * uShapeScale);
+    vec3  sp     = vec3(pShape.x + warpXZ.x, (alt - uCloudBottom) * 1.45 + uShapeOffset.y, pShape.z + warpXZ.y) / uShapeScale;
     vec4  shape  = textureLod(uShapeNoise, sp, 0.0);
     float fbm    = shape.g * 0.625 + shape.b * 0.25 + shape.a * 0.125;
-    float base   = Remap(shape.r, fbm - 1.0, 1.0, 0.0, 1.0);
-    base  = smoothstep(0.28, 0.98, base) * mix(0.80, 1.20, macroMod);
+    float base   = clamp(Remap(shape.r, fbm - 1.0, 1.0, 0.0, 1.0), 0.0, 1.0);
+    // Creuse doucement le socle pour éviter les bases en galettes ou lobes uniformes.
+    float baseCarve = (1.0 - smoothstep(0.0, 0.28, hLocal)) * 0.22 * (1.0 - shape.g);
+    base  = smoothstep(0.20, 0.96, max(base - baseCarve, 0.0)) * mix(0.75, 1.25, macroMod);
     base *= heightGrad;
     base  = clamp(Remap(base, 1.0 - coverage, 1.0, 0.0, 1.0), 0.0, 1.0) * coverage;
     if (base <= 0.0) return 0.0;
@@ -123,7 +130,8 @@ float CloudDensity(vec3 pRel, float alt, bool detail, float stepDt, out float di
             pd += curl * uCurlStrength * (1.0 - hLocal) * detailFade;
             float dfb   = textureLod(uDetailNoise, pd, detailLod).r;
             float erode = mix(dfb, 1.0 - dfb, clamp(hLocal * 8.0, 0.0, 1.0));  // volutes en bas, bourgeons en haut
-            base = clamp(Remap(base, erode * uDetailStrength * detailFade * 0.35, 1.0, 0.0, 1.0), 0.0, 1.0);
+            float erodeWeight = mix(0.52, 0.44, smoothstep(0.0, 0.4, hLocal));
+            base = clamp(Remap(base, erode * uDetailStrength * detailFade * erodeWeight, 1.0, 0.0, 1.0), 0.0, 1.0);
         }
     }
     return base * mix(0.6, 1.6, w.a);

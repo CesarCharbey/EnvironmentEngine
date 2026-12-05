@@ -17,7 +17,8 @@
 
 layout(local_size_x = 8, local_size_y = 8, local_size_z = 1) in;
 
-layout(rgba16f, binding = IMG_VolumetricOut) uniform image2D uClouds;  // cible courante (lecture / écriture)
+layout(rgba16f, binding = IMG_VolumetricOut) uniform image2D uClouds;           // cible courante (lecture / écriture)
+layout(r32f,    binding = IMG_WaterOut)      readonly uniform image2D uCloudDepth;  // distance des pixels frais
 
 ivec2 FreshPixel(ivec2 block, ivec2 size) {
     ivec2 lastBlock = (size - 1 - uBlockOffset) / uBlock;  // dernier bloc dont le pixel frais existe
@@ -25,8 +26,7 @@ ivec2 FreshPixel(ivec2 block, ivec2 size) {
     return min(block * uBlock + uBlockOffset, size - 1);
 }
 
-// Interpolation bilinéaire des pixels frais des 4 blocs les plus proches (repli sans historique : pas de
-// blocs visibles en 4 × 4 sur les pixels qui entrent à l'écran).
+// Interpolation bilinéaire des pixels frais des 4 blocs les plus proches (repli sans historique ou rapide).
 vec4 FreshBilinear(ivec2 id, ivec2 size) {
     vec2  g  = (vec2(id - uBlockOffset)) / float(uBlock);  // position dans la grille des pixels frais
     ivec2 b0 = ivec2(floor(g));
@@ -36,6 +36,25 @@ vec4 FreshBilinear(ivec2 id, ivec2 size) {
     return mix(mix(a, b, f.x), mix(c, d, f.x), f.y);
 }
 
+// Distance représentative interpolée depuis les profondeurs nuageuses des 4 pixels frais entourants.
+float FreshDepthBilinear(ivec2 id, ivec2 size) {
+    vec2  g  = (vec2(id - uBlockOffset)) / float(uBlock);
+    ivec2 b0 = ivec2(floor(g));
+    vec2  f  = clamp(g - vec2(b0), vec2(0.0), vec2(1.0));
+    ivec2 p0 = FreshPixel(b0, size);
+    ivec2 p1 = FreshPixel(b0 + ivec2(1, 0), size);
+    ivec2 p2 = FreshPixel(b0 + ivec2(0, 1), size);
+    ivec2 p3 = FreshPixel(b0 + 1, size);
+    float d0 = imageLoad(uCloudDepth, p0).r, d1 = imageLoad(uCloudDepth, p1).r;
+    float d2 = imageLoad(uCloudDepth, p2).r, d3 = imageLoad(uCloudDepth, p3).r;
+    float w0 = d0 > 0.0 ? (1.0 - f.x) * (1.0 - f.y) : 0.0;
+    float w1 = d1 > 0.0 ? f.x * (1.0 - f.y)         : 0.0;
+    float w2 = d2 > 0.0 ? (1.0 - f.x) * f.y         : 0.0;
+    float w3 = d3 > 0.0 ? f.x * f.y                 : 0.0;
+    float wSum = w0 + w1 + w2 + w3;
+    return wSum > 1e-4 ? (d0 * w0 + d1 * w1 + d2 * w2 + d3 * w3) / wSum : -1.0;
+}
+
 void main() {
     ivec2 id   = ivec2(gl_GlobalInvocationID.xy);
     ivec2 size = imageSize(uClouds);
@@ -43,19 +62,42 @@ void main() {
     ivec2 block = id / uBlock;
     if (id == block * uBlock + uBlockOffset) return;  // pixel frais : déjà écrit
 
-    // Voisinage des pixels frais (3 × 3 blocs) : boîte de clamping.
-    vec4 mn = vec4(1e9), mx = vec4(-1e9);
+    // Voisinage des pixels frais (3 × 3 blocs) : min/max + variance clipping pour éviter le tramage de Bayer.
+    vec4 mn = vec4(1e9), mx = vec4(-1e9), m1 = vec4(0.0), m2 = vec4(0.0);
     for (int y = -1; y <= 1; ++y)
         for (int x = -1; x <= 1; ++x) {
             vec4 c = imageLoad(uClouds, FreshPixel(block + ivec2(x, y), size));
-            mn = min(mn, c);
-            mx = max(mx, c);
+            mn  = min(mn, c);
+            mx  = max(mx, c);
+            m1 += c;
+            m2 += c * c;
         }
-    vec4 res = FreshBilinear(id, size);
+    m1 /= 9.0;
+    m2 /= 9.0;
+    vec4 sigma = sqrt(max(m2 - m1 * m1, vec4(0.0)));
+
+    vec4 freshBilin = FreshBilinear(id, size);
+    vec4 res        = freshBilin;
     if (uHistoryValid) {
-        vec2 uv  = (vec2(id) + 0.5) / vec2(size);
-        vec2 uvp = ReprojectCloudUv(envViewRayWorld(uv));
-        if (UvInside(uvp)) res = clamp(textureLod(uCloudHistory, uvp, 0.0), mn, mx);
+        vec2  uv      = (vec2(id) + 0.5) / vec2(size);
+        vec3  dir     = envViewRayWorld(uv);
+        float dFresh  = FreshDepthBilinear(id, size);
+        float dReproj = dFresh > 0.0 ? dFresh : CloudLayerDistance(dir);
+        vec2  uvp     = ReprojectCloudUvAtDist(dir, dReproj);
+        if (UvInside(uvp)) {
+            vec4  hist        = textureLod(uCloudHistory, uvp, 0.0);
+            float velPx       = length((uvp - uv) * vec2(size));
+            float fastMotion  = smoothstep(1.0, 6.0, velPx);
+            float gamma       = mix(1.35, 0.75, fastMotion);
+            vec4  boxMin      = max(mn, m1 - gamma * sigma);
+            vec4  boxMax      = min(mx, m1 + gamma * sigma);
+            vec4  histClamped = clamp(hist, boxMin, boxMax);
+            float clampErr    = max(abs(hist.a - histClamped.a),
+                                    length(hist.rgb - histClamped.rgb) / max(length(m1.rgb), 0.1));
+            float fallbackW   = clamp(0.08 * fastMotion + 0.55 * smoothstep(0.10, 0.50, clampErr) * (0.30 + 0.70 * fastMotion),
+                                      0.0, 0.75);
+            res = mix(histClamped, freshBilin, fallbackW);
+        }
     }
     imageStore(uClouds, id, res);
 }

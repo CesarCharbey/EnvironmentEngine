@@ -94,11 +94,12 @@ void main() {
     if (uIncludeGround && dir.y < 0.0 && AtmoValid()) L += GroundRadiance(dir, sGroundE);
     if (uClouds) {
         vec3  cam = envCameraPosition();
-        float tA, tB;
+        float tA, tB, gapA, gapB;
         bool  behind;
-        if (CloudSegment(cam, dir, 1e30, tA, tB, behind)) {
+        if (CloudSegment(cam, dir, 1e30, tA, tB, gapA, gapB, behind)) {
             float jitter = InterleavedGradientNoise(vec2(id.xy) + 17.0 * float(id.z));
-            vec4  c = MarchClouds(cam, dir, tA, tB, uCloudSteps, uCloudLightSteps, false, jitter, sSkyAvg);
+            float unusedDist;
+            vec4  c = MarchClouds(cam, dir, tA, tB, gapA, gapB, uCloudSteps, uCloudLightSteps, false, jitter, sSkyAvg, unusedDist);
             L = L * c.a + c.rgb;
         }
     }

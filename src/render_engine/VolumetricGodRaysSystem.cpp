@@ -146,18 +146,35 @@ public:
         weatherCenterMod_ = glm::vec2(
             static_cast<float>(WrapPositive(centerX - wf.windOffset.x + wf.phaseOffset.x, frontPeriod_)),
             static_cast<float>(WrapPositive(centerZ - wf.windOffset.y + wf.phaseOffset.y, frontPeriod_)));
-        // Bruits 3D : (origine de rendu - vent) modulo leur répétition ; le détail dérive un peu plus vite.
-        const double ds = shapeScale_, dd = detailScale_;
+        // Bruits 3D : (origine de rendu - vent) modulo leur répétition ; macro + détail ×4 + cirrus ×5
+        // restent invariants lors d'un recalage de chunks même pour les octaves incommensurables (2,37×, 0,25×).
+        const double ds = shapeScale_, dd = 4.0 * detailScale_;
         shapeOffset_  = glm::vec3(static_cast<float>(WrapPositive(originX - wf.windOffset.x, ds)), 0.0f,
                                   static_cast<float>(WrapPositive(originZ - wf.windOffset.y, ds)));
+        const double macroScale = std::max(ds * 2.37, 1.0);
+        const double mx         = (originX - wf.windOffset.x) / macroScale;
+        const double mz         = (originZ - wf.windOffset.y) / macroScale;
+        constexpr double kCos37 = 0.7986355, kSin37 = 0.6018150;
+        macroOffsetUV_ = glm::vec2(
+            static_cast<float>(WrapPositive(kCos37 * mx + kSin37 * mz, 1.0)),
+            static_cast<float>(WrapPositive(-kSin37 * mx + kCos37 * mz, 1.0)));
         detailOffset_ = glm::vec3(static_cast<float>(WrapPositive(originX - 1.3 * wf.windOffset.x, dd)),
                                   static_cast<float>(WrapPositive(-0.05 * ctx.time.time * speed, dd)),
                                   static_cast<float>(WrapPositive(originZ - 1.3 * wf.windOffset.y, dd)));
 
-        // Cirrus 2.5D : décalage en double précision modulo la période (vent un peu plus rapide en haute altitude).
-        const double dc = cirrusScale_;
-        cirrusOffset_ = glm::vec2(static_cast<float>(WrapPositive(originX - 1.6 * wf.windOffset.x, dc)),
-                                  static_cast<float>(WrapPositive(originZ - 1.6 * wf.windOffset.y, dc)));
+        // Cirrus 2.5D : modulo 5× échelle (1,4×, 2×, 2,2× entiers) + UV étiré dans le repère du vent.
+        const double dc = std::max(static_cast<double>(cirrusScale_), 1.0);
+        cirrusOffset_ = glm::vec2(static_cast<float>(WrapPositive(originX - 1.6 * wf.windOffset.x, 5.0 * dc)),
+                                  static_cast<float>(WrapPositive(originZ - 1.6 * wf.windOffset.y, 5.0 * dc)));
+        const glm::vec2 cwSkew = wf.windDirXZ * skew_;
+        const glm::vec2 cw = glm::length(cwSkew) > 1e-3f ? glm::normalize(cwSkew) : glm::vec2(1.0f, 0.0f);
+        cirrusWindDir_ = cw;
+        const double cx = originX - 1.6 * wf.windOffset.x;
+        const double cz = originZ - 1.6 * wf.windOffset.y;
+        const double cs0 = (cx * cw.x + cz * cw.y) * 0.35 / dc;
+        const double cs1 = (-cx * cw.y + cz * cw.x) * 2.2 / dc;
+        cirrusStretchOffsetUV_ = glm::vec2(static_cast<float>(WrapPositive(cs0, 1.0)),
+                                           static_cast<float>(WrapPositive(cs1, 1.0)));
 
         // --- Éclairs (intra-nuageux + arcs nuage-sol ancrés sur les vraies cellules orageuses) ---
         if (hasPrevFrame_ && ctx.renderOriginShifted && lightningTimer_ > 0.0f) {
@@ -333,6 +350,12 @@ public:
             cloudTargets_[0].Create(d);
             d.debugName      = "clouds.targetB";
             cloudTargets_[1].Create(d);
+            gpu::Texture2D::Desc dd;
+            dd.width          = cs.x;
+            dd.height         = cs.y;
+            dd.internalFormat = GL_R32F;
+            dd.debugName      = "clouds.depth";
+            cloudDepthTarget_.Create(dd);
             cloudTargetSize_ = cs;
             historyValid_    = false;  // redimensionnement / changement d'échelle
         }
@@ -534,6 +557,7 @@ public:
         weatherMap_.Destroy();
         cloudTargets_[0].Destroy();
         cloudTargets_[1].Destroy();
+        cloudDepthTarget_.Destroy();
         godRaysTargets_[0].Destroy();
         godRaysTargets_[1].Destroy();
         rainShaftsTarget_.Destroy();
@@ -746,8 +770,8 @@ private:
                 p.Set("uAutonomous", wf.autonomous);
                 p.Set("uAutonomousBias", wf.autonomousBias);
                 p.Set("uBaseDensity", wf.baseDensity);
-                // Empreintes : nombre entier de cellules sur la période (bruit périodique, sans couture).
-                const int cells = std::max(1, static_cast<int>(std::lround(frontPeriod_ / cloudSize_)));
+                // Empreintes : multiple de 4 sur la période (octaves /2 et /4 entières dans cloud_weather_map.comp).
+                const int cells = std::max(4, static_cast<int>(std::lround(frontPeriod_ / (cloudSize_ * 4.0))) * 4);
                 p.Set("uCloudCells", cells);
                 weatherMap_.BindImage(env::bind::image::VolumetricOut, GL_WRITE_ONLY);
                 p.Use();
@@ -785,12 +809,15 @@ private:
         // --- Passe 3 : raymarching en résolution réduite ---
         {
             const LightingShared& sh = SharedLighting();
-            bb.BindTexture(env::bb::GBufferDepth, env::bind::tex::GBufferDepth);
+            const bool hasSceneDepth = bb.IsPublished(env::bb::SceneDepth);
+            const bool hasDepth      = hasSceneDepth || sh.gbufferAvailable;
+            if (hasSceneDepth) bb.BindTexture(env::bb::SceneDepth, env::bind::tex::GBufferDepth);
+            else               bb.BindTexture(env::bb::GBufferDepth, env::bind::tex::GBufferDepth);
             bb.BindTexture(env::bb::AtmoTransmittanceLUT, env::bind::tex::AtmoTransmittance);
             bb.BindTexture(env::bb::AtmoSkyViewLUT, env::bind::tex::AtmoSkyView);
             const gpu::ShaderProgram& p = *cloudsProg_;
             p.Set("uAtmoAvailable", sh.atmoAvailable);
-            p.Set("uGBufferAvailable", sh.gbufferAvailable);
+            p.Set("uGBufferAvailable", hasDepth);
             p.Set("uPrimarySteps", primarySteps_);
             p.Set("uLightSteps", lightSteps_);
             // Ping-pong : la cible de la frame précédente devient l'historique.
@@ -799,11 +826,12 @@ private:
             const glm::ivec2 offset = BayerOffset(block, ctx.time.frameIndex);
             SetTemporalUniforms(p, ctx, block, offset);
             cloudTargets_[current_].BindImage(env::bind::image::VolumetricOut, GL_WRITE_ONLY);
+            cloudDepthTarget_.BindImage(env::bind::image::WaterOut, GL_WRITE_ONLY);
             cloudTargets_[current_ ^ 1].BindUnit(env::bind::tex::GodRays);  // historique (cf. cloud_temporal.glsl)
             p.Use();
             const glm::ivec2 cells = (cloudTargetSize_ + block - 1) / block;
             glDispatchCompute(static_cast<GLuint>((cells.x + 7) / 8), static_cast<GLuint>((cells.y + 7) / 8), 1);
-            // Pixels frais relus par imageLoad dans la résolution.
+            // Pixels frais et profondeur relus par imageLoad dans la résolution.
             glMemoryBarrier(GL_SHADER_IMAGE_ACCESS_BARRIER_BIT);
 
             // --- Passe 4 : résolution temporelle (pixels non raymarchés) ---
@@ -812,6 +840,7 @@ private:
                 SetTemporalUniforms(r, ctx, block, offset);
                 r.Set("uAtmoAvailable", sh.atmoAvailable);
                 cloudTargets_[current_].BindImage(env::bind::image::VolumetricOut, GL_READ_WRITE);
+                cloudDepthTarget_.BindImage(env::bind::image::WaterOut, GL_READ_ONLY);
                 r.Use();
                 glDispatchCompute(static_cast<GLuint>((cloudTargetSize_.x + 7) / 8),
                                   static_cast<GLuint>((cloudTargetSize_.y + 7) / 8), 1);
@@ -1041,6 +1070,7 @@ private:
         c.curl             = curlStrength_;
         c.shapeOffset      = shapeOffset_;
         c.detailOffset     = detailOffset_;
+        c.macroOffsetUV    = macroOffsetUV_;
         c.weatherOriginRel = weatherOriginRel_;
         c.weatherExtent    = weatherMapExtent_;
         c.skew             = SharedLighting().weatherField.windDirXZ * skew_;
@@ -1055,7 +1085,9 @@ private:
         c.cirrusCoverage   = cirrusCoverage_;
         c.cirrusType       = cirrusType_;
         c.cirrusScale      = cirrusScale_;
-        c.cirrusOffset     = cirrusOffset_;
+        c.cirrusOffset          = cirrusOffset_;
+        c.cirrusStretchOffsetUV = cirrusStretchOffsetUV_;
+        c.cirrusWindDir         = cirrusWindDir_;
         c.lightningPosRel    = lightningPosRel_;
         c.lightningIntensity = lightningIntensity_;
         c.originChunk      = renderOriginChunk;
@@ -1197,6 +1229,7 @@ private:
     gpu::Texture3D      detailNoise_;
     gpu::Texture2D      weatherMap_;
     gpu::Texture2D      cloudTargets_[2];       ///< ping-pong : courante / historique
+    gpu::Texture2D      cloudDepthTarget_;      ///< distance nuage par pixel frais (R32F, parallaxe temporelle)
     int                 current_ = 0;
     glm::ivec2          cloudTargetSize_{0};
     gpu::ShaderProgram* reprojectProg_      = nullptr;
@@ -1239,6 +1272,7 @@ private:
     glm::vec2           weatherCenterMod_{0.0f};
     glm::vec3           shapeOffset_{0.0f};
     glm::vec3           detailOffset_{0.0f};
+    glm::vec2           macroOffsetUV_{0.0f};
     float               weatherMapExtent_ = 64000.0f;
     float               frontScale_       = 15000.0f;
     bool                localVariation_   = true;
@@ -1256,9 +1290,9 @@ private:
     int   primarySteps_     = 64;
     int   lightSteps_       = 6;
     bool  temporal_         = true;
-    float shapeScale_       = 12000.0f;
-    float detailScale_      = 900.0f;
-    float detailStrength_   = 0.35f;
+    float shapeScale_       = 6500.0f;
+    float detailScale_      = 600.0f;
+    float detailStrength_   = 0.48f;
     float extinction_       = 0.04f;
     float hgForward_        = 0.6f;
     float hgBackward_       = -0.3f;
@@ -1270,6 +1304,8 @@ private:
     float cirrusType_       = 0.5f;     ///< 0 = streaky, 0.5 = wispy, 1 = round
     float cirrusScale_      = 24000.0f;
     glm::vec2 cirrusOffset_{0.0f};
+    glm::vec2 cirrusStretchOffsetUV_{0.0f};
+    glm::vec2 cirrusWindDir_{1.0f, 0.0f};
     bool          lightningEnabled_         = true;
     bool          boltEnabled_              = true;
     float         boltChance_               = 0.55f;

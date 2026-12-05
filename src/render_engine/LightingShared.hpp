@@ -36,8 +36,9 @@ inline constexpr std::string_view kTonemapProducer = "VolumetricGodRaysSystem";
 struct CloudParams {
     bool       valid = false;            ///< nuages actifs, bruits et carte météo publiés
     float      bottom = 1500.0f, top = 4500.0f;
-    float      shapeScale = 9000.0f, detailScale = 900.0f, detailStrength = 0.35f, curl = 0.35f;
+    float      shapeScale = 6500.0f, detailScale = 600.0f, detailStrength = 0.48f, curl = 0.35f;
     glm::vec3  shapeOffset{0.0f}, detailOffset{0.0f};
+    glm::vec2  macroOffsetUV{0.0f};
     glm::vec2  weatherOriginRel{0.0f};
     float      weatherExtent = 40000.0f;
     glm::vec2  skew{0.0f};
@@ -49,6 +50,8 @@ struct CloudParams {
     float      cirrusType     = 0.5f;    ///< 0 = streaky, 0.5 = wispy, 1 = round (cirrocumulus)
     float      cirrusScale    = 24000.0f;
     glm::vec2  cirrusOffset{0.0f};
+    glm::vec2  cirrusStretchOffsetUV{0.0f};
+    glm::vec2  cirrusWindDir{1.0f, 0.0f};
     // Éclairs internes (Nubis Evolved 2022)
     glm::vec3  lightningPosRel{0.0f};
     float      lightningIntensity = 0.0f;
@@ -215,13 +218,28 @@ struct alignas(16) CloudParamsUbo {
     glm::vec4 cirrus0{0.0f};             ///< x=cirrusAltitude, y=cirrusCoverage, z=cirrusType, w=cirrusScale
     glm::vec4 cirrusAndLightning{0.0f};  ///< xy=cirrusOffset - shift, z=lightningIntensity, w=0
     glm::vec4 lightningPos{0.0f};        ///< xyz=lightningPosRel + shift, w=0
+    glm::vec4 macroAndCirrusUV{0.0f};    ///< xy=macroOffsetUV, zw=cirrusStretchOffsetUV
 };
-static_assert(sizeof(CloudParamsUbo) == 9 * 16, "CloudParamsUbo: layout std140");
+static_assert(sizeof(CloudParamsUbo) == 10 * 16, "CloudParamsUbo: layout std140");
 
 /// Construit l'UBO des nuages, recalé sur l'origine de rendu `renderOriginChunk`.
 inline CloudParamsUbo BuildCloudParamsUbo(const CloudParams& c, glm::ivec2 renderOriginChunk) {
     const glm::vec2 shift = glm::vec2(c.originChunk - renderOriginChunk) * kChunkSizeMeters;
-    CloudParamsUbo  u;
+    // Rotation identique à kMacroRot dans cloud_density.glsl (mat2 colonne-major)
+    constexpr float kCos37 = 0.7986355f;
+    constexpr float kSin37 = 0.6018150f;
+    const glm::vec2 shiftMacroUV = shift / std::max(c.shapeScale * 2.37f, 1.0f);
+    const glm::vec2 macroUV(
+        c.macroOffsetUV.x - (kCos37 * shiftMacroUV.x + kSin37 * shiftMacroUV.y),
+        c.macroOffsetUV.y - (-kSin37 * shiftMacroUV.x + kCos37 * shiftMacroUV.y));
+    const glm::vec2 windDir = glm::length(c.cirrusWindDir) > 1e-3f ? glm::normalize(c.cirrusWindDir) : glm::vec2(1.0f, 0.0f);
+    const glm::vec2 windPerp(-windDir.y, windDir.x);
+    const glm::vec2 shiftCirrusUV(
+        glm::dot(shift, windDir) * 0.35f / std::max(c.cirrusScale, 1.0f),
+        glm::dot(shift, windPerp) * 2.2f / std::max(c.cirrusScale, 1.0f));
+    const glm::vec2 cirrusUV = c.cirrusStretchOffsetUV - shiftCirrusUV;
+
+    CloudParamsUbo u;
     u.layerAndScales     = {c.bottom, c.top, c.shapeScale, c.detailScale};
     u.detailAndSkew      = {c.detailStrength, c.curl, c.skew.x, c.skew.y};
     u.shapeOffset        = glm::vec4(c.shapeOffset - glm::vec3(shift.x, 0.0f, shift.y), c.extinction);
@@ -231,6 +249,7 @@ inline CloudParamsUbo BuildCloudParamsUbo(const CloudParams& c, glm::ivec2 rende
     u.cirrus0            = {c.cirrusAltitude, c.cirrusCoverage, c.cirrusType, c.cirrusScale};
     u.cirrusAndLightning = {c.cirrusOffset.x - shift.x, c.cirrusOffset.y - shift.y, c.lightningIntensity, 0.0f};
     u.lightningPos       = glm::vec4(c.lightningPosRel + glm::vec3(shift.x, 0.0f, shift.y), 0.0f);
+    u.macroAndCirrusUV   = {macroUV.x, macroUV.y, cirrusUV.x, cirrusUV.y};
     return u;
 }
 
