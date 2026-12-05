@@ -50,6 +50,7 @@ envengine_layout.ini
 .cache/
 .clangd/
 *.suo
+.agents
 *.user
 *.userosscache
 *.sln.docstates

@@ -53,7 +53,9 @@ void main() {
     if (any(greaterThanEqual(id, size))) return;
 
     float outsideRain = 1.0 - smoothstep(0.30, 0.80, clamp(envRain(), 0.0, 1.0));
-    if (outsideRain <= 1e-3) {
+    float noSnowSand  = 1.0 - smoothstep(0.05, 0.35, max(clamp(envSnow(), 0.0, 1.0), clamp(envSandstorm(), 0.0, 1.0)));
+    float shaftMask   = outsideRain * noSnowSand;
+    if (shaftMask <= 1e-3) {
         imageStore(uRainShaftsOut, id, vec4(0.0, 0.0, 0.0, 1.0));
         return;
     }
@@ -148,7 +150,7 @@ void main() {
         float nearFade = smoothstep(tMin, tMin + 450.0, t);
         float topFade  = smoothstep(uCloudBottom + 120.0, uCloudBottom - 200.0, p.y);
         float farFade  = 1.0 - smoothstep(uMaxDistance * 0.72, uMaxDistance, t);
-        float sigma    = uStrength * outsideRain * precipMask * columnMask * 0.00095
+        float sigma    = uStrength * shaftMask * precipMask * columnMask * 0.00095
                        * nearFade * topFade * farFade;
         if (sigma <= 1e-6) continue;
 
@@ -162,11 +164,12 @@ void main() {
                 lGlow    = vec3(0.72, 0.84, 1.0) * (uLightningIntensity * max(refLum * 4.5, 0.4) * fl * fl * fl);
             }
         }
-        vec3  S     = sigma * (baseAmb * mix(0.70, 0.98, cloudVis) + direct + lGlow);
-        float fgFog = exp(-max(WeatherFogOpticalDepth(t, dir.y), 0.0));
-        float Tstep = exp(-sigma * dt);
-        Lsum += T * fgFog * (S - S * Tstep) / max(sigma, 1e-7);
-        T *= Tstep;
+        vec3  radiance  = baseAmb * mix(0.70, 0.98, cloudVis) + direct + lGlow;
+        float fgFog     = exp(-max(WeatherFogOpticalDepth(t, dir.y), 0.0));
+        float Tstep     = exp(-sigma * dt);
+        float alphaStep = (1.0 - Tstep) * fgFog;
+        Lsum += T * alphaStep * radiance;
+        T    *= (1.0 - alphaStep);
     }
 
     imageStore(uRainShaftsOut, id, vec4(min(Lsum, vec3(65000.0)), clamp(T, 0.0, 1.0)));

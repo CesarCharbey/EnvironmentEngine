@@ -48,8 +48,9 @@ void StoreCloud(ivec2 id, ivec2 size, vec2 uv, vec3 dir, vec4 res, float dCloud)
             float lr        = dot(res.rgb, vec3(0.2126, 0.7152, 0.0722));
             float lh        = dot(hist.rgb, vec3(0.2126, 0.7152, 0.0722));
             float diff      = max(abs(hist.a - res.a), abs(lh - lr) / max(max(lh, lr), 1e-3));
-            float baseAlpha = mix(0.25, 0.65, smoothstep(1.5, 8.0, velPx));
-            float alpha     = mix(baseAlpha, 0.92, smoothstep(0.18, 0.70, diff));
+            float motion    = smoothstep(0.35, 4.0, velPx);
+            float baseAlpha = mix(0.16, 0.55, smoothstep(1.0, 8.0, velPx));
+            float alpha     = mix(baseAlpha, mix(0.38, 0.88, motion), smoothstep(0.28, 0.80, diff));
             res = mix(hist, res, alpha);
         }
     }
@@ -108,9 +109,12 @@ void main() {
     // Ambiant : ciel CLAIR moyen (celui qui éclaire la couche par au-dessus). Pas l'irradiance de l'IBL :
     // elle contient maintenant les nuages, et leurs bases sombres assombriraient les sommets, de cycle en cycle.
     vec3 skyAmb = SkyAverage();
-    // Jitter différent à chaque frame (IGN décalé, Jimenez 2014) : l'accumulation temporelle le lisse.
-    float frame  = float(uEnv.frameInfo.x % 64u);
-    float jitter = InterleavedGradientNoise(vec2(id) + 5.588238 * frame);
+    // Jitter isotrope sur la grille de blocs (évite les stries horizontales du stride 2 de l'IGN)
+    // + stratification sur le bloc + suite dorée par cycle de visite pour une convergence TAA rapide.
+    uint  period = uint(max(uBlock * uBlock, 1));
+    uint  cycle  = (uEnv.frameInfo.x / period) % 64u;
+    float sub    = float(uEnv.frameInfo.x % period) / float(period);
+    float jitter = fract(InterleavedGradientNoise(vec2(gl_GlobalInvocationID.xy)) + sub + 0.61803398875 * float(cycle));
     int   steps  = behindRelief ? uPrimarySteps / 2 : uPrimarySteps;
     float dCloud;
     vec4  res = MarchClouds(cam, dir, tA, tB, gapA, gapB, steps, uLightSteps, true, jitter, skyAmb, dCloud);

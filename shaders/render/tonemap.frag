@@ -196,7 +196,7 @@ void main() {
     }
     if (uRainShaftsAvailable) {
         vec4 rs = BilateralHalfResAt(uRainShafts, vUv, sceneDepth);
-        hdr = hdr * rs.a + rs.rgb;
+        hdr = hdr * mix(1.0, rs.a, Tpart) + Tpart * rs.rgb;
     }
     hdr += gr.rgb;  // soleil diffusé par le brouillard, ombré par les nuages et le relief (géométrie)
     if (uLightningBoltAvailable) {

@@ -110,7 +110,9 @@ float CloudDensity(vec3 pRel, float alt, bool detail, float stepDt, out float di
 
     vec2  warpXZ = vec2(macroMod - 0.5, macroAlt - 0.5) * (0.22 * uShapeScale);
     vec3  sp     = vec3(pShape.x + warpXZ.x, (alt - uCloudBottom) * 1.45 + uShapeOffset.y, pShape.z + warpXZ.y) / uShapeScale;
-    vec4  shape  = textureLod(uShapeNoise, sp, 0.0);
+    float shapeTexel = max(uShapeScale * (1.0 / 128.0), 1.0);
+    float shapeLod   = stepDt > 0.0 ? clamp(log2(max(stepDt / (shapeTexel * 1.5), 1.0)), 0.0, 3.0) : 0.0;
+    vec4  shape      = textureLod(uShapeNoise, sp, shapeLod);
     float fbm    = shape.g * 0.625 + shape.b * 0.25 + shape.a * 0.125;
     float base   = clamp(Remap(shape.r, fbm - 1.0, 1.0, 0.0, 1.0), 0.0, 1.0);
     // Creuse doucement le socle pour éviter les bases en galettes ou lobes uniformes.
@@ -122,7 +124,7 @@ float CloudDensity(vec3 pRel, float alt, bool detail, float stepDt, out float di
 
     if (detail && uDetailStrength > 0.0) {
         // Filtrage Nyquist selon le pas de marche : atténue le détail sous-échantillonné au loin (zéro dithering).
-        float detailFade = stepDt > 0.0 ? (1.0 - smoothstep(0.08 * uDetailScale, 0.28 * uDetailScale, stepDt)) : 1.0;
+        float detailFade = stepDt > 0.0 ? (1.0 - smoothstep(0.06 * uDetailScale, 0.20 * uDetailScale, stepDt)) : 1.0;
         if (detailFade > 0.01) {
             float detailLod = stepDt > 0.0 ? clamp(log2(max(stepDt / max(uDetailScale * 0.055, 1.0), 1.0)), 0.0, 3.0) : 0.0;
             vec3 pd   = (p + uDetailOffset) / uDetailScale;

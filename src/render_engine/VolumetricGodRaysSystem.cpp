@@ -1004,7 +1004,10 @@ private:
             return false;
         }
         if (!wf.autonomous && !localVariation_ && ctx.environment.weather.x <= 0.08f) return false;
-        if (ctx.environment.weather.x >= 0.82f) return false;  // déjà dans l'averse dense : pas de rideaux lointains
+        if (ctx.environment.weather.x >= 0.82f || ctx.environment.weather.y >= 0.35f ||
+            ctx.environment.weather.z >= 0.35f) {
+            return false;  // averse dense, neige ou tempête de sable : pas de rideaux de pluie lointains
+        }
 
         const core::RenderBlackboard& bb = ctx.blackboard;
         BindSurfaceLightingResources(bb);

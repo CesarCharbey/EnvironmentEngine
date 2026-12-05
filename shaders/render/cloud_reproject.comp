@@ -87,14 +87,14 @@ void main() {
         if (UvInside(uvp)) {
             vec4  hist        = textureLod(uCloudHistory, uvp, 0.0);
             float velPx       = length((uvp - uv) * vec2(size));
-            float fastMotion  = smoothstep(1.0, 6.0, velPx);
-            float gamma       = mix(1.35, 0.75, fastMotion);
+            float fastMotion  = smoothstep(0.75, 5.5, velPx);
+            float gamma       = mix(2.25, 0.90, fastMotion);
             vec4  boxMin      = max(mn, m1 - gamma * sigma);
             vec4  boxMax      = min(mx, m1 + gamma * sigma);
             vec4  histClamped = clamp(hist, boxMin, boxMax);
             float clampErr    = max(abs(hist.a - histClamped.a),
                                     length(hist.rgb - histClamped.rgb) / max(length(m1.rgb), 0.1));
-            float fallbackW   = clamp(0.08 * fastMotion + 0.55 * smoothstep(0.10, 0.50, clampErr) * (0.30 + 0.70 * fastMotion),
+            float fallbackW   = clamp(0.12 * fastMotion + 0.55 * smoothstep(0.12, 0.55, clampErr) * fastMotion,
                                       0.0, 0.75);
             res = mix(histClamped, freshBilin, fallbackW);
         }

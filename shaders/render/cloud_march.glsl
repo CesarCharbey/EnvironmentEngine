@@ -258,7 +258,8 @@ vec4 MarchClouds(vec3 cam, vec3 dir, float tA, float tB, float gapA, float gapB,
                 float tm   = tl + 0.5 * stepL;
                 vec3  off  = L * tm + kCone[j % 6] * (0.25 * tm);
                 float qAlt = length(pp + off) - Rm;
-                od += CloudDensity(p + off, qAlt, detail && j < 2) * uExtinction * stepL;
+                float unusedLightDim;
+                od += CloudDensity(p + off, qAlt, detail && j < 2, stepL, unusedLightDim) * uExtinction * stepL;
                 tl += stepL;
                 stepL *= 1.6;
             }
@@ -324,9 +325,9 @@ vec4 MarchClouds(vec3 cam, vec3 dir, float tA, float tB, float gapA, float gapB,
             T *= Tstep;
             t += dt;
         } else {
-            // Ne saute à 2× que hors de l'enveloppe nuageuse : évite de manquer le détail érodé interne.
-            if (dimProfile <= 0.01) ++zeroCount;
-            else                    zeroCount = 0;
+            // Ne saute à 2× que hors de l'enveloppe nuageuse et à pas court : évite de manquer les nuages lointains.
+            if (dimProfile <= 0.01 && dt < 110.0) ++zeroCount;
+            else                                  zeroCount = 0;
             t += (zeroCount >= 2) ? (2.0 * dt) : dt;
         }
     }
