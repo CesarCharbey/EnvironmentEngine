@@ -42,6 +42,11 @@ void main() {
     albedo   *= mix(1.0, 0.5, wet * porosity);
     roughness = mix(roughness, fsIn.archetype == FOLIAGE_ROCK ? 0.15 : 0.35, wet);
 
+    // Poussière (tempête de sable) : voile ocre mat sur le feuillage et les rochers.
+    float dust = DustCoverage(normalize(fsIn.normal).y) * 0.75 * (1.0 - wet * 0.5);
+    albedo    = mix(albedo, kDustAlbedo, dust);
+    roughness = mix(roughness, kDustRoughness, dust);
+
     // Neige : posée sur les faces tournées vers le ciel (normale géométrique), même limite que le sol.
     float snow = SnowCoverage(fsIn.worldY, normalize(fsIn.normal).y);
     albedo    = mix(albedo, kSnowAlbedo, snow);

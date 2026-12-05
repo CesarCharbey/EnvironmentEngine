@@ -113,7 +113,9 @@ public:
         // Météo des nuages (couverture, densité, pluie, présence) : un changement notable relance un cycle.
         const glm::vec4 cloudKey(ctx.environment.weatherExtra.x, ctx.environment.weatherExtra.y,
                                  ctx.environment.weather.x, cloudsAvailable_ ? 1.0f : 0.0f);
-        lastCloudDelta_ = glm::length(cloudKey - cycleCloudKey_);
+        const glm::vec3 weatherKey(ctx.environment.weather.y, ctx.environment.weather.z,
+                                   SharedLighting().snowAccumulation);
+        lastCloudDelta_ = glm::length(cloudKey - cycleCloudKey_) + glm::length(weatherKey - cycleWeatherKey_);
 
         if (cycleActive_) return;
         timeSinceCycle_ += ctx.time.dt;
@@ -136,7 +138,8 @@ public:
         timeSinceCycle_ = 0.0f;
         cycleSunDir_    = sunDir;
         cycleMoonDir_   = moonDir;
-        cycleCloudKey_  = cloudKey;
+        cycleCloudKey_   = cloudKey;
+        cycleWeatherKey_ = weatherKey;
     }
 
     void Render(EngineContext& ctx) override {
@@ -476,6 +479,7 @@ private:
     glm::vec3     cycleSunDir_{0.0f, 1.0f, 0.0f};
     glm::vec3     cycleMoonDir_{0.0f, 1.0f, 0.0f};
     glm::vec4     cycleCloudKey_{-1.0f};
+    glm::vec3     cycleWeatherKey_{0.0f};
     float         lastCloudDelta_  = 0.0f;
     bool          cloudsAvailable_ = false;
     float         lastSunDelta_  = 0.0f;

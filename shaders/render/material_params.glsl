@@ -7,9 +7,9 @@
 #define ENV_MATERIAL_PARAMS_GLSL
 
 layout(std140, binding = UBO_MaterialParams) uniform MaterialParamsBlock {
-    vec4 snowLine;          // x = altitude des premières neiges (m), y = altitude atteinte à neige maximale (m),
-                            // z = demi-largeur de la transition (m), w = libre
+    vec4 snowLine;          // x = premières neiges (m), y = neige max (m), z = demi-transition (m), w = neiges éternelles (m)
     vec4 weatherMapBounds;  // xy = weatherOriginRel, z = weatherExtent, w = 0 off / 1 manuel / 2 autonome
+    vec4 surfaceWeather;    // x = snowAccumulation [0,1], y = dustAccumulation [0,1], zw = 0
 } uMaterial;
 
 // Humidité de surface et pluie locales d'après la carte météo glissante : préserve le séchage
@@ -43,16 +43,41 @@ void EvaluateLocalWetness(sampler2D weatherMap, vec2 worldXZ, out float outWet, 
 // Les replats la retiennent plus bas que les pentes, ce qui dessine la limite selon le relief (sans
 // bruit ni texture) ; au-delà de ~50° de pente, elle glisse.
 float SnowCoverage(float altitude, float Ny) {
-    float s = clamp(envSnow(), 0.0, 1.0);
-    if (s <= 0.0) return 0.0;
-    float T    = max(uMaterial.snowLine.z, 0.1);
-    float line = mix(uMaterial.snowLine.x, uMaterial.snowLine.y, s);
-    float h    = altitude + (Ny - 0.85) * 2.0 * T;
-    return smoothstep(line - T, line + T, h) * smoothstep(0.55, 0.8, Ny) * smoothstep(0.0, 0.15, s);
+    float slopeMask = smoothstep(0.55, 0.80, Ny);
+    if (slopeMask <= 0.0) return 0.0;
+
+    float weatherSnow = 0.0;
+    float s = clamp(uMaterial.surfaceWeather.x, 0.0, 1.0);
+    if (s > 0.0) {
+        float T    = max(uMaterial.snowLine.z, 0.1);
+        float line = mix(uMaterial.snowLine.x, uMaterial.snowLine.y, s);
+        float h    = altitude + (Ny - 0.85) * 2.0 * T;
+        weatherSnow = smoothstep(line - T, line + T, h) * smoothstep(0.0, 0.15, s);
+    }
+
+    float permSnow = 0.0;
+    float permLine = uMaterial.snowLine.w;
+    if (permLine > 0.0) {
+        float permT = max(uMaterial.snowLine.z * 8.0, 45.0);
+        float hPerm = altitude + (Ny - 0.85) * 2.0 * permT;
+        permSnow    = smoothstep(permLine - permT, permLine + permT, hPerm);
+    }
+
+    return max(weatherSnow, permSnow) * slopeMask;
 }
 
 // Matériau de la neige fraîche (albédo linéaire, rugosité perceptuelle).
 const vec3  kSnowAlbedo    = vec3(0.85, 0.87, 0.90);
 const float kSnowRoughness = 0.5;
+
+// Voile de poussière / sable déposé lors des tempêtes de sable.
+const vec3  kDustAlbedo    = vec3(0.48, 0.34, 0.18);
+const float kDustRoughness = 0.92;
+
+float DustCoverage(float Ny) {
+    float d = clamp(uMaterial.surfaceWeather.y, 0.0, 1.0);
+    if (d <= 0.0) return 0.0;
+    return smoothstep(0.0, 0.25, d) * d * mix(0.28, 0.62, smoothstep(0.25, 0.85, Ny));
+}
 
 #endif  // ENV_MATERIAL_PARAMS_GLSL

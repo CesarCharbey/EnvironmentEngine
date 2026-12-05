@@ -53,10 +53,11 @@ constexpr float            kFoliageHeightMargin = 15.0f;
 
 /// Miroir std140 de MaterialParamsBlock (shaders/render/material_params.glsl), UBO_MaterialParams.
 struct MaterialParamsUbo {
-    glm::vec4 snowLine{0.0f};          ///< x = premières neiges (m), y = neige maximale (m), z = demi-transition (m)
+    glm::vec4 snowLine{0.0f};          ///< x = premières neiges (m), y = neige maximale (m), z = demi-transition (m), w = neiges éternelles (m)
     glm::vec4 weatherMapBounds{0.0f};  ///< xy = weatherOriginRel + shift, z = extent, w = 0 off / 1 manuel / 2 autonome
+    glm::vec4 surfaceWeather{0.0f};    ///< x = snowAccumulation [0,1], y = dustAccumulation [0,1], zw = 0
 };
-static_assert(sizeof(MaterialParamsUbo) == 32);
+static_assert(sizeof(MaterialParamsUbo) == 48);
 
 /// Grille de terrain d'un niveau de détail : res x res quads sur [0, kChunkSizeMeters]² + jupes.
 struct TerrainGrid {
@@ -242,9 +243,10 @@ public:
         const bool            weatherValid = sh.clouds.valid && ctx.blackboard.IsPublished(env::bb::CloudWeatherMap);
         const glm::vec2       wShift       = glm::vec2(sh.clouds.originChunk - ctx.renderOriginChunk) * kChunkSizeMeters;
         MaterialParamsUbo     material;
-        material.snowLine         = glm::vec4(snowLineFirst_, snowLineFull_, snowTransition_, 0.0f);
+        material.snowLine         = glm::vec4(snowLineFirst_, snowLineFull_, snowTransition_, permanentSnowAltitude_);
         material.weatherMapBounds = glm::vec4(sh.clouds.weatherOriginRel + wShift, sh.clouds.weatherExtent,
                                               weatherValid ? (sh.weatherField.autonomous ? 2.0f : 1.0f) : 0.0f);
+        material.surfaceWeather   = glm::vec4(sh.snowAccumulation, sh.dustAccumulation, 0.0f, 0.0f);
         materialUbo_.UploadObject(material);
         materialUbo_.BindBase(GL_UNIFORM_BUFFER, env::bind::ubo::MaterialParams);
         if (weatherValid) ctx.blackboard.BindTexture(env::bb::CloudWeatherMap, env::bind::tex::CloudWeatherMap);
@@ -337,6 +339,8 @@ public:
         ImGui::DragFloat("Neige maximale", &snowLineFull_, 1.0f, -500.0f, 9000.0f, "%.0f m");
         ImGui::SetItemTooltip("Altitude atteinte par la limite des neiges quand la neige meteo vaut 1.");
         ImGui::SliderFloat("Transition", &snowTransition_, 0.5f, 100.0f, "%.1f m", ImGuiSliderFlags_Logarithmic);
+        ImGui::DragFloat("Neiges eternelles", &permanentSnowAltitude_, 10.0f, 100.0f, 9000.0f, "%.0f m");
+        ImGui::SetItemTooltip("Altitude au-dessus de laquelle la neige persiste meme par temps clair.");
     }
 
 private:
@@ -401,6 +405,7 @@ private:
     float snowLineFirst_         = 60.0f;
     float snowLineFull_          = -10.0f;
     float snowTransition_        = 4.0f;
+    float permanentSnowAltitude_ = 1400.0f;
 };
 
 }  // namespace

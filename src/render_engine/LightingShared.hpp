@@ -104,6 +104,8 @@ struct LightingShared {
 
     // --- Carte météo spatiale : partagée entre CelestialAtmosphereSystem et VolumetricGodRaysSystem ---
     WeatherFieldState weatherField;
+    float             snowAccumulation = 0.0f; ///< neige accumulée au sol [0, 1] (machine à états Celestial)
+    float             dustAccumulation = 0.0f; ///< dépôt de poussière/sable au sol [0, 1] (machine à états Celestial)
 
     // --- Réglages d'exposition (panneau de VolumetricGodRaysSystem) ---
     float exposureCompensationEv = 1.0f;

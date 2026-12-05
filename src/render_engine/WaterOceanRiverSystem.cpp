@@ -326,6 +326,9 @@ public:
         // --- 4. Surfaces : ressources communes ---
         glBindTextureUnit(env::bind::tex::OceanDisplacement, oceanMaps_.Id());
         sceneCopy_.BindUnit(env::bind::tex::SceneColor);
+        if (SharedLighting().clouds.valid && bb.IsPublished(env::bb::CloudWeatherMap)) {
+            bb.BindTexture(env::bb::CloudWeatherMap, env::bind::tex::CloudWeatherMap);
+        }
         glDisable(GL_CULL_FACE);  // vagues vues de dos aux angles rasants
         surfaceLightingUbo_.UploadObject(BuildSurfaceLightingUbo(ctx.renderOriginChunk));
         surfaceLightingUbo_.BindBase(GL_UNIFORM_BUFFER, env::bind::ubo::PostParams);

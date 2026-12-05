@@ -191,6 +191,8 @@ public:
         if (lightningEnabled_) {
             const float     dt     = static_cast<float>(ctx.time.dt);
             const float     rain   = std::clamp(ctx.environment.weather.x, 0.0f, 1.0f);
+            const float     snow   = std::clamp(ctx.environment.weather.y, 0.0f, 1.0f);
+            const float     sand   = std::clamp(ctx.environment.weather.z, 0.0f, 1.0f);
             const float     cov    = std::clamp(ctx.environment.weatherExtra.x, 0.0f, 1.0f);
             const float     dens   = std::clamp(ctx.environment.weatherExtra.y, 0.0f, 1.0f);
             const glm::vec3 camFwd = -glm::vec3(ctx.environment.invView[2]);
@@ -202,14 +204,15 @@ public:
             };
 
             const bool manualTrigger = triggerCloud_ || triggerBolt_;
-            bool       storm         = rain > 0.45f && cov > 0.45f;
-            bool       maxRain       = rain >= 0.85f && cov >= 0.60f;
+            const bool suppressStorm = snow >= 0.30f || sand >= 0.30f;
+            bool       storm         = !suppressStorm && rain > 0.45f && cov > 0.45f;
+            bool       maxRain       = !suppressStorm && rain >= 0.85f && cov >= 0.60f;
             glm::vec2  targetRelXZ(0.0f);
             bool       hasTargetXZ = false;
 
             // Sonde les cellules environnantes (80 % devant la caméra) : en mode autonome, un orage
             // visible à <= 5,5 km déclenche des éclairs dans sa vraie cellule même si la caméra est au sec.
-            if (!manualTrigger && (wf.autonomous || localVariation_)) {
+            if (!manualTrigger && !suppressStorm && (wf.autonomous || localVariation_)) {
                 float     maxRawPrecip = 0.0f;
                 float     bestScore    = -1.0f;
                 glm::vec2 bestRelXZ(0.0f);
@@ -428,8 +431,9 @@ public:
         const glm::vec4 wxNow(ctx.environment.weatherExtra.x, ctx.environment.weatherExtra.y, ctx.environment.weather.x,
                               ctx.environment.weather.y);
         const int  block    = temporal_ ? (temporalPattern_ == 0 ? 2 : 4) : 1;
-        const bool jump     = !hasPrevFrame_ || glm::dot(lightNow, prevLight_) < std::cos(glm::radians(1.0f)) ||
+        const bool  jump     = !hasPrevFrame_ || glm::dot(lightNow, prevLight_) < std::cos(glm::radians(1.0f)) ||
                               glm::any(glm::greaterThan(glm::abs(wxNow - prevWeather_), glm::vec4(0.08f))) ||
+                              std::abs(ctx.environment.weather.z - prevSandstorm_) > 0.08f ||
                               block != prevBlock_;
         if (jump) {
             historyValid_        = false;
@@ -441,6 +445,7 @@ public:
         lastOriginChunk_  = ctx.renderOriginChunk;
         prevLight_        = lightNow;
         prevWeather_      = wxNow;
+        prevSandstorm_    = ctx.environment.weather.z;
         prevBlock_        = block;
         hasPrevFrame_     = true;
         // [DEV 2 WORKSPACE] — Spécification fonctionnelle
@@ -1268,6 +1273,7 @@ private:
     glm::ivec2          lastOriginChunk_{0};
     glm::vec3           prevLight_{0.0f, 1.0f, 0.0f};
     glm::vec4           prevWeather_{0.0f};
+    float               prevSandstorm_   = 0.0f;
     CloudParams         cloudParams_;
     bool                noiseReady_ = false;
     double              frontPeriod_   = 1.0;

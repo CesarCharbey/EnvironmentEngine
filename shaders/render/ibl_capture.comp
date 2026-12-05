@@ -48,7 +48,10 @@ vec3 GroundRadiance(vec3 dir, vec3 groundE) {
     float dKm = min(hKm / max(-dir.y, 1e-4), sqrt(2.0 * Rb * hKm + hKm * hKm));
     vec3 scaR, scaM, ext;
     SampleMediumKm(0.5 * hKm, scaR, scaM, ext);  // densité moyenne entre la caméra et le sol
-    return uAtmo.uGroundAlbedoAndTurb.xyz * groundE / PI * exp(-ext * dKm);
+    vec3 gAlbedo = uAtmo.uGroundAlbedoAndTurb.xyz;
+    gAlbedo      = mix(gAlbedo, vec3(0.48, 0.34, 0.18), clamp(envSandstorm(), 0.0, 1.0) * 0.65);
+    gAlbedo      = mix(gAlbedo, vec3(0.78, 0.81, 0.85), clamp(envSnow(), 0.0, 1.0) * 0.75);
+    return gAlbedo * groundE / PI * exp(-ext * dKm);
 }
 
 void main() {
@@ -102,6 +105,16 @@ void main() {
             vec4  c = MarchClouds(cam, dir, tA, tB, gapA, gapB, uCloudSteps, uCloudLightSteps, false, jitter, sSkyAvg, unusedDist);
             L = L * c.a + c.rgb;
         }
+    }
+    float sigmaW = WeatherFogSigma();
+    if (sigmaW > 1e-8) {
+        float distW = dir.y >= 0.0 ? WeatherFogSkyDistance(dir)
+                                   : min(max(envCameraPosition().y, 10.0) / max(-dir.y, 0.04), 6000.0);
+        float tauW  = WeatherFogOpticalDepth(distW, abs(dir.y));
+        float fogW  = 1.0 - exp(-max(tauW, 0.0));
+        float unusedSunAtten;
+        vec3  fogAmb = WeatherFogAmbient(sSkyAvg, unusedSunAtten);
+        L = mix(L, fogAmb, fogW);
     }
     imageStore(uEnvOut, id, vec4(min(L, vec3(kHalfMax)), 1.0));
 }

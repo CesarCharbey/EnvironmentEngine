@@ -180,8 +180,10 @@ public:
         const glm::vec3 moonNow   = glm::vec3(ctx.environment.moonDirPhase);
         const float     sunLum    = ctx.environment.sunDirIlluminance.w;
         const float     moonLum   = ctx.environment.moonParams.x;
+        const LightingShared& sh = SharedLighting();
         const glm::vec4 weatherNow(ctx.environment.weather.x, ctx.environment.weather.y,
                                    ctx.environment.weatherExtra.x, ctx.environment.weatherExtra.w);
+        const glm::vec3 surfaceWeatherNow(ctx.environment.weather.z, sh.snowAccumulation, sh.dustAccumulation);
         const std::uint32_t progGen = program_ ? program_->Generation() : 0u;
         const std::uint32_t mipGen  = mipProgram_ ? mipProgram_->Generation() : 0u;
 
@@ -195,7 +197,8 @@ public:
                            glm::length(moonNow - lastMoonDir_) > sunTol ||
                            std::abs(sunLum - lastSunLum_) > 0.02f * std::max(1.0f, lastSunLum_) ||
                            std::abs(moonLum - lastMoonLum_) > 0.02f * std::max(1e-3f, lastMoonLum_) ||
-                           glm::any(glm::greaterThan(glm::abs(weatherNow - lastWeather_), glm::vec4(0.01f)));
+                           glm::any(glm::greaterThan(glm::abs(weatherNow - lastWeather_), glm::vec4(0.01f))) ||
+                           glm::any(glm::greaterThan(glm::abs(surfaceWeatherNow - lastSurfaceWeather_), glm::vec3(0.01f)));
         if (dirty) {
             rebuildPasses_      = prevValid_ ? 2 : 2;
             forceRebuild_       = false;
@@ -210,6 +213,7 @@ public:
             lastSunLum_         = sunLum;
             lastMoonLum_        = moonLum;
             lastWeather_        = weatherNow;
+            lastSurfaceWeather_ = surfaceWeatherNow;
         }
 
         const glm::ivec3 activeAbs = (rebuildPasses_ > 0 || !prevValid_) ? currentAbs_ : prevAbs_;
@@ -443,6 +447,7 @@ private:
     float                  lastSunLum_         = -1.0f;
     float                  lastMoonLum_        = -1.0f;
     glm::vec4              lastWeather_{-1.0f};
+    glm::vec3              lastSurfaceWeather_{0.0f};
     int                    chunksInjected_      = 0;
     std::uint32_t          instancesDispatched_ = 0;
 

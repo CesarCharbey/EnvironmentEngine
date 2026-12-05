@@ -18,6 +18,7 @@
 #include "render/surface_lighting.glsl"
 #include "render/ocean_common.glsl"
 #include "render/terrain_wetness.glsl"   // RippleLayer : impacts de pluie
+#include "render/material_params.glsl"   // EvaluateLocalWetness : carte météo glissante
 
 // Test de profondeur AVANT le shader : sans cette ligne, la simple présence de `discard` (rivières) fait
 // renoncer le pilote au test anticipé, et toute l'eau cachée sous le relief (océan sous l'île, surfaces
@@ -40,7 +41,8 @@ layout(location = 0) out vec4 oColor;
 layout(binding = TEX_OceanDisplacement) uniform sampler2DArray uOceanMaps;
 // Copie de scene.color prise juste avant l'eau (la cible courante ne peut pas être lue) : c'est bien
 // « la couleur de la scène », d'où le slot SceneColor.
-layout(binding = TEX_SceneColor) uniform sampler2D uSceneCopy;
+layout(binding = TEX_SceneColor)      uniform sampler2D uSceneCopy;
+layout(binding = TEX_CloudWeatherMap) uniform sampler2D uCloudWeatherMap;
 
 uniform int uKind;  // 0 = océan, 1 = rivières / marais
 
@@ -188,8 +190,9 @@ void main() {
         float strength = uWater.riverParams.y * mix(0.35, 1.0, smoothstep(0.1, 1.5, speed)) * mix(1.0, 0.4, fsIn.marsh);
         N = SlopesToNormal(mix(s0, s1, blend), strength);
     }
-    // Impacts de pluie (réseau absolu du monde, effacés selon l'empreinte du pixel).
-    float rain = clamp(uEnv.weather.x, 0.0, 1.0);
+    // Impacts de pluie (réseau absolu du monde, spatialisés par la carte météo, effacés selon l'empreinte).
+    float localWet, rain;
+    EvaluateLocalWetness(uCloudWeatherMap, P.xz, localWet, rain);
     if (rain > 0.0) {
         float resolved = 1.0 - smoothstep(0.015, 0.05, footprint);
         if (resolved > 0.0) {

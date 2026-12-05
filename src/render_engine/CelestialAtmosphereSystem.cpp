@@ -117,7 +117,9 @@ public:
         readEnvFloat("ENV_WEATHER_SAND", 0.0f, 1.0f, sandstorm_);
         readEnvFloat("ENV_WEATHER_WIND", 0.0f, 40.0f, windSpeed_);
         readEnvFloat("ENV_SUN_ELEVATION", -89.0f, 89.0f, sunElevation_);
-        if (rain_ > 0.0f) surfaceWetness_ = std::max(surfaceWetness_, rain_ * 0.7f);
+        if (rain_ > 0.0f)      surfaceWetness_   = std::max(surfaceWetness_, rain_ * 0.7f);
+        if (snow_ > 0.0f)      snowAccumulation_ = std::max(snowAccumulation_, snow_ * 0.85f);
+        if (sandstorm_ > 0.0f) dustAccumulation_ = std::max(dustAccumulation_, sandstorm_ * 0.80f);
         if (const char* a = std::getenv("ENV_WEATHER_AUTONOMOUS")) {
             if (std::strtof(a, nullptr) > 0.5f && std::getenv("ENV_WEATHER_RAIN") == nullptr &&
                 std::getenv("ENV_WEATHER_SNOW") == nullptr && std::getenv("ENV_WEATHER_SAND") == nullptr) {
@@ -204,26 +206,42 @@ public:
         float effectiveWind     = windSpeed_;
         effectiveRain_          = rain_;
         if (wf.autonomous) {
-            effectiveRain_     = wf.cameraSample.precip;
-            effectiveCoverage  = std::max(wf.cameraSample.regionalCoverage, snow_ * 0.98f);
-            effectiveDensity   = wf.cameraSample.density;
-            effectiveHumidity  = std::max(humidity_, effectiveRain_ * 0.90f);
-            effectiveWind      = windSpeed_ * (1.0f + 0.75f * effectiveRain_);
+            const float dryOverride = 1.0f - glm::smoothstep(0.10f, 0.45f, std::max(snow_, sandstorm_));
+            effectiveRain_          = wf.cameraSample.precip * dryOverride;
+            effectiveCoverage       = std::max(wf.cameraSample.regionalCoverage, snow_ * 0.98f);
+            effectiveDensity        = wf.cameraSample.density;
+            effectiveHumidity       = std::max(humidity_, std::max(effectiveRain_, snow_ * 0.65f) * 0.90f);
+            const float stormBoost  = std::max({0.75f * effectiveRain_, 0.45f * snow_, 0.90f * sandstorm_});
+            effectiveWind           = windSpeed_ * (1.0f + stormBoost);
         }
 
-        // Machine à états Météo : accumulation et séchage de l'humidité au sol, en deux phases.
-        // Sous kPuddleThreshold (même seuil que terrain_wetness.glsl) : film d'eau en surface, qui se
-        // forme et sèche vite. Au-dessus : eau stockée dans les flaques, qui se remplissent
-        // progressivement et s'évaporent lentement (elles survivent au sol déjà sec en surface).
+        // Machines à états Météo : accumulation/séchage de l'eau, neige et poussière au sol.
         constexpr float kPuddleThreshold = 0.35f;
         const bool      puddlePhase      = surfaceWetness_ > kPuddleThreshold;
+        const float     sunHeat          = std::max(0.0f, std::sin(glm::radians(sunElevation_)));
         if (effectiveRain_ > 0.01f) {
             surfaceWetness_ = std::min(1.0f, surfaceWetness_ + effectiveRain_ * (puddlePhase ? 0.04f : 0.15f) * dt);
         } else {
-            const float sunHeat = std::max(0.0f, std::sin(glm::radians(sunElevation_)));
             const float dryRate = (0.01f + 0.02f * sunHeat + 0.002f * effectiveWind) * (1.0f - effectiveHumidity * 0.7f);
             surfaceWetness_ = std::max(0.0f, surfaceWetness_ - dryRate * (puddlePhase ? 0.5f : 1.5f) * dt);
         }
+        if (snow_ > 0.01f) {
+            snowAccumulation_ = std::min(1.0f, snowAccumulation_ + snow_ * 0.14f * dt);
+        } else {
+            const float meltRate = 0.015f + 0.035f * sunHeat + 0.05f * effectiveRain_;
+            snowAccumulation_    = std::max(0.0f, snowAccumulation_ - meltRate * dt);
+        }
+        if (sandstorm_ > 0.01f) {
+            dustAccumulation_ = std::min(1.0f, dustAccumulation_ + sandstorm_ * 0.16f * dt);
+        } else {
+            const float washRate = 0.018f + 0.002f * effectiveWind + 0.12f * effectiveRain_ + 0.06f * snow_;
+            dustAccumulation_    = std::max(0.0f, dustAccumulation_ - washRate * dt);
+        }
+        if (snow_ <= 0.01f && snowAccumulation_ > 0.01f) {
+            surfaceWetness_ = std::min(1.0f, surfaceWetness_ + (0.015f + 0.035f * sunHeat) * 0.4f * dt);
+        }
+        SharedLighting().snowAccumulation = snowAccumulation_;
+        SharedLighting().dustAccumulation = dustAccumulation_;
 
         // Écriture dans ctx.environment
         const glm::vec3 sunDir  = AzimuthElevationToDir(sunAzimuth_,  sunElevation_);
@@ -436,6 +454,8 @@ public:
         ImGui::EndDisabled();
         ImGui::SliderFloat("Brouillard", &fogDensity_, 0.0f, 0.01f, "%.5f /m", ImGuiSliderFlags_Logarithmic);
         ImGui::SliderFloat("Humidite de surface", &surfaceWetness_, 0.0f, 1.0f);
+        ImGui::SliderFloat("Neige accumulee", &snowAccumulation_, 0.0f, 1.0f);
+        ImGui::SliderFloat("Poussiere deposee", &dustAccumulation_, 0.0f, 1.0f);
 
         // Tout changement ici invalide les LUTs de transmittance / multi-diffusion.
         ImGui::SeparatorText("Atmosphere");
@@ -514,6 +534,8 @@ private:
     float cloudDensity_          = 0.5f;
     float fogDensity_            = 0.0006f;
     float surfaceWetness_        = 0.0f;
+    float snowAccumulation_      = 0.0f;
+    float dustAccumulation_      = 0.0f;
     float planetRadiusKm_        = 6360.0f;
     float atmosphereHeightKm_    = 100.0f;
     float rayleighScaleHeightKm_ = 8.0f;

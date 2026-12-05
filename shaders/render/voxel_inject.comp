@@ -244,6 +244,7 @@ void ResolveFoliageVoxel(uint id) {
     // Éclairage une fois par voxel de végétation (et non par plante).
     vec2 center   = uVoxel.uGridMin.xz + (vec2(g) + 0.5) * voxel;
     vec3 p        = vec3(center.x, uVoxel.uGridMin.y + (float(y) + 0.5) * voxel, center.y);
+    albedo        = mix(albedo, kDustAlbedo, 0.4 * DustCoverage(1.0));
     albedo        = mix(albedo, kSnowAlbedo, 0.5 * SnowCoverage(p.y, 1.0));  // neige sur les houppiers (G-pass : faces du haut)
     vec3 radiance = min(albedo / PI * InjectedIrradiance(p, vec3(0.0, 1.0, 0.0), wrap), vec3(kMaxRadiance));
 

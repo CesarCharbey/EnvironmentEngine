@@ -108,6 +108,11 @@ TerrainMaterial EvaluateTerrainMaterial(sampler2D biomeHydro, vec2 uv, vec3 N, f
     m.albedo    = sat * mix(1.0, 0.5, soak);
     m.roughness = mix(m.roughness, mix(0.10, 0.38, m.porosity), m.wetness);
 
+    // --- Poussière (tempête de sable) : léger dépôt ocre mat hors lits d'eau et zones détrempées ---
+    float dust  = DustCoverage(N.y) * (1.0 - bed) * (1.0 - m.wetness * 0.65);
+    m.albedo    = mix(m.albedo, kDustAlbedo, dust);
+    m.roughness = mix(m.roughness, kDustRoughness, dust);
+
     // --- Neige : recouvre le sol (et son humidité), pas le lit des rivières ni des marais ---
     m.snow      = SnowCoverage(worldY, N.y) * (1.0 - bed);
     m.albedo    = mix(m.albedo, kSnowAlbedo, m.snow);
