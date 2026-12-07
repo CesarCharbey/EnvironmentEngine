@@ -32,7 +32,9 @@
 #include "core/SystemRegistry.hpp"
 #include "core/gpu/GpuBuffer.hpp"
 #include "core/gpu/ShaderManager.hpp"
+#include "world_engine/CaveSurfaceNets.hpp"
 #include "world_engine/ChunkEdgeCulling.hpp"
+#include "world_engine/HydrologyBridge.hpp"
 #include "world_engine/MacroHydrologyGraph.hpp"
 #include "world_engine/WorldGenParams.hpp"
 #include "world_engine/WorldTerrainCpu.hpp"
@@ -129,6 +131,10 @@ public:
         }
 
         UpdatePlateCache();
+        if (snapshotDirty_ && latestSnapshot_) {
+            ctx.registry.ctx().insert_or_assign<ActiveHydrologyContext>(ActiveHydrologyContext{latestSnapshot_});
+            snapshotDirty_ = false;
+        }
         GenerateChunks(ctx);
     }
 
@@ -266,11 +272,22 @@ private:
                 macroEdges_.insert(macroEdges_.end(), pe.begin(), pe.begin() + static_cast<std::ptrdiff_t>(take));
             }
         }
+        std::vector<CaveSegment> caveSegs = TagTunnelEdgesAndBuildCaves(macroEdges_, params_);
+
         macroEdgeCount_ = static_cast<int>(macroEdges_.size());
         if (!macroEdges_.empty()) edgesBuffer_.Upload(macroEdges_.data(), macroEdges_.size() * sizeof(MacroEdge));
         culler_.Build(macroEdges_, params_);
         ++graphEpoch_;
         platesDirty_ = false;
+
+        auto snap          = std::make_shared<HydrologySnapshot>();
+        snap->paramsEpoch  = paramsEpoch_;
+        snap->graphEpoch   = graphEpoch_;
+        snap->params       = params_;
+        snap->edges        = macroEdges_;
+        snap->caveSegments = std::move(caveSegs);
+        latestSnapshot_    = std::move(snap);
+        snapshotDirty_     = true;
     }
 
     void UpdatePlateCache() {
@@ -487,6 +504,9 @@ private:
     int        activePlateCount_ = 0;
     bool       platesDirty_      = true;
     bool       syncCenterPlate_  = true;
+    bool       snapshotDirty_    = false;
+
+    std::shared_ptr<const HydrologySnapshot> latestSnapshot_;
 
     std::array<gpu::GpuBuffer, kUploadRingSize> paramsUboRing_;
     std::array<gpu::GpuBuffer, kUploadRingSize> chunkEdgesRing_;

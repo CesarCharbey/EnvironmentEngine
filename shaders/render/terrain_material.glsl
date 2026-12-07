@@ -24,6 +24,7 @@ float BiomePorosity(int biome) {
 
 // Albédo linéaire (rgb) et rugosité (a) du sol nu par biome.
 vec4 BiomeGround(int biome) {
+    if (biome < 0)                    return vec4(0.20, 0.19, 0.18, 0.85);  // portail / roche de transition
     if (biome == BIOME_OCEAN)         return vec4(0.20, 0.18, 0.13, 0.85);  // fond sableux
     if (biome == BIOME_BEACH)         return vec4(0.45, 0.40, 0.28, 0.85);
     if (biome == BIOME_DESERT)        return vec4(0.50, 0.36, 0.20, 0.85);
@@ -37,7 +38,7 @@ vec4 BiomeGround(int biome) {
 
 int BiomeAt(sampler2D biomeHydro, ivec2 texel) {
     ivec2 size = textureSize(biomeHydro, 0);
-    return int(texelFetch(biomeHydro, clamp(texel, ivec2(0), size - 1), 0).r + 0.5);
+    return int(floor(texelFetch(biomeHydro, clamp(texel, ivec2(0), size - 1), 0).r + 0.5));
 }
 
 // Fondu bilinéaire des matériaux des 4 texels voisins (évite les transitions en escalier de 1 m).
@@ -45,10 +46,10 @@ vec4 BlendedGround(sampler2D biomeHydro, vec2 uv) {
     vec2 st = uv * vec2(textureSize(biomeHydro, 0)) - 0.5;  // centres de texels (contrat)
     vec2 f  = fract(st);
     vec4 g  = textureGather(biomeHydro, uv, 0);
-    vec4 a  = BiomeGround(int(g.w + 0.5));
-    vec4 b  = BiomeGround(int(g.z + 0.5));
-    vec4 c  = BiomeGround(int(g.x + 0.5));
-    vec4 d  = BiomeGround(int(g.y + 0.5));
+    vec4 a  = BiomeGround(int(floor(g.w + 0.5)));
+    vec4 b  = BiomeGround(int(floor(g.z + 0.5)));
+    vec4 c  = BiomeGround(int(floor(g.x + 0.5)));
+    vec4 d  = BiomeGround(int(floor(g.y + 0.5)));
     return mix(mix(a, b, f.x), mix(c, d, f.x), f.y);
 }
 

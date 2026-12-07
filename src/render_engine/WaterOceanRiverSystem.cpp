@@ -208,11 +208,16 @@ public:
                                                     "render/water_surface.frag");
         riverProg_      = &ctx.shaders.LoadGraphics("render.river_surface", "render/river_surface.vert",
                                                     "render/water_surface.frag");
+        caveWaterProg_  = &ctx.shaders.LoadGraphics("render.cave_water", "render/cave_water.vert",
+                                                    "render/cave_water.frag");
 
         ubo_.Create(sizeof(WaterParamsUbo), GL_DYNAMIC_STORAGE_BIT, nullptr, "water.params");
         surfaceLightingUbo_.Create(sizeof(SurfaceLightingUbo), GL_DYNAMIC_STORAGE_BIT, nullptr,
                                    "water.surfaceLightingUbo");
         emptyVao_.Create("water.emptyVao");
+        caveWaterVao_.Create("water.caveVao");
+        caveWaterVao_.SetAttribute(0, 0, 4, GL_FLOAT, offsetof(CaveVertex, positionSkyVis));
+        caveWaterVao_.SetAttribute(1, 0, 4, GL_FLOAT, offsetof(CaveVertex, normalWetness));
         BuildGrid(oceanGrid_, kOceanGridX, kOceanGridY,
                   glm::vec2(1.0f / kOceanGridX, 1.0f / kOceanGridY), "water.oceanGrid");
         BuildGrid(riverGrid_, kRiverVerts - 1, kRiverVerts - 1, glm::vec2(1.0f), "water.riverGrid");
@@ -268,9 +273,10 @@ public:
     void Render(EngineContext& ctx) override {
         const std::uint64_t frame = ctx.time.frameIndex;
         if (!SceneColorIsHdr(frame)) return;  // repli LDR : pas d'eau sur une image déjà exposée
-        const bool wantOcean  = oceanEnabled_ && OceanPotentiallyVisible(ctx.environment);
-        const bool wantRivers = (riversEnabled_ || swampsEnabled_) && !riverDraws_.empty();
-        if (!wantOcean && !wantRivers && riverJobs_.empty()) return;
+        const bool wantOcean     = oceanEnabled_ && OceanPotentiallyVisible(ctx.environment);
+        const bool wantRivers    = (riversEnabled_ || swampsEnabled_) && !riverDraws_.empty();
+        const bool wantCaveWater = riversEnabled_ && !caveWaterDraws_.empty();
+        if (!wantOcean && !wantRivers && !wantCaveWater && riverJobs_.empty()) return;
 
         const core::RenderBlackboard& bb = ctx.blackboard;
         if (spectrumDirty_ || slopeVarianceDirty_) {
@@ -293,7 +299,7 @@ public:
 
         // --- 2. Surfaces de rivière des chunks nouveaux / régénérés ---
         BakeRiverChunks(ctx);
-        if (!mapsReady || (!wantOcean && !wantRivers)) return;
+        if (!mapsReady || (!wantOcean && !wantRivers && !wantCaveWater)) return;
 
         // --- 3. Copie de scene.color (réfraction, SSR) et profondeur opaque dans scene.depth ---
         const core::TextureRef color = bb.GetTexture(env::bb::SceneColor);
@@ -381,6 +387,31 @@ public:
             glDepthMask(GL_TRUE);
         }
 
+        if (wantCaveWater && caveWaterProg_->IsValid()) {
+            const gpu::ShaderProgram& p = *caveWaterProg_;
+            p.Set("uAtmoAvailable", atmoAvailable);
+            glDepthMask(GL_FALSE);
+            glEnable(GL_BLEND);
+            glBlendFunc(GL_SRC_ALPHA, GL_ONE_MINUS_SRC_ALPHA);
+            p.Use();
+            const GLuint pid       = p.Id();
+            const GLint  locOffset = glGetUniformLocation(pid, "uChunkOffset");
+            caveWaterVao_.Bind();
+            for (const CaveWaterDraw& d : caveWaterDraws_) {
+                if (!ctx.registry.valid(d.entity)) continue;
+                const auto& res = ctx.registry.get<ChunkGpuResources>(d.entity);
+                if (res.caveWaterVertexBuffer == 0 || res.caveWaterIndexBuffer == 0 || res.caveWaterIndexCount == 0)
+                    continue;
+                glVertexArrayVertexBuffer(caveWaterVao_.Id(), 0, res.caveWaterVertexBuffer, 0,
+                                          static_cast<GLsizei>(sizeof(CaveVertex)));
+                glVertexArrayElementBuffer(caveWaterVao_.Id(), res.caveWaterIndexBuffer);
+                if (locOffset >= 0) glProgramUniform3fv(pid, locOffset, 1, &d.offset.x);
+                glDrawElements(GL_TRIANGLES, static_cast<GLsizei>(res.caveWaterIndexCount), GL_UNSIGNED_INT, nullptr);
+            }
+            glDisable(GL_BLEND);
+            glDepthMask(GL_TRUE);
+        }
+
         glBindVertexArray(0);
     }
 
@@ -392,11 +423,13 @@ public:
         surfaceLightingUbo_.Destroy();
         sceneCopy_.Destroy();
         emptyVao_.Destroy();
+        caveWaterVao_.Destroy();
         oceanGrid_    = Grid{};
         riverGrid_    = Grid{};
         riverGridFar_ = Grid{};
         riverChunks_.clear();
-        spectrumProg_ = fftProg_ = mipProg_ = riverBakeProg_ = depthProg_ = oceanProg_ = riverProg_ = nullptr;
+        caveWaterDraws_.clear();
+        spectrumProg_ = fftProg_ = mipProg_ = riverBakeProg_ = depthProg_ = oceanProg_ = riverProg_ = caveWaterProg_ = nullptr;
     }
 
     void OnGui(EngineContext&) override {
@@ -454,6 +487,11 @@ private:
         float         heightMin     = 0.0f, heightMax = 0.0f;
     };
     struct RiverDraw {
+        entt::entity entity = entt::null;
+        glm::vec3    offset{0.0f};
+        float        dist   = 0.0f;
+    };
+    struct CaveWaterDraw {
         entt::entity entity = entt::null;
         glm::vec3    offset{0.0f};
         float        dist   = 0.0f;
@@ -554,6 +592,7 @@ private:
     // ---------------------------------------------------------------------------------------------
     void UpdateRiverPool(EngineContext& ctx) {
         riverDraws_.clear();
+        caveWaterDraws_.clear();
         riverJobs_.clear();
         const glm::vec3 cam    = glm::vec3(ctx.environment.cameraPosition);
         const auto      planes = FrustumPlanes(ctx.environment.viewProj);
@@ -578,6 +617,15 @@ private:
             const float     dist   = std::max(0.0f, glm::length(center - glm::vec2(cam.x, cam.z)) - 0.7071f * kChunkSizeMeters);
             if (dist > riverDistance_) continue;
             wanted.push_back({e, dist, offset});
+
+            if ((state.readyMask & ChunkReady::CaveMesh) != 0 && res.caveWaterVertexBuffer != 0 &&
+                res.caveWaterIndexBuffer != 0 && res.caveWaterIndexCount > 0) {
+                const bool      known = res.heightRange.x != 0.0f || res.heightRange.y != 0.0f;
+                const glm::vec3 mn    = offset + glm::vec3(-8.0f, known ? res.heightRange.x - 16.0f : -500.0f, -8.0f);
+                const glm::vec3 mx    = offset + glm::vec3(kChunkSizeMeters + 8.0f, known ? res.heightRange.y + 8.0f : 3000.0f,
+                                                            kChunkSizeMeters + 8.0f);
+                if (AabbInFrustum(planes, mn, mx)) caveWaterDraws_.push_back({e, offset, dist});
+            }
         }
         const float oceanLevel = ctx.environment.waterTime.x;
         const float swampLevel = ctx.environment.waterTime.y;
@@ -685,6 +733,7 @@ private:
     gpu::ShaderProgram* depthProg_     = nullptr;
     gpu::ShaderProgram* oceanProg_     = nullptr;
     gpu::ShaderProgram* riverProg_     = nullptr;
+    gpu::ShaderProgram* caveWaterProg_ = nullptr;
 
     // Ressources
     gpu::GpuBuffer   ubo_;
@@ -695,6 +744,7 @@ private:
     gpu::Texture2D   sceneCopy_;
     glm::ivec2       sceneCopySize_{0};
     gpu::VertexArray emptyVao_;
+    gpu::VertexArray caveWaterVao_;
     Grid             oceanGrid_;
     Grid             riverGrid_;
     Grid             riverGridFar_;
@@ -709,12 +759,13 @@ private:
     float     spectrumWindSpeed_ = -1.0f;
     float     originMod_[2][kCascades] = {};
     std::unordered_map<entt::entity, RiverChunk> riverChunks_;
-    std::uint64_t             poolFrame_ = 0;
-    float                     lastBakedOceanLevel_ = -1.0e6f;
-    float                     lastBakedSwampLevel_ = -1.0e6f;
-    std::vector<int>          freeSlots_;
-    std::vector<entt::entity> riverJobs_;
-    std::vector<RiverDraw>    riverDraws_;
+    std::uint64_t              poolFrame_ = 0;
+    float                      lastBakedOceanLevel_ = -1.0e6f;
+    float                      lastBakedSwampLevel_ = -1.0e6f;
+    std::vector<int>           freeSlots_;
+    std::vector<entt::entity>  riverJobs_;
+    std::vector<RiverDraw>     riverDraws_;
+    std::vector<CaveWaterDraw> caveWaterDraws_;
 
     // Paramètres (OnGui)
     bool  oceanEnabled_       = true;

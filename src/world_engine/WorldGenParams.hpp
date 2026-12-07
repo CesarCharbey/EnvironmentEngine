@@ -16,13 +16,18 @@ struct alignas(16) MacroNode {
 };
 
 struct alignas(16) MacroEdge {
-    glm::vec2 p0{0.0f};  ///< amont
-    glm::vec2 p1{0.0f};  ///< aval
-    float     h0 = 0.0f; ///< altitude amont
-    float     h1 = 0.0f; ///< altitude aval
-    float     w0 = 0.0f; ///< demi-largeur amont (0 à la source)
-    float     w1 = 0.0f; ///< demi-largeur aval
+    glm::vec2 p0{0.0f};     ///< amont
+    glm::vec2 p1{0.0f};     ///< aval
+    float     h0      = 0.0f; ///< altitude amont
+    float     h1      = 0.0f; ///< altitude aval
+    float     w0      = 0.0f; ///< demi-largeur amont (0 à la source)
+    float     w1      = 0.0f; ///< demi-largeur aval
+    float     tunnel0 = 0.0f; ///< facteur tunnel amont [0 = ciel ouvert, 1 = cœur sous montagne]
+    float     tunnel1 = 0.0f; ///< facteur tunnel aval [0 = ciel ouvert, 1 = cœur sous montagne]
+    float     vaultH0 = 0.0f; ///< hauteur de voûte amont (m)
+    float     vaultH1 = 0.0f; ///< hauteur de voûte aval (m)
 };
+static_assert(sizeof(MacroEdge) == 48, "MacroEdge: 3 x vec4 (std430)");
 
 struct WorldGenParams {
     // Niveaux d'eau (écrits dans GlobalEnvironmentUBO)

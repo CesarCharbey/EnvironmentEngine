@@ -78,9 +78,10 @@ std::uint64_t ChunkEdgeCuller::HashSelection(const std::vector<std::uint32_t>& i
     if (indices.empty() || !edges_) return 0;
     std::uint64_t h = 1469598103934665603ull;
     for (const std::uint32_t idx : indices) {
-        const MacroEdge& e = (*edges_)[idx];
-        const float      v[8] = {e.p0.x, e.p0.y, e.p1.x, e.p1.y, e.h0, e.h1, e.w0, e.w1};
-        std::uint32_t    bits[8];
+        const MacroEdge& e     = (*edges_)[idx];
+        const float      v[12] = {e.p0.x, e.p0.y, e.p1.x,   e.p1.y,   e.h0,      e.h1,
+                                  e.w0,   e.w1,   e.tunnel0, e.tunnel1, e.vaultH0, e.vaultH1};
+        std::uint32_t    bits[12];
         std::memcpy(bits, v, sizeof(v));
         for (const std::uint32_t b : bits) {
             h ^= b;

@@ -32,6 +32,11 @@ void main() {
     // Empreinte d'un pixel au sol (m), calculée avant tout branchement (dérivées).
     float footprint = length(fwidth(fsIn.worldPos.xz));
 
+    // Masque de portail (biome < 0) : perce la paroi intacte de la montagne à l'entrée des tunnels 3D.
+    ivec2 bSize  = textureSize(uBiomeHydro, 0);
+    ivec2 bTexel = clamp(ivec2(fsIn.uv * vec2(bSize)), ivec2(0), bSize - 1);
+    if (texelFetch(uBiomeHydro, bTexel, 0).r < -0.5) discard;
+
     float localWet, localRain;
     EvaluateLocalWetness(uCloudWeatherMap, fsIn.worldPos.xz, localWet, localRain);
 

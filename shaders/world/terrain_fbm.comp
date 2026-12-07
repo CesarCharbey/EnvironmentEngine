@@ -17,9 +17,10 @@ layout(binding = IMG_BiomeHydroOut,   rgba16f) writeonly uniform image2D uBiomeH
 shared float sH[18][18];
 
 // Hauteur seule (utilisée aussi pour la bordure de 1 texel de sH : ni biome ni humidité calculés ici).
-float evalFinalHeight(vec2 worldPos, out ClimateData outC, out float outRiverSDF) {
-    outC          = evalClimate(worldPos);
-    outRiverSDF   = RIVER_SDF_FAR;
+float evalFinalHeight(vec2 worldPos, out ClimateData outC, out float outRiverSDF, out float outHoleMask) {
+    outC        = evalClimate(worldPos);
+    outRiverSDF = RIVER_SDF_FAR;
+    outHoleMask = 0.0;
 
     // Océan profond : fond marin seul (pas de relief terrestre, de marais ni de rivière)
     if (outC.continentalness < OCEAN_EARLY_OUT) return evalOceanHeight(worldPos, outC);
@@ -34,7 +35,7 @@ float evalFinalHeight(vec2 worldPos, out ClimateData outC, out float outRiverSDF
                   + evalPlateauRelief(warpedPos, outC.plateauMask)
                   + evalAlpineRelief(warpedPos, outC.alpineMask);
 
-    float h = applyDrainageValleyAndRiver(worldPos, hMacro, hDetail, outC, outRiverSDF);
+    float h = applyDrainageValleyAndRiver(worldPos, hMacro, hDetail, outC, outRiverSDF, outHoleMask);
     h = applySwampBasin(worldPos, h, outC);
     return h;
 }
@@ -47,15 +48,16 @@ void main() {
     vec2        worldPos = texelToWorld(texelCoord);
     ClimateData c;
     float       riverSDF;
-    float       h = evalFinalHeight(worldPos, c, riverSDF);
+    float       holeMask;
+    float       h = evalFinalHeight(worldPos, c, riverSDF, holeMask);
     sH[ly + 1][lx + 1] = h;
 
     ClimateData dC;
-    float       dR;
-    if (lx == 0u)  sH[ly + 1][0]  = evalFinalHeight(texelToWorld(texelCoord + ivec2(-1,  0)), dC, dR);
-    if (lx == 15u) sH[ly + 1][17] = evalFinalHeight(texelToWorld(texelCoord + ivec2( 1,  0)), dC, dR);
-    if (ly == 0u)  sH[0][lx + 1]  = evalFinalHeight(texelToWorld(texelCoord + ivec2( 0, -1)), dC, dR);
-    if (ly == 15u) sH[17][lx + 1] = evalFinalHeight(texelToWorld(texelCoord + ivec2( 0,  1)), dC, dR);
+    float       dR, dHole;
+    if (lx == 0u)  sH[ly + 1][0]  = evalFinalHeight(texelToWorld(texelCoord + ivec2(-1,  0)), dC, dR, dHole);
+    if (lx == 15u) sH[ly + 1][17] = evalFinalHeight(texelToWorld(texelCoord + ivec2( 1,  0)), dC, dR, dHole);
+    if (ly == 0u)  sH[0][lx + 1]  = evalFinalHeight(texelToWorld(texelCoord + ivec2( 0, -1)), dC, dR, dHole);
+    if (ly == 15u) sH[17][lx + 1] = evalFinalHeight(texelToWorld(texelCoord + ivec2( 0,  1)), dC, dR, dHole);
     barrier();
 
     if (texelCoord.x >= uChunkResolution || texelCoord.y >= uChunkResolution) return;
@@ -70,7 +72,7 @@ void main() {
     imageStore(uHeightNormalOut, texelCoord, vec4(h, normal));
 
     float slope          = 1.0 - normal.y;
-    int   biome          = pickDominantBiome(c, h, slope);
+    int   biome          = (holeMask > 0.5) ? -1 : pickDominantBiome(c, h, slope);
     float marshSDF       = clamp((0.42 - c.swamp) * 60.0, -RIVER_SDF_FAR, RIVER_SDF_FAR);
     float surfaceWetness = evalSurfaceWetness(c, riverSDF, slope);
 

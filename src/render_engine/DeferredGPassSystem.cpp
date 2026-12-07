@@ -143,8 +143,15 @@ public:
     void Init(EngineContext& ctx) override {
         terrainProg_ = &ctx.shaders.LoadGraphics("render.gbuffer_terrain", "render/gbuffer_terrain.vert",
                                                  "render/gbuffer_terrain.frag");
+        caveProg_    = &ctx.shaders.LoadGraphics("render.gbuffer_cave", "render/gbuffer_cave.vert",
+                                                 "render/gbuffer_cave.frag");
         foliageProg_ = &ctx.shaders.LoadGraphics("render.gbuffer_foliage", "render/gbuffer_foliage.vert",
                                                  "render/gbuffer_foliage.frag");
+
+        // Caverne 3D : VAO partagé, VBO/IBO liés par chunk via DSA (glVertexArrayVertexBuffer/ElementBuffer).
+        caveVao_.Create("gpass.caveVao");
+        caveVao_.SetAttribute(0, 0, 4, GL_FLOAT, static_cast<GLuint>(offsetof(CaveVertex, positionSkyVis)));
+        caveVao_.SetAttribute(1, 0, 4, GL_FLOAT, static_cast<GLuint>(offsetof(CaveVertex, normalWetness)));
 
         // Végétation : pas d'attribut, element buffer identité -> gl_VertexID = index.
         std::vector<std::uint32_t> identity(kFoliageIndexCapacity);
@@ -208,6 +215,8 @@ public:
             item.offset  = offset;
             item.dist    = dist;
             item.lod     = lod;
+            item.cave    = (state.readyMask & ChunkReady::CaveMesh) != 0 && res.caveVertexBuffer != 0 &&
+                           res.caveIndexBuffer != 0 && res.caveIndexCount > 0;
             item.foliage = (state.readyMask & ChunkReady::Foliage) != 0 && res.foliageInstanceSSBO != 0 &&
                            res.foliageIndirectCmdBuffer != 0 && res.foliageCommandCount > 0 &&
                            dist <= foliageDrawDistance_;
@@ -235,7 +244,8 @@ public:
         if (wireframe_) glPolygonMode(GL_FRONT_AND_BACK, GL_LINE);
 
         const GLuint neutralBiome = ctx.blackboard.FallbackTexture(bb::Fallback::NeutralBiomeHydro).id;
-        chunksDrawn_ = 0;
+        chunksDrawn_     = 0;
+        caveChunksDrawn_ = 0;
 
         // Paramètres de matériaux, aussi lus par la voxélisation VXGI (stage LightingWater, plus loin dans
         // la frame) : le binding indexé persiste.
@@ -277,6 +287,25 @@ public:
             }
         }
 
+        // --- Passe cavernes / voûtes 3D ---
+        if (drawCaves_ && caveProg_->IsValid()) {
+            caveProg_->Use();
+            const GLuint cPid          = caveProg_->Id();
+            const GLint  locCaveOffset = glGetUniformLocation(cPid, "uChunkOffset");
+            caveVao_.Bind();
+            for (const DrawItem& item : drawList_) {
+                if (!item.cave) continue;
+                const ChunkGpuResources* res = Resources(ctx, item);
+                if (!res || res->caveVertexBuffer == 0 || res->caveIndexBuffer == 0 || res->caveIndexCount == 0) continue;
+                glVertexArrayVertexBuffer(caveVao_.Id(), 0, res->caveVertexBuffer, 0,
+                                          static_cast<GLsizei>(sizeof(CaveVertex)));
+                glVertexArrayElementBuffer(caveVao_.Id(), res->caveIndexBuffer);
+                if (locCaveOffset >= 0) glProgramUniform3fv(cPid, locCaveOffset, 1, &item.offset.x);
+                glDrawElements(GL_TRIANGLES, static_cast<GLsizei>(res->caveIndexCount), GL_UNSIGNED_INT, nullptr);
+                ++caveChunksDrawn_;
+            }
+        }
+
         // --- Passe végétation ---
         if (drawFoliage_ && foliageProg_->IsValid()) {
             foliageProg_->Use();
@@ -310,17 +339,21 @@ public:
             ctx.blackboard.UnpublishIfProducer(key, kProducer);
         gbuffer_.Destroy();
         for (TerrainGrid& g : terrainGrids_) g = TerrainGrid{};
+        caveVao_.Destroy();
         foliageVao_.Destroy();
         foliageIndices_.Destroy();
         materialUbo_.Destroy();
-        terrainProg_ = foliageProg_ = nullptr;
+        terrainProg_ = caveProg_ = foliageProg_ = nullptr;
     }
 
     void OnGui(EngineContext&) override {
-        ImGui::Text("Chunks dessines : %d  (hors champ : %d)", chunksDrawn_, chunksCulled_);
+        ImGui::Text("Chunks dessines : %d  (hors champ : %d) | Cavernes 3D : %d",
+                    chunksDrawn_, chunksCulled_, caveChunksDrawn_);
         ImGui::Text("G-Buffer : %d x %d", gbuffer_.Width(), gbuffer_.Height());
         ImGui::SliderFloat("Echelle de resolution", &resolutionScale_, 0.25f, 1.0f, "%.2f");
         ImGui::Checkbox("Terrain", &drawTerrain_);
+        ImGui::SameLine();
+        ImGui::Checkbox("Cavernes 3D", &drawCaves_);
         ImGui::SameLine();
         ImGui::Checkbox("Vegetation", &drawFoliage_);
         ImGui::SameLine();
@@ -349,6 +382,7 @@ private:
         glm::vec3    offset{0.0f};
         float        dist    = 0.0f;
         int          lod     = 0;
+        bool         cave    = false;
         bool         foliage = false;
     };
 
@@ -380,20 +414,24 @@ private:
     }
 
     gpu::ShaderProgram*                    terrainProg_ = nullptr;
+    gpu::ShaderProgram*                    caveProg_    = nullptr;
     gpu::ShaderProgram*                    foliageProg_ = nullptr;
     gpu::Framebuffer                       gbuffer_;
     std::array<TerrainGrid, kLodCount>     terrainGrids_;
+    gpu::VertexArray                       caveVao_;
     gpu::GpuBuffer                         foliageIndices_;
     gpu::VertexArray                       foliageVao_;
     gpu::GpuBuffer                         materialUbo_;
     std::vector<DrawItem>                  drawList_;
     int                                    builtGridResolution_ = 0;
     int                                    chunksDrawn_         = 0;
+    int                                    caveChunksDrawn_     = 0;
     int                                    chunksCulled_        = 0;
 
     // Paramètres (OnGui)
     float resolutionScale_       = 1.0f;
     bool  drawTerrain_           = true;
+    bool  drawCaves_             = true;
     bool  drawFoliage_           = true;
     bool  wireframe_             = false;
     int   terrainGridResolution_ = 128;

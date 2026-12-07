@@ -169,7 +169,9 @@ void main() {
     float depth = uGBufferAvailable ? texture(uGDepth, vUv).r : 0.0;
 
     // Dérivées en flux de contrôle uniforme (avant toute branche) : triangle plein écran.
-    vec3  gNormalRaw   = texture(uGNormal, vUv).xyz;
+    vec4  gNormalTex   = texture(uGNormal, vUv);
+    vec3  gNormalRaw   = gNormalTex.xyz;
+    float gCaveShade   = clamp(gNormalTex.w, 0.0, 1.0);
     vec3  dndx         = dFdx(gNormalRaw);
     vec3  dndy         = dFdy(gNormalRaw);
     float kernelAlpha2 = min(2.0 * kSpecAaSigma2 * (dot(dndx, dndx) + dot(dndy, dndy)), kSpecAaKappa);
@@ -233,18 +235,22 @@ void main() {
             if (moonShadow > 0.001) moonShadow = min(moonShadow, VoxelShadow(P, s.N, moonDir, shadowNoise));
             if (moonShadow > 0.001) moonShadow = min(moonShadow, ScreenSpaceMountainShadow(P, moonDir, shadowNoise, 20));
         }
+        float caveDirectVis = 1.0 - smoothstep(0.05, 0.50, gCaveShade);
+        sunShadow  *= caveDirectVis;
+        moonShadow *= caveDirectVis;
         vec3 sunE  = SunIlluminanceTOA()  * LightTransmittance(P.y, sunDir, SunAngularRadius())
                    * sunCloud * sunShadow * uSunScale;
         vec3 moonE = MoonIlluminanceTOA() * LightTransmittance(P.y, moonDir, MoonAngularRadius())
                    * moonCloud * moonShadow * uMoonScale;
         vec3 sunL       = DirectLight(s, V, sunDir, sunE);
         vec3 moonL      = DirectLight(s, V, moonDir, moonE);
-        vec3 lightningL = LightningDirect(s, P, V);
+        vec3 lightningL = LightningDirect(s, P, V) * caveDirectVis;
 
         // --- Ambiant ---
         vec3 ambD, ambS;
         Ambient(s, P, V, ambD, ambS);
-        vec3 ambient = (ambD + ambS) * uIblScale;
+        vec3 caveBounce = s.diffuseColor * SkyAverage() * 0.012 * gCaveShade;
+        vec3 ambient    = (ambD + ambS) * uIblScale * mix(1.0, 0.05, gCaveShade) + caveBounce * uIblScale;
 
         float dist = length(envCameraPosition() - P);
         switch (uDebugView) {
@@ -259,7 +265,12 @@ void main() {
             case 9:  color = vec3(sunShadow, moonShadow, sunShadow); break;  // blanc = éclairé, vert = lune seule
             case 10: color = vec3(gVxao); break;                             // VXAO : 1 = ciel entièrement visible
             case 11: color = gVxgiRadiance; break;                           // lumière indirecte reçue (E/π)
-            default: color = ApplyHeightFog(sunL + moonL + lightningL + ambient, P, rayDir, dist, sunShadow, moonShadow, shadowNoise); break;
+            default: {
+                vec3 lit    = sunL + moonL + lightningL + ambient;
+                vec3 fogged = ApplyHeightFog(lit, P, rayDir, dist, sunShadow, moonShadow, shadowNoise);
+                color       = mix(fogged, lit, smoothstep(0.08, 0.45, gCaveShade));
+                break;
+            }
         }
     }
 

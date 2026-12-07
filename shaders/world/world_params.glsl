@@ -19,6 +19,10 @@ struct MacroEdge {
     float h1;
     float w0;
     float w1;
+    float tunnel0;
+    float tunnel1;
+    float vaultH0;
+    float vaultH1;
 };
 
 layout(std430, binding = SSBO_HydroGraphEdges) readonly buffer HydroEdgesSSBO {

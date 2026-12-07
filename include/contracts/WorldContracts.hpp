@@ -172,6 +172,13 @@ struct alignas(16) FoliageInstance {
 };
 static_assert(sizeof(FoliageInstance) == 32, "FoliageInstance: 2 x vec4 (std430)");
 
+/// Sommet d'un maillage 3D de caverne / voûte (VBO, 32 octets, aligné 16).
+struct alignas(16) CaveVertex {
+    glm::vec4 positionSkyVis{0.0f};  ///< xyz = position LOCALE au chunk (m, y absolu), w = visibilité ciel [0, 1]
+    glm::vec4 normalWetness{0.0f};   ///< xyz = normale monde unitaire (vers l'air), w = humidité [0, 1]
+};
+static_assert(sizeof(CaveVertex) == 32, "CaveVertex: 2 x vec4");
+
 // =============================================================================
 // 5. Composants ECS EnTT
 // =============================================================================
@@ -194,6 +201,7 @@ inline constexpr std::uint32_t HeightNormal    = 1u << 0;  ///< heightNormalTex 
 inline constexpr std::uint32_t BiomeHydro      = 1u << 1;  ///< biomeHydroTex valide
 inline constexpr std::uint32_t Foliage         = 1u << 2;  ///< SSBO d'instances + buffer indirect valides
 inline constexpr std::uint32_t PhysicsCollider = 1u << 3;  ///< collider Jolt du terrain construit
+inline constexpr std::uint32_t CaveMesh        = 1u << 4;  ///< maillage 3D de caverne / voûte valide
 inline constexpr std::uint32_t All             = HeightNormal | BiomeHydro | Foliage;
 }  // namespace ChunkReady
 
@@ -209,12 +217,18 @@ struct ChunkStateComponent {
 /// composant AVANT de les détruire. Un id à 0 = ressource absente (voir readyMask).
 struct ChunkGpuResources {
     std::uint32_t heightNormalTex          = 0;  ///< GL_TEXTURE_2D RGBA32F : R = hauteur (m), GBA = normale monde
-    std::uint32_t biomeHydroTex            = 0;  ///< GL_TEXTURE_2D RGBA16F : R = biome, G = SDF rivière, B = SDF marais, A = humidité
+    std::uint32_t biomeHydroTex            = 0;  ///< GL_TEXTURE_2D RGBA16F : R = biome (< 0 = masque de trou/portail), G = SDF rivière, B = SDF marais, A = humidité
     std::uint32_t foliageIndirectCmdBuffer = 0;  ///< GL buffer : DrawElementsIndirectCommand[foliageCommandCount]
     std::uint32_t foliageInstanceSSBO      = 0;  ///< GL buffer : FoliageInstance[foliageInstanceCapacity]
     std::uint32_t foliageInstanceCapacity  = 0;
     std::uint32_t foliageCommandCount      = 0;  ///< normalement kFoliageArchetypeCount
     glm::vec2     heightRange{0.0f, 0.0f};       ///< min / max de hauteur (AABB de culling)
+    std::uint32_t caveVertexBuffer         = 0;  ///< GL buffer : CaveVertex[] (0 si aucune caverne)
+    std::uint32_t caveIndexBuffer          = 0;  ///< GL buffer : uint32_t[] (triangles CCW vus de l'air)
+    std::uint32_t caveIndexCount           = 0;  ///< nombre d'indices à dessiner
+    std::uint32_t caveWaterVertexBuffer    = 0;  ///< GL buffer : CaveVertex[] (ruban d'eau souterrain)
+    std::uint32_t caveWaterIndexBuffer     = 0;  ///< GL buffer : uint32_t[] (triangles CCW vus de +Y)
+    std::uint32_t caveWaterIndexCount      = 0;  ///< nombre d'indices du ruban d'eau souterrain
 };
 
 /// Tag : entité chunk générée par le MockDataProvider (core), à exclure des vues de streaming.
