@@ -51,7 +51,7 @@ layout(std140, binding = UBO_BiomeHydroParams) uniform BiomeHydroParamsBlock {
 #define uMarshSlopeThreshold (uWorld.hydro0.w)
 #define uOctaves             (uWorld.counts0.x)
 #define uSeed                (uWorld.counts0.y)
-#define uMacroEdgeCount      (uWorld.counts0.z)
+#define uMacroEdgeCount      (uWorld.counts0.z)  // total du graphe (info) ; le shader itère sur uChunkEdgeCount
 
 struct ClimateData {
     float continentalness;
@@ -68,11 +68,20 @@ struct ClimateData {
     float alpineMask;     // Masque additif des chaînes alpines
 };
 
+// Uniforms par chunk (posés avant chaque dispatch)
 uniform ivec2 uChunkCoord;
+uniform int   uChunkResolution;  // texels par côté : 256 (LOD 0), 128 (LOD 1), 64 (LOD 2)
+uniform int   uLodLevel;         // 0 = proche ... kChunkLodCount-1 = lointain
+uniform int   uChunkEdgeOffset;  // premier segment de rivière du chunk dans uMacroEdges[]
+uniform int   uChunkEdgeCount;   // 0 = aucune rivière à proximité : carving sauté
+
+// Taille d'un texel (m) : pilote le band-limiting anti-aliasing selon le LOD
+float chunkTexelSize() {
+    return CHUNK_SIZE_METERS / float(uChunkResolution);
+}
 
 vec2 texelToWorld(ivec2 texel) {
-    float texelSize = CHUNK_SIZE_METERS / float(CHUNK_TEX_RESOLUTION);
-    return vec2(uChunkCoord) * CHUNK_SIZE_METERS + (vec2(texel) + 0.5) * texelSize;
+    return vec2(uChunkCoord) * CHUNK_SIZE_METERS + (vec2(texel) + 0.5) * chunkTexelSize();
 }
 
 #endif  // ENV_WORLD_PARAMS_GLSL

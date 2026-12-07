@@ -32,9 +32,16 @@ namespace env {
 // =============================================================================
 /// Taille d'un chunk en mètres (axes X et Z).
 inline constexpr float kChunkSizeMeters = 256.0f;
-/// Résolution (texels par côté) de heightNormalTex et biomeHydroTex.
+/// Résolution (texels par côté) de heightNormalTex et biomeHydroTex au LOD 0 (voir ChunkLodResolution).
 /// Le centre du texel (i, j) est en ((i + 0.5) / N, (j + 0.5) / N) * kChunkSizeMeters (local X, Z).
 inline constexpr std::uint32_t kChunkTexResolution = 256;
+/// Nombre de niveaux de détail des textures de chunk (ChunkCoordComponent::lod, 0 = le plus fin).
+inline constexpr std::uint8_t kChunkLodCount = 3;
+/// Résolution (texels par côté) des textures d'un chunk au niveau `lod` : 256 / 128 / 64.
+/// Le sampling reste en UV [0, 1] : les consommateurs doivent lire la taille via textureSize(), jamais kChunkTexResolution.
+constexpr std::uint32_t ChunkLodResolution(std::uint8_t lod) noexcept {
+    return kChunkTexResolution >> (lod < kChunkLodCount ? lod : kChunkLodCount - 1);
+}
 /// L'origine de rendu se recale sur une grille de kOriginRebaseChunks chunks (8 x 256 m = 2048 m).
 inline constexpr std::int32_t kOriginRebaseChunks = 8;
 /// Nombre d'archétypes de végétation = nombre de DrawElementsIndirectCommand par chunk.

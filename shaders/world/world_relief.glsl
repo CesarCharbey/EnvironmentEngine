@@ -4,13 +4,18 @@
 #ifndef ENV_WORLD_RELIEF_GLSL
 #define ENV_WORLD_RELIEF_GLSL
 
+// Fond marin : ne dépend que de la continentalité (exact quand landMask == 0, soit continentalness < 0.25)
+float evalOceanHeight(vec2 worldPos, ClimateData c) {
+    float oceanDepth = mix(90.0, 4.0, smoothstep(0.05, 0.30, c.continentalness));
+    return uOceanLevel - oceanDepth + perlin(worldPos / 350.0) * 6.0;
+}
+
 // 1. Socle continental continu calibré entre 0 m et ~700 m d'altitude
 float evalContinentalBase(vec2 worldPos, ClimateData c) {
     float coastWidth = mix(0.025, 0.085, c.beachAllow);
     float landMask   = smoothstep(0.30 - coastWidth * 0.5, 0.30 + coastWidth * 0.5, c.continentalness);
 
-    float oceanDepth = mix(90.0, 4.0, smoothstep(0.05, 0.30, c.continentalness));
-    float hOcean     = uOceanLevel - oceanDepth + perlin(worldPos / 350.0) * 6.0;
+    float hOcean = evalOceanHeight(worldPos, c);
 
     vec2 regWarp = vec2(
         perlin(worldPos / (uContinentScale * 0.22) + vec2(4.3, 18.7)),
@@ -38,7 +43,9 @@ float evalContinentalBase(vec2 worldPos, ClimateData c) {
                     - valleyDepth
                     + (1.0 - c.beachAllow) * smoothstep(0.30, 0.36, c.continentalness) * 35.0;
 
-    hBaseLand = max(hBaseLand, uOceanLevel + 2.0);
+    // À l'intérieur du continent (hors côtes/plages), le socle ne peut jamais redescendre jusqu'à 0 m
+    float inlandFloor = uOceanLevel + 2.0 + smoothstep(0.34, 0.55, c.continentalness) * (uBeachMaxHeight + 18.0);
+    hBaseLand = max(hBaseLand, inlandFloor);
     return mix(hOcean, hBaseLand, landMask);
 }
 
@@ -49,7 +56,7 @@ float evalSurfaceDetails(vec2 worldPos, ClimateData c) {
 
     float relief = 0.0;
     if (c.plains > 0.01) {
-        float n = clamp(fbmSmooth(worldPos / (uMountainScale * 0.60), 4) * 1.35 + 0.5, 0.0, 1.0);
+        float n = clamp(fbmScaled(worldPos / (uMountainScale * 0.60), 4, uMountainScale * 0.60) * 1.35 + 0.5, 0.0, 1.0);
         relief += c.plains * (n * 44.0);
     }
     if (c.desert > 0.01) {
@@ -62,51 +69,73 @@ float evalSurfaceDetails(vec2 worldPos, ClimateData c) {
         relief += c.desert * (dunes + roll);
     }
     if (c.forest + c.jungle > 0.01) {
-        float n = clamp(fbmSmooth(worldPos / (uMountainScale * 0.48), 5) * 1.45 + 0.5, 0.0, 1.0);
+        float n = clamp(fbmScaled(worldPos / (uMountainScale * 0.48), 5, uMountainScale * 0.48) * 1.45 + 0.5, 0.0, 1.0);
         relief += (c.forest + c.jungle) * (n * 95.0);
     }
 
-    // Couche universelle de détails multi-échelles (atténuée sur les plages douces et marais)
+    // Ondulations douces uniquement (plus de micro-bosses raides qui déclenchent la roche dans l'herbe)
     float coastCalm  = smoothstep(0.32, 0.42, c.continentalness);
     float detailMask = landFactor * mix(0.25, 1.0, coastCalm) * (1.0 - 0.85 * c.swamp);
     vec2  dPos       = worldPos + vec2(fbmSmooth(worldPos / 420.0, 2), fbmSmooth(worldPos / 420.0 + vec2(9.1, 4.3), 2)) * 35.0;
 
-    float mesoHills = fbmSmooth(dPos / 360.0 + vec2(12.7, 3.1), 3) * mix(18.0, 32.0, max(c.forest + c.jungle, c.plateauMask));
-    float midRidge  = (1.0 - abs(perlin(dPos / 120.0 + vec2(5.4, 19.8)))) * 10.0 - 5.0;
-    float microBump = fbmSmooth(dPos / 32.0 + vec2(41.2, 11.7), 3) * 3.8;
+    float mesoHills = fbmSmooth(dPos / 360.0 + vec2(12.7, 3.1), 2) * mix(14.0, 24.0, max(c.forest + c.jungle, c.plateauMask));
 
-    return (relief + (mesoHills + midRidge + microBump) * detailMask) * landFactor;
+    return (relief + mesoHills * detailMask) * landFactor;
+
 }
 
 // 3. Monts isolés sur le socle continental (hors massifs de plateaux / alpes)
-float evalIsolatedHills(vec2 worldPos, ClimateData c) {
+float evalIsolatedHills(vec2 warpedPos, ClimateData c) {
     float inlandFactor = smoothstep(0.38, 0.50, c.continentalness) * (1.0 - max(c.plateauMask, c.alpineMask));
     if (inlandFactor <= 0.001) return 0.0;
 
-    vec2 warpedPos = warpCoords(worldPos);
     float spotNoise = perlin(warpedPos / (uMountainScale * 1.05) + vec2(83.2, 14.6));
     float hillMask  = smoothstep(0.26, 0.72, spotNoise);
     if (hillMask <= 0.001) return 0.0;
 
     float ridge   = 1.0 - abs(perlin(warpedPos / (uMountainScale * 0.42) + vec2(3.1, 7.7)) * 1.15);
     ridge         = pow(clamp(ridge, 0.0, 1.0), 1.35);
-    float crinkles = fbmSmooth(warpedPos / (uMountainScale * 0.14) + vec2(19.3, 6.1), 4) * 38.0;
+    float crinkles = fbmScaled(warpedPos / (uMountainScale * 0.14) + vec2(19.3, 6.1), 4, uMountainScale * 0.14) * 38.0;
 
     return (hillMask * hillMask) * (190.0 + ridge * 410.0 + crinkles) * inlandFactor;
 }
 
+// Base douce des massifs (piémonts + épaulements alpins + base basse fréquence des plateaux) :
+// fait partie du socle macro utilisé pour tracer les réseaux fluviaux et ancrer les sources en hauteur.
+float evalMacroMountainBase(vec2 warpedPos, ClimateData c) {
+    float addH = 0.0;
+    if (c.plateauMask > 0.001) {
+        float pBlend    = smoothstep(0.0, 0.90, c.plateauMask);
+        pBlend          = mix(pBlend, pBlend * pBlend, 0.75);
+        float baseShape = clamp(fbmScaled(warpedPos / (uMountainScale * 1.50), 4, uMountainScale * 1.50) * 1.35 + 0.5, 0.0, 1.0);
+        float platAmp   = min(uHeightAmplitude * 0.30, 780.0);
+        addH += (0.40 * baseShape * platAmp) * pBlend;
+    }
+    if (c.alpineMask > 0.001) {
+        float safeAmp       = min(uHeightAmplitude, uMountainScale * 0.88);
+        float env           = smoothstep(0.0, 1.0, c.alpineMask);
+        float foothillNoise = clamp(fbmScaled(warpedPos / (uMountainScale * 1.40), 4, uMountainScale * 1.40) * 1.25 + 0.5, 0.0, 1.0);
+        float tier1         = (0.04 + 0.14 * foothillNoise) * safeAmp * smoothstep(0.0, 0.55, env);
+
+        float platNoise   = clamp(fbmScaled(warpedPos / (uMountainScale * 0.90) + vec2(14.2, 8.7), 4, uMountainScale * 0.90) * 1.25 + 0.5, 0.0, 1.0);
+        float tier2Blend  = smoothstep(0.18, 0.72, env);
+        float tier2Smooth = (0.03 + 0.14 * platNoise) * safeAmp * tier2Blend;
+        addH += tier1 + tier2Smooth;
+    }
+    return addH;
+}
+
 // 4. Massifs de Plateaux en 4 niveaux distincts (SANS Voronoi, relief naturel sur chaque palier)
-float evalPlateauRelief(vec2 worldPos, float mask) {
+float evalPlateauRelief(vec2 warpedPos, float mask) {
     if (mask <= 0.001) return 0.0;
 
     float blend = smoothstep(0.0, 0.90, mask);
     blend = mix(blend, blend * blend, 0.75);
-    vec2 warpedPos = warpCoords(worldPos);
 
     // 4 niveaux de plateaux bien marqués avec bords organiques warpés
-    float macroNoise = fbmSmooth(warpedPos / (uMountainScale * 1.50), 4);
+    float macroNoise = fbmScaled(warpedPos / (uMountainScale * 1.50), 4, uMountainScale * 1.50);
     float baseShape  = clamp(macroNoise * 1.35 + 0.5, 0.0, 1.0);
-    float edgeBreak  = fbmSmooth(warpedPos / (uMountainScale * 0.34) + vec2(19.4, 7.2), 4) * 0.24
+    float edgeBreak  = fbmScaled(warpedPos / (uMountainScale * 0.34) + vec2(19.4, 7.2), 4, uMountainScale * 0.34) * 0.24
                      + perlin(warpedPos / (uMountainScale * 0.13) + vec2(3.7, 29.1)) * 0.07;
 
     float tiers     = 4.0;
@@ -121,8 +150,8 @@ float evalPlateauRelief(vec2 worldPos, float mask) {
 
     // Ravines douces sur les escarpements + éboulis en pied de palier (aucun Voronoi)
     vec2 erodeWarp = vec2(
-        fbmSmooth(warpedPos / (uMountainScale * 0.18) + vec2(12.3, 4.1), 2),
-        fbmSmooth(warpedPos / (uMountainScale * 0.18) + vec2(7.8, 19.6), 2)
+        fbmScaled(warpedPos / (uMountainScale * 0.18) + vec2(12.3, 4.1), 2, uMountainScale * 0.18),
+        fbmScaled(warpedPos / (uMountainScale * 0.18) + vec2(7.8, 19.6), 2, uMountainScale * 0.18)
     ) * (uMountainScale * 0.045);
     vec2 erodePos = warpedPos + erodeWarp;
 
@@ -130,17 +159,17 @@ float evalPlateauRelief(vec2 worldPos, float mask) {
     float gullies      = 1.0 - smoothstep(0.0, 0.45, gullyA);
     float erosionCarve = -gullies * (uHeightAmplitude * 0.022) * cliffMask;
 
-    float talusNoise = clamp(fbmSmooth(erodePos / (uMountainScale * 0.08), 3) * 1.35 + 0.5, 0.0, 1.0);
+    float talusNoise = clamp(fbmScaled(erodePos / (uMountainScale * 0.08), 3, uMountainScale * 0.08) * 1.35 + 0.5, 0.0, 1.0);
     float talusH     = talusNoise * (uHeightAmplitude * 0.014) * talusMask;
 
     // Relief propre sur les sommets des plateaux : vallons + petites buttes + rugosité fine
-    float meadowMacro = fbmSmooth(warpedPos / (uMountainScale * 0.36), 4) * (uHeightAmplitude * 0.028);
-    float buttes      = pow(clamp(fbmSmooth(warpedPos / (uMountainScale * 0.22) + vec2(27.1, 8.4), 3) * 1.4 + 0.5, 0.0, 1.0), 2.0)
+    float meadowMacro = fbmScaled(warpedPos / (uMountainScale * 0.36), 4, uMountainScale * 0.36) * (uHeightAmplitude * 0.028);
+    float buttes      = pow(clamp(fbmScaled(warpedPos / (uMountainScale * 0.22) + vec2(27.1, 8.4), 3, uMountainScale * 0.22) * 1.4 + 0.5, 0.0, 1.0), 2.0)
                       * (uHeightAmplitude * 0.024) * flatMask;
-    float meadowMicro = fbmSmooth(erodePos / (uMountainScale * 0.075) + vec2(31.2, 4.8), 4) * (uHeightAmplitude * 0.010);
+    float meadowMicro = fbmScaled(erodePos / (uMountainScale * 0.075) + vec2(31.2, 4.8), 4, uMountainScale * 0.075) * (uHeightAmplitude * 0.010);
 
     float platAmp  = min(uHeightAmplitude * 0.30, 780.0);
-    float plateauH = profile * platAmp + erosionCarve + talusH + meadowMacro + buttes + meadowMicro;
+    float plateauH = (profile - 0.40 * baseShape) * platAmp + erosionCarve + talusH + meadowMacro + buttes + meadowMicro;
 
     // Strates horizontales subtiles sur les fronts de plateaux
     float strataScale = max(platAmp * 0.045, 12.0);
@@ -151,32 +180,29 @@ float evalPlateauRelief(vec2 worldPos, float mask) {
     return max(0.0, plateauH) * blend;
 }
 
-// 5. Montagnes alpines en plusieurs niveaux avec grandes crêtes (style 5cc2857, SANS Voronoi)
-float evalAlpineRelief(vec2 worldPos, float mask) {
+// 5. Montagnes alpines : épaulement terrassé (résidu hors socle lisse) + grandes crêtes
+float evalAlpineRelief(vec2 warpedPos, float mask) {
     if (mask <= 0.001) return 0.0;
 
     float safeAmp   = min(uHeightAmplitude, uMountainScale * 0.88);
     float env       = smoothstep(0.0, 1.0, mask);
-    vec2  warpedPos = warpCoords(worldPos);
 
-    // Niveau 1 : Piémonts & vallons d'approche
-    float foothillNoise = clamp(fbmSmooth(warpedPos / (uMountainScale * 1.40), 4) * 1.25 + 0.5, 0.0, 1.0);
-    float tier1         = (0.04 + 0.14 * foothillNoise) * safeAmp * smoothstep(0.0, 0.55, env);
-
-    // Niveau 2 : Épaulements / paliers d'altitude (2 niveaux de terrasses douces)
-    float platNoise    = clamp(fbmSmooth(warpedPos / (uMountainScale * 0.90) + vec2(14.2, 8.7), 4) * 1.25 + 0.5, 0.0, 1.0);
-    float edgeBreak    = fbmSmooth(warpedPos / (uMountainScale * 0.32) + vec2(3.1, 19.4), 3) * 0.14;
+    // Niveau 2 : résidu terrassé au-dessus de l'enveloppe lisse déjà incluse dans evalMacroMountainBase
+    float platNoise    = clamp(fbmScaled(warpedPos / (uMountainScale * 0.90) + vec2(14.2, 8.7), 4, uMountainScale * 0.90) * 1.25 + 0.5, 0.0, 1.0);
+    float edgeBreak    = fbmScaled(warpedPos / (uMountainScale * 0.32) + vec2(3.1, 19.4), 3, uMountainScale * 0.32) * 0.14;
     float platPhase    = platNoise * 2.0 + edgeBreak;
     float platTerraced = smoothTerrace(platPhase, 0.34) / 2.0;
     float platProfile  = mix(platNoise, platTerraced, 0.55);
     float tier2Blend   = smoothstep(0.18, 0.72, env);
     float tier2        = (0.05 + 0.20 * platProfile) * safeAmp * tier2Blend;
+    float tier2Smooth  = (0.03 + 0.14 * platNoise) * safeAmp * tier2Blend;
+    float tier2Detail  = max(0.0, tier2 - tier2Smooth);
 
     float pr            = fract(platPhase);
     float tierSlopeMask = smoothstep(0.22, 0.48, pr) * (1.0 - smoothstep(0.52, 0.78, pr));
 
     // Niveau 3 : Grandes crêtes alpines continues (style 5cc2857, sans Voronoi)
-    float summitCluster = clamp(fbmSmooth(warpedPos / (uMountainScale * 0.95) + vec2(41.3, 27.9), 3) * 1.30 + 0.5, 0.0, 1.0);
+    float summitCluster = clamp(fbmScaled(warpedPos / (uMountainScale * 0.95) + vec2(41.3, 27.9), 3, uMountainScale * 0.95) * 1.30 + 0.5, 0.0, 1.0);
     float tier3Blend    = smoothstep(0.32, 0.88, env) * smoothstep(0.20, 0.72, summitCluster);
 
     const mat2 rotTect = mat2(0.866, -0.5, 0.5, 0.866);
@@ -185,16 +211,16 @@ float evalAlpineRelief(vec2 worldPos, float mask) {
 
     vec2  gradAcc;
     float ridgeGain  = min(uGain * 0.96, 0.48);
-    int   effOctaves = min(uOctaves, 9);
-    float ridges     = ridgedMultifractal(ridgeFreq, effOctaves, ridgeGain, gradAcc);
-    float domeBase   = clamp(fbmSmooth(warpedPos / (uMountainScale * 0.78) + vec2(63.4, 18.2), 4) * 1.25 + 0.5, 0.0, 1.0);
+    int   effOctaves = max(min(uOctaves, 9 - uLodLevel), 2);
+    float ridges     = ridgedMultifractal(ridgeFreq, effOctaves, ridgeGain, uMountainScale * 1.05, gradAcc);
+    float domeBase   = clamp(fbmScaled(warpedPos / (uMountainScale * 0.78) + vec2(63.4, 18.2), 4, uMountainScale * 0.78) * 1.25 + 0.5, 0.0, 1.0);
     float tier3      = mix(domeBase * 0.55, ridges, 0.85) * (safeAmp * 0.66) * tier3Blend;
 
     // Érosion en larges ravines + micro-détail rocheux FBM (zéro Voronoi)
     float slopeVecLen = length(gradAcc);
     vec2 erodeWarp = vec2(
-        fbmSmooth(warpedPos / (uMountainScale * 0.24) + vec2(11.3, 4.7), 3),
-        fbmSmooth(warpedPos / (uMountainScale * 0.24) + vec2(23.1, 19.2), 3)
+        fbmScaled(warpedPos / (uMountainScale * 0.24) + vec2(11.3, 4.7), 3, uMountainScale * 0.24),
+        fbmScaled(warpedPos / (uMountainScale * 0.24) + vec2(23.1, 19.2), 3, uMountainScale * 0.24)
     ) * (uMountainScale * 0.045);
     vec2 erodePos = warpedPos + erodeWarp;
 
@@ -205,18 +231,13 @@ float evalAlpineRelief(vec2 worldPos, float mask) {
     float flankMask  = clamp(smoothstep(0.18, 0.75, slopeVecLen) * tier3Blend + tierSlopeMask * tier2Blend * 0.60, 0.0, 1.0);
     float gullyCarve = -gullies * (safeAmp * 0.025) * flankMask;
 
-    float fineRock   = fbmSmooth(erodePos / (uMountainScale * 0.045) + vec2(37.2, 9.4), 4) * (safeAmp * 0.015) * env;
-    float talusMask  = (1.0 - smoothstep(0.25, 0.80, slopeVecLen)) * tier2Blend;
-    float talusNoise = clamp(fbmSmooth(erodePos / (uMountainScale * 0.065), 3) * 1.3 + 0.5, 0.0, 1.0);
-    float talusH     = talusNoise * (safeAmp * 0.012) * talusMask;
+    float alpineH = tier2Detail + tier3 + gullyCarve;
 
-    float alpineH = tier1 + tier2 + tier3 + gullyCarve + fineRock + talusH;
-
-    if (alpineH > 260.0) {
+    if (alpineH > 150.0) {
         float strataScale = max(safeAmp * 0.035, 16.0);
         float strataPhase = (alpineH / strataScale) + perlin(warpedPos / 500.0) * 1.4;
         float strataStep  = (strataPhase - floor(strataPhase)) - 0.5;
-        float strataMask  = smoothstep(260.0, 900.0, alpineH) * flankMask;
+        float strataMask  = smoothstep(150.0, 750.0, alpineH) * flankMask;
         alpineH -= sin(strataStep * 6.28318) * (strataScale * 0.04) * strataMask;
     }
 

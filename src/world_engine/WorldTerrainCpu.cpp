@@ -12,6 +12,8 @@
 namespace env::world {
 namespace {
 
+constexpr float kOceanEarlyOut = 0.25f;
+
 float SmoothTerrace(float x, float sharpness) {
     const float f = std::floor(x);
     return f + glm::smoothstep(0.5f - sharpness, 0.5f + sharpness, x - f);
@@ -60,33 +62,41 @@ float RidgedMultifractalCpu(glm::vec2 p, int octs, float ridgeGain, const WorldG
     glm::vec2       gradAcc(0.0f);
 
     for (int i = 0; i < octs; ++i) {
-        const glm::vec3 pg  = PerlinGradCpu(p, wp.seed);
-        const float     v   = pg.x;
-        const float     s   = std::sqrt(v * v + 0.004f);
-        const float     r   = glm::clamp(1.0f - s * 1.08f, 0.0f, 1.0f);
-        const float     n   = r * r;
-        const float     dn  = (r > 0.0f) ? (-2.16f * r * (v / s)) : 0.0f;
+        const glm::vec3 pg       = PerlinGradCpu(p, wp.seed);
+        const float     v        = pg.x;
+        const float     ridgeMix = 1.0f - glm::smoothstep(1.5f, 3.5f, static_cast<float>(i));
+
+        const float s         = std::sqrt(v * v + 0.015f);
+        const float r         = glm::clamp(1.0f - s * 1.10f, 0.0f, 1.0f);
+        const float ridgeVal  = std::pow(r, 1.35f);
+        const float dRidge    = (r > 1e-4f) ? (-1.485f * std::pow(r, 0.35f) * (v / s)) : 0.0f;
+
+        const float smoothVal = glm::clamp(v * 0.65f + 0.5f, 0.0f, 1.0f);
+        const float n         = glm::mix(smoothVal, ridgeVal, ridgeMix);
+        const float dn        = glm::mix(0.65f, dRidge, ridgeMix);
 
         gradAcc        += glm::transpose(rotAcc) * (dn * glm::vec2(pg.y, pg.z));
-        const float dmp = 1.0f / (1.0f + 0.08f * glm::dot(gradAcc, gradAcc));
-        const float sig = n * weight * dmp;
-        weight          = glm::clamp(sig * 1.6f + 0.2f, 0.25f, 1.0f);
+        const float dmp = 1.0f / (1.0f + 0.10f * glm::dot(gradAcc, gradAcc));
+        const float sig = n * glm::mix(1.0f, weight, ridgeMix) * dmp;
+
+        weight = glm::clamp(ridgeVal * 1.45f, 0.25f, 1.0f);
 
         sum    += sig * amp;
         norm   += amp;
         p       = (rotStep * p) * wp.lacunarity;
         rotAcc  = rotStep * rotAcc;
-        amp    *= ridgeGain;
+        amp    *= (i < 2) ? ridgeGain : (ridgeGain * 0.62f);
     }
     return sum / std::max(norm, 1e-4f);
 }
 
 glm::vec2 WarpCoordsCpu(glm::vec2 worldPos, const WorldGenParams& p) {
     if (p.domainWarp <= 0.001f) return worldPos;
+    const float     safeWarp = std::min(p.domainWarp, p.mountainScale * 0.22f);
     const glm::vec2 q = worldPos / p.mountainScale;
     const glm::vec2 offset(FbmSmoothCpu(q + glm::vec2(5.2f, 1.3f), 3, p),
                            FbmSmoothCpu(q + glm::vec2(1.7f, 9.2f), 3, p));
-    return worldPos + offset * p.domainWarp;
+    return worldPos + offset * safeWarp;
 }
 
 }  // namespace
@@ -109,17 +119,98 @@ float PerlinCpu(glm::vec2 p, int seed) {
     return glm::mix(glm::mix(a, b, u.x), glm::mix(c, d, u.x), u.y);
 }
 
+float PlateSizeMeters(const WorldGenParams& p) noexcept {
+    return std::max(p.continentScale * 5.0f, 18000.0f);
+}
+
+glm::vec2 PlateSeedWorldPos(glm::ivec2 plateCell, const WorldGenParams& p) {
+    const float     plateSize = PlateSizeMeters(p);
+    const glm::vec2 cell(static_cast<float>(plateCell.x), static_cast<float>(plateCell.y));
+    const glm::vec2 jit = Hash22Cpu(cell + glm::vec2(37.1f, 91.7f), p.seed) * 0.34f;
+    return (cell + 0.5f + jit) * plateSize;
+}
+
+namespace {
+glm::vec2 WarpClimatePosCpu(glm::vec2 worldPos, const WorldGenParams& p) {
+    const float     plateSize = PlateSizeMeters(p);
+    const glm::vec2 warpQ     = worldPos / (plateSize * 0.28f);
+    return worldPos + glm::vec2(
+        PerlinCpu(warpQ + glm::vec2(17.1f, 3.7f), p.seed),
+        PerlinCpu(warpQ + glm::vec2(9.4f, 23.2f), p.seed)
+    ) * (plateSize * 0.045f);
+}
+}  // namespace
+
+glm::ivec2 WorldPosToPlateCell(glm::vec2 worldPos, const WorldGenParams& p) {
+    // Utilise le même warp climatique que evalClimate -> la frontière de plaque CPU
+    // coïncide exactement avec les côtes océaniques du shader (aucune rivière coupée en l'air).
+    const glm::vec2  warped    = WarpClimatePosCpu(worldPos, p);
+    const float      plateSize = PlateSizeMeters(p);
+    const glm::vec2  q         = warped / plateSize;
+    const glm::ivec2 ip(static_cast<int>(std::floor(q.x)), static_cast<int>(std::floor(q.y)));
+    glm::ivec2       bestCell = ip;
+    float            bestD2   = std::numeric_limits<float>::max();
+    for (int dz = -1; dz <= 1; ++dz) {
+        for (int dx = -1; dx <= 1; ++dx) {
+            const glm::ivec2 c    = ip + glm::ivec2(dx, dz);
+            const glm::vec2  seed = PlateSeedWorldPos(c, p);
+            const glm::vec2  diff = warped - seed;
+            const float      d2   = glm::dot(diff, diff);
+            if (d2 < bestD2) {
+                bestD2   = d2;
+                bestCell = c;
+            }
+        }
+    }
+    return bestCell;
+}
+
+namespace {
+glm::vec2 EvalPlateMetricsCpu(glm::vec2 pos, const WorldGenParams& p) {
+    const float     plateSize = PlateSizeMeters(p);
+    const glm::vec2 q         = pos / plateSize;
+    const glm::vec2 ip        = glm::floor(q);
+    float           d1        = 1e9f;
+    float           d2        = 1e9f;
+    for (int dz = -1; dz <= 1; ++dz) {
+        for (int dx = -1; dx <= 1; ++dx) {
+            const glm::vec2 cell = ip + glm::vec2(static_cast<float>(dx), static_cast<float>(dz));
+            const glm::vec2 jit  = Hash22Cpu(cell + glm::vec2(37.1f, 91.7f), p.seed) * 0.34f;
+            const glm::vec2 seed = cell + 0.5f + jit;
+            const float     d    = glm::length(q - seed);
+            if (d < d1) {
+                d2 = d1;
+                d1 = d;
+            } else if (d < d2) {
+                d2 = d;
+            }
+        }
+    }
+    return {0.5f * (d2 - d1) * plateSize, d1 * plateSize};
+}
+}  // namespace
+
 ClimateSample EvalClimateCpu(glm::vec2 worldPos, const WorldGenParams& p) {
     ClimateSample c;
-    const glm::vec2 warpQ = worldPos / (p.continentScale * 0.45f);
+    const float     plateSize  = PlateSizeMeters(p);
+    const glm::vec2 warpQ      = worldPos / (plateSize * 0.28f);
     const glm::vec2 climatePos = worldPos + glm::vec2(
         PerlinCpu(warpQ + glm::vec2(17.1f, 3.7f), p.seed),
         PerlinCpu(warpQ + glm::vec2(9.4f, 23.2f), p.seed)
-    ) * (p.continentScale * 0.06f);
+    ) * (plateSize * 0.045f);
 
-    const float contRaw = PerlinCpu(climatePos / p.continentScale, p.seed) * 0.72f
-                        + PerlinCpu(climatePos / (p.continentScale * 0.42f) + glm::vec2(13.7f, 4.1f), p.seed) * 0.28f;
-    c.continentalness = glm::clamp(contRaw * 1.15f + 0.48f, 0.0f, 1.0f);
+    const glm::vec2 plateM        = EvalPlateMetricsCpu(climatePos, p);
+    const float     edgeNorm      = plateM.x / plateSize;
+    const float     coastDetail   = PerlinCpu(climatePos / (p.continentScale * 0.55f) + glm::vec2(13.7f, 4.1f), p.seed) * 0.028f;
+    const float     plateLandMask = glm::smoothstep(0.025f, 0.13f, edgeNorm + coastDetail);
+
+    const float contRaw   = PerlinCpu(climatePos / p.continentScale, p.seed) * 0.72f
+                          + PerlinCpu(climatePos / (p.continentScale * 0.42f) + glm::vec2(13.7f, 4.1f), p.seed) * 0.28f;
+    const float innerCont = glm::clamp(contRaw * 1.10f + 0.52f, 0.34f, 0.96f);
+    c.continentalness     = glm::mix(0.08f, innerCont, plateLandMask);
+
+    // Océan profond (miroir de OCEAN_EARLY_OUT du shader) : tous les masques terrestres valent 0.
+    if (c.continentalness < kOceanEarlyOut) return c;
 
     const float moistRaw = PerlinCpu(climatePos / p.moistureScale, p.seed) * 0.70f
                          + PerlinCpu(climatePos / (p.moistureScale * 0.48f) + glm::vec2(31.4f, 17.2f), p.seed) * 0.30f;
@@ -162,9 +253,14 @@ ClimateSample EvalClimateCpu(glm::vec2 worldPos, const WorldGenParams& p) {
     return c;
 }
 
-float EvalTerrainHeightCpu(glm::vec2 worldPos, const WorldGenParams& p, ClimateSample* outClimate) {
+float EvalMacroBaseHeightCpu(glm::vec2 worldPos, const WorldGenParams& p, ClimateSample* outClimate) {
     const ClimateSample c = EvalClimateCpu(worldPos, p);
     if (outClimate) *outClimate = c;
+
+    // Océan profond : fond marin seul (landMask == 0), on saute tout le relief terrestre.
+    if (c.continentalness < kOceanEarlyOut) {
+        return p.oceanLevel - glm::mix(90.0f, 4.0f, glm::smoothstep(0.05f, 0.30f, c.continentalness));
+    }
 
     // 1. Socle continental (0..700 m)
     const float coastWidth = glm::mix(0.025f, 0.085f, c.beachAllow);
@@ -191,11 +287,41 @@ float EvalTerrainHeightCpu(glm::vec2 worldPos, const WorldGenParams& p, ClimateS
 
     float hBaseLand = p.oceanLevel + 4.0f + plateauShape * 660.0f - valleyDepth
                     + (1.0f - c.beachAllow) * glm::smoothstep(0.30f, 0.36f, c.continentalness) * 35.0f;
-    hBaseLand = std::max(hBaseLand, p.oceanLevel + 2.0f);
+    const float inlandFloor =
+        p.oceanLevel + 2.0f + glm::smoothstep(0.34f, 0.55f, c.continentalness) * (p.beachMaxHeight + 18.0f);
+    hBaseLand = std::max(hBaseLand, inlandFloor);
 
     float h = glm::mix(hOcean, hBaseLand, landMask);
 
-    // 2. Micro-relief de surface
+    // Base douce des massifs (piémonts + épaulements alpins + base basse fréquence des plateaux)
+    const bool      needWarp  = (c.plateauMask > 0.001f || c.alpineMask > 0.001f);
+    const glm::vec2 warpedPos = needWarp ? WarpCoordsCpu(worldPos, p) : worldPos;
+    if (c.plateauMask > 0.001f) {
+        float       pBlend    = glm::smoothstep(0.0f, 0.90f, c.plateauMask);
+        pBlend                = glm::mix(pBlend, pBlend * pBlend, 0.75f);
+        const float baseShape = glm::clamp(FbmSmoothCpu(warpedPos / (p.mountainScale * 1.50f), 4, p) * 1.35f + 0.5f, 0.0f, 1.0f);
+        const float platAmp   = std::min(p.heightAmplitude * 0.30f, 780.0f);
+        h += (0.40f * baseShape * platAmp) * pBlend;
+    }
+    if (c.alpineMask > 0.001f) {
+        const float safeAmp     = std::min(p.heightAmplitude, p.mountainScale * 0.88f);
+        const float env         = glm::smoothstep(0.0f, 1.0f, c.alpineMask);
+        const float foothill    = glm::clamp(FbmSmoothCpu(warpedPos / (p.mountainScale * 1.40f), 4, p) * 1.25f + 0.5f, 0.0f, 1.0f);
+        const float tier1       = (0.04f + 0.14f * foothill) * safeAmp * glm::smoothstep(0.0f, 0.55f, env);
+        const float platNoise   = glm::clamp(FbmSmoothCpu(warpedPos / (p.mountainScale * 0.90f) + glm::vec2(14.2f, 8.7f), 4, p) * 1.25f + 0.5f, 0.0f, 1.0f);
+        const float tier2Smooth = (0.03f + 0.14f * platNoise) * safeAmp * glm::smoothstep(0.18f, 0.72f, env);
+        h += tier1 + tier2Smooth;
+    }
+    return h;
+}
+
+float EvalTerrainHeightCpu(glm::vec2 worldPos, const WorldGenParams& p, ClimateSample* outClimate) {
+    ClimateSample c;
+    float h = EvalMacroBaseHeightCpu(worldPos, p, &c);
+    if (outClimate) *outClimate = c;
+    if (c.continentalness < kOceanEarlyOut) return h;
+
+    // 2. Micro-relief de surface (dunes & ondulations synchronisées avec world_relief.glsl)
     const float landFactor = glm::smoothstep(0.31f, 0.38f, c.continentalness);
     if (landFactor > 0.001f) {
         float relief = 0.0f;
@@ -203,19 +329,34 @@ float EvalTerrainHeightCpu(glm::vec2 worldPos, const WorldGenParams& p, ClimateS
             const float n = glm::clamp(FbmSmoothCpu(worldPos / (p.mountainScale * 0.60f), 4, p) * 1.35f + 0.5f, 0.0f, 1.0f);
             relief += c.plains * (n * 44.0f);
         }
-        if (c.desert > 0.01f) relief += c.desert * 36.0f;
+        if (c.desert > 0.01f) {
+            const glm::vec2 windDir = glm::normalize(glm::vec2(0.85f, 0.52f));
+            const glm::vec2 perpDir(-windDir.y, windDir.x);
+            const float     warp  = PerlinCpu(worldPos / 300.0f, p.seed) * 80.0f;
+            const float     phase = (glm::dot(worldPos, windDir) + warp) / 65.0f;
+            const float     dunes = std::pow(1.0f - std::abs(std::sin(phase)), 1.5f) * 22.0f;
+            const float     roll  = glm::clamp(
+                PerlinCpu(glm::vec2(glm::dot(worldPos, windDir) / 500.0f, glm::dot(worldPos, perpDir) / 220.0f), p.seed)
+                    * 1.3f + 0.5f,
+                0.0f, 1.0f) * 38.0f;
+            relief += c.desert * (dunes + roll);
+        }
         if (c.forest + c.jungle > 0.01f) {
             const float n = glm::clamp(FbmSmoothCpu(worldPos / (p.mountainScale * 0.48f), 4, p) * 1.45f + 0.5f, 0.0f, 1.0f);
             relief += (c.forest + c.jungle) * (n * 95.0f);
         }
         const float detailMask = landFactor * glm::mix(0.25f, 1.0f, glm::smoothstep(0.32f, 0.42f, c.continentalness))
                                * (1.0f - 0.85f * c.swamp);
-        const float meso = FbmSmoothCpu(worldPos / 360.0f + glm::vec2(12.7f, 3.1f), 3, p)
-                         * glm::mix(18.0f, 32.0f, std::max(c.forest + c.jungle, c.plateauMask));
+        const glm::vec2 dPos = worldPos
+                             + glm::vec2(FbmSmoothCpu(worldPos / 420.0f, 2, p),
+                                         FbmSmoothCpu(worldPos / 420.0f + glm::vec2(9.1f, 4.3f), 2, p)) * 35.0f;
+        const float meso = FbmSmoothCpu(dPos / 360.0f + glm::vec2(12.7f, 3.1f), 2, p)
+                         * glm::mix(14.0f, 24.0f, std::max(c.forest + c.jungle, c.plateauMask));
         h += (relief + meso * detailMask) * landFactor;
     }
 
-    const glm::vec2 warpedPos = landFactor > 0.001f ? WarpCoordsCpu(worldPos, p) : worldPos;
+    const bool      needWarp  = c.plateauMask > 0.001f || c.alpineMask > 0.001f || c.continentalness > 0.38f;
+    const glm::vec2 warpedPos = needWarp ? WarpCoordsCpu(worldPos, p) : worldPos;
 
     // 3. Monts isolés
     const float hillInland = glm::smoothstep(0.38f, 0.50f, c.continentalness) * (1.0f - std::max(c.plateauMask, c.alpineMask));
@@ -230,7 +371,7 @@ float EvalTerrainHeightCpu(glm::vec2 worldPos, const WorldGenParams& p, ClimateS
         }
     }
 
-    // 4. Plateaux en 4 niveaux (sans Voronoi)
+    // 4. Plateaux en 4 niveaux (sans Voronoi ; part déjà incluse dans EvalMacroBaseHeightCpu)
     if (c.plateauMask > 0.001f) {
         float blend     = glm::smoothstep(0.0f, 0.90f, c.plateauMask);
         blend           = glm::mix(blend, blend * blend, 0.75f);
@@ -240,22 +381,22 @@ float EvalTerrainHeightCpu(glm::vec2 worldPos, const WorldGenParams& p, ClimateS
         const float terraced  = SmoothTerrace(tierInput, 0.24f) / 4.0f;
         const float profile   = glm::mix(baseShape, terraced, 0.78f);
         const float platAmp   = std::min(p.heightAmplitude * 0.30f, 780.0f);
-        h += std::max(0.0f, profile * platAmp) * blend;
+        h += std::max(0.0f, (profile - 0.40f * baseShape) * platAmp) * blend;
     }
 
-    // 5. Montagnes alpines multi-niveaux + grandes crêtes
+    // 5. Montagnes alpines : épaulement terrassé (résidu hors socle lisse) + grandes crêtes
     if (c.alpineMask > 0.001f) {
-        const float safeAmp = std::min(p.heightAmplitude, p.mountainScale * 0.88f);
-        const float env     = glm::smoothstep(0.0f, 1.0f, c.alpineMask);
+        const float safeAmp    = std::min(p.heightAmplitude, p.mountainScale * 0.88f);
+        const float env        = glm::smoothstep(0.0f, 1.0f, c.alpineMask);
+        const float tier2Blend = glm::smoothstep(0.18f, 0.72f, env);
 
-        const float foothill = glm::clamp(FbmSmoothCpu(warpedPos / (p.mountainScale * 1.40f), 4, p) * 1.25f + 0.5f, 0.0f, 1.0f);
-        const float tier1    = (0.04f + 0.14f * foothill) * safeAmp * glm::smoothstep(0.0f, 0.55f, env);
-
-        const float platNoise = glm::clamp(FbmSmoothCpu(warpedPos / (p.mountainScale * 0.90f) + glm::vec2(14.2f, 8.7f), 3, p) * 1.25f + 0.5f, 0.0f, 1.0f);
-        const float edgeBreak = FbmSmoothCpu(warpedPos / (p.mountainScale * 0.32f) + glm::vec2(3.1f, 19.4f), 2, p) * 0.14f;
-        const float platPhase = platNoise * 2.0f + edgeBreak;
-        const float tier2     = (0.05f + 0.20f * glm::mix(platNoise, SmoothTerrace(platPhase, 0.34f) / 2.0f, 0.55f))
-                              * safeAmp * glm::smoothstep(0.18f, 0.72f, env);
+        const float platNoise   = glm::clamp(FbmSmoothCpu(warpedPos / (p.mountainScale * 0.90f) + glm::vec2(14.2f, 8.7f), 4, p) * 1.25f + 0.5f, 0.0f, 1.0f);
+        const float edgeBreak   = FbmSmoothCpu(warpedPos / (p.mountainScale * 0.32f) + glm::vec2(3.1f, 19.4f), 3, p) * 0.14f;
+        const float platPhase   = platNoise * 2.0f + edgeBreak;
+        const float tier2       = (0.05f + 0.20f * glm::mix(platNoise, SmoothTerrace(platPhase, 0.34f) / 2.0f, 0.55f))
+                                * safeAmp * tier2Blend;
+        const float tier2Smooth = (0.03f + 0.14f * platNoise) * safeAmp * tier2Blend;
+        const float tier2Detail = std::max(0.0f, tier2 - tier2Smooth);
 
         const float summitCluster = glm::clamp(FbmSmoothCpu(warpedPos / (p.mountainScale * 0.95f) + glm::vec2(41.3f, 27.9f), 3, p) * 1.30f + 0.5f, 0.0f, 1.0f);
         const float tier3Blend    = glm::smoothstep(0.32f, 0.88f, env) * glm::smoothstep(0.20f, 0.72f, summitCluster);
@@ -267,7 +408,7 @@ float EvalTerrainHeightCpu(glm::vec2 worldPos, const WorldGenParams& p, ClimateS
         const float domeBase = glm::clamp(FbmSmoothCpu(warpedPos / (p.mountainScale * 0.78f) + glm::vec2(63.4f, 18.2f), 3, p) * 1.25f + 0.5f, 0.0f, 1.0f);
         const float tier3    = glm::mix(domeBase * 0.55f, ridges, 0.85f) * (safeAmp * 0.66f) * tier3Blend;
 
-        h += std::max(0.0f, tier1 + tier2 + tier3);
+        h += std::max(0.0f, tier2Detail + tier3);
     }
 
     // 6. Cuvette de marais
@@ -293,7 +434,8 @@ glm::vec2 EstimateChunkHeightRange(glm::ivec2 chunkCoord, const WorldGenParams& 
         }
     }
     const float detailMargin = p.heightAmplitude * 0.12f + 40.0f;
-    return {minH - detailMargin - p.riverDepth - 68.0f, maxH + detailMargin};
+    const float minBound     = std::min(minH - detailMargin - p.riverDepth - 220.0f, p.oceanLevel - 10.0f);
+    return {minBound, maxH + detailMargin};
 }
 
 }  // namespace env::world

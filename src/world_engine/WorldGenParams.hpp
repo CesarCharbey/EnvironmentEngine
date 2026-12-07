@@ -28,13 +28,13 @@ struct WorldGenParams {
     // Niveaux d'eau (écrits dans GlobalEnvironmentUBO)
     float oceanLevel = 0.0f;
     float swampLevel = 2.0f;
-    int   seed       = 1337;
+    int   seed       = 1339;
 
     // Échelles macro & relief
     float continentScale  = 4000.0f;
     float mountainScale   = 500.0f;
     float heightAmplitude = 600.0f;
-    int   octaves         = 10;
+    int   octaves         = 4;
     float lacunarity      = 2.05f;
     float gain            = 0.5f;
     float domainWarp      = 260.0f;
@@ -42,19 +42,19 @@ struct WorldGenParams {
     // Hydrologie
     float riverWidthMin       = 4.0f;
     float riverWidthMax       = 42.0f;
-    float riverDepth          = 7.0f;
-    float bankWidth           = 38.0f;
+    float riverDepth          = 4.0f;
+    float bankWidth           = 6.0f;
     float marshSlopeThreshold = 0.04f;
 
     // Climat & seuils d'altitude
     float moistureScale      = 4500.0f;
-    float beachMaxHeight     = 8.0f;
-    float highMountainHeight = 1150.0f;
+    float beachMaxHeight     = 17.0f;
+    float highMountainHeight = 1350.0f;
 
     // Graphe hydrologique macro
-    float macroCellSize   = 768.0f;
-    float minRiverFlow    = 6.0f;
-    float meanderStrength = 60.0f;
+    float macroCellSize   = 320.0f;
+    float minRiverFlow    = 5.0f;
+    float meanderStrength = 45.0f;
 
     // Budget GPU
     int maxChunksPerFrame = 32;

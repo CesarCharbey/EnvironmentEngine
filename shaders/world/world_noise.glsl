@@ -67,46 +67,95 @@ float fbmSmooth(vec2 p, int octs) {
     return sum / max(norm, 1e-4);
 }
 
-// Grandes crêtes alpines (style 5cc2857 avec dérivées analytiques pour l'érosion des flancs).
-// Retourne une valeur normalisée dans [0, 1] et accumule le gradient dans gradAcc.
-float ridgedMultifractal(vec2 p, int octs, float ridgeGain, out vec2 gradAcc) {
-    const mat2 rotStep = mat2(0.7986, -0.6018, 0.6018, 0.7986);
-    mat2  rotAcc = mat2(1.0);
-    float sum    = 0.0;
-    float norm   = 0.0;
-    float amp    = 1.0;
-    float weight = 1.0;
-    gradAcc      = vec2(0.0);
+// Band-limiting : atténue une octave dont la longueur d'onde (m) approche la taille d'un texel.
+// Plein effet dès 3 texels (LOD 0 : 3 m -> aucune différence visible), nul sous 1.5 texel.
+float octaveBandFade(float wavelengthMeters) {
+    float ts = chunkTexelSize();
+    return smoothstep(ts * 1.5, ts * 3.0, wavelengthMeters);
+}
 
+// fBm rotatif band-limité : `wavelength` = longueur d'onde (m) de la 1re octave. Les octaves plus fines que
+// la grille du chunk (LOD 1 / 2) sont coupées sans changer la normalisation -> le relief basse fréquence
+// reste identique d'un LOD à l'autre. Identique à fbmSmooth au LOD 0 pour les longueurs d'onde > 3 m.
+float fbmScaled(vec2 p, int octs, float wavelength) {
+    float sum  = 0.0;
+    float amp  = 0.5;
+    float norm = 0.0;
+    const mat2 rot = mat2(0.7986, -0.6018, 0.6018, 0.7986);
     for (int i = 0; i < octs; ++i) {
-        vec3  pg  = perlinGrad(p);
-        float v   = pg.x;
-        // Pli marqué mais sans singularité C0 (sqrt(v^2 + 0.004)) mis au carré comme 5cc2857
-        float s   = sqrt(v * v + 0.004);
-        float r   = clamp(1.0 - s * 1.08, 0.0, 1.0);
-        float n   = r * r;
-        float dn  = (r > 0.0) ? (-2.16 * r * (v / s)) : 0.0;
-
-        gradAcc += transpose(rotAcc) * (dn * pg.yz);
-        float slopeDamp = 1.0 / (1.0 + 0.08 * dot(gradAcc, gradAcc));
-
-        float signal = n * weight * slopeDamp;
-        weight = clamp(signal * 1.6 + 0.2, 0.25, 1.0);
-
-        sum    += signal * amp;
-        norm   += amp;
-        p       = (rotStep * p) * uLacunarity;
-        rotAcc  = rotStep * rotAcc;
-        amp    *= ridgeGain;
+        float fade = octaveBandFade(wavelength);
+        if (fade > 0.001) sum += perlin(p) * amp * fade;
+        norm       += amp;
+        p           = (rot * p) * uLacunarity;
+        amp        *= uGain;
+        wavelength /= uLacunarity;
     }
     return sum / max(norm, 1e-4);
 }
 
+// Hybride : grandes crêtes Ridged sur les premières octaves -> FBM doux continu sur les hautes octaves.
+float ridgedMultifractal(vec2 p, int octs, float ridgeGain, float baseWavelength, out vec2 gradAcc) {
+    const mat2  rotStep   = mat2(0.7986, -0.6018, 0.6018, 0.7986);
+    const float texelSize = chunkTexelSize();
+
+    mat2  rotAcc     = mat2(1.0);
+    float sum        = 0.0;
+    float norm       = 0.0;
+    float amp        = 1.0;
+    float weight     = 1.0;
+    float wavelength = baseWavelength;
+    gradAcc          = vec2(0.0);
+
+    for (int i = 0; i < octs; ++i) {
+        // Anti-aliasing : évite le bruit plus fin que la grille du chunk
+        float aaFade = (i == 0) ? 1.0 : smoothstep(texelSize * 3.0, texelSize * 12.0, wavelength);
+        if (aaFade <= 0.001) break;
+
+        vec3  pg = perlinGrad(p);
+        float v  = pg.x;
+
+        // Transition progressive : 1.0 = Ridged (octaves 0..1), 0.0 = FBM doux (octaves 4..10)
+        float ridgeMix = 1.0 - smoothstep(1.5, 3.5, float(i));
+
+        // 1. Composante Ridged (exposant doux 1.35 comme ta capture de référence)
+        float s         = sqrt(v * v + 0.015);
+        float r         = clamp(1.0 - s * 1.10, 0.0, 1.0);
+        float ridgeVal  = pow(r, 1.35);
+        float dRidge    = (r > 1e-4) ? (-1.485 * pow(r, 0.35) * (v / s)) : 0.0;
+
+        // 2. Composante FBM douce (détails continus sans pics pointus)
+        float smoothVal = clamp(v * 0.65 + 0.5, 0.0, 1.0);
+        float dSmooth   = 0.65;
+
+        float n  = mix(smoothVal, ridgeVal, ridgeMix);
+        float dn = mix(dSmooth, dRidge, ridgeMix);
+
+        gradAcc += transpose(rotAcc) * (dn * pg.yz) * aaFade;
+        float slopeDamp = 1.0 / (1.0 + 0.10 * dot(gradAcc, gradAcc));
+
+        // Le weight ne concentre que les grandes crêtes, jamais les hautes octaves
+        float effWeight = mix(1.0, weight, ridgeMix);
+        float signal    = n * effWeight * slopeDamp;
+
+        weight = clamp(ridgeVal * 1.45, 0.25, 1.0);
+
+        sum        += signal * aaFade * amp;
+        norm       += amp;
+        p           = (rotStep * p) * uLacunarity;
+        rotAcc      = rotStep * rotAcc;
+        amp        *= (i < 2) ? ridgeGain : (ridgeGain * 0.62);
+        wavelength /= uLacunarity;
+    }
+    return sum / max(norm, 1e-4);
+}
+
+// À appeler UNE seule fois par texel (terrain_fbm.comp) puis à passer aux fonctions de relief.
 vec2 warpCoords(vec2 worldPos) {
     if (uDomainWarp <= 0.001) return worldPos;
+    float safeWarp = min(uDomainWarp, uMountainScale * 0.22);
     vec2 q = worldPos / uMountainScale;
-    vec2 offset = vec2(fbmSmooth(q + vec2(5.2, 1.3), 3), fbmSmooth(q + vec2(1.7, 9.2), 3));
-    return worldPos + offset * uDomainWarp;
+    vec2 offset = vec2(fbmScaled(q + vec2(5.2, 1.3), 3, uMountainScale), fbmScaled(q + vec2(1.7, 9.2), 3, uMountainScale));
+    return worldPos + offset * safeWarp;
 }
 
 float smoothTerrace(float x, float sharpness) {

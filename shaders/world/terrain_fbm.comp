@@ -1,6 +1,7 @@
 #version 460 core
 // shaders/world/terrain_fbm.comp                                       [DEV 1]
 // Point d'entrée compute de génération d'un chunk : assemble climat, relief, hydrologie et normales.
+// La résolution du chunk dépend du LOD (uChunkResolution : 256 / 128 / 64) ; workgroups 16x16.
 #include "common/global_ubo.glsl"
 #include "world/world_params.glsl"
 #include "world/world_noise.glsl"
@@ -15,17 +16,26 @@ layout(binding = IMG_BiomeHydroOut,   rgba16f) writeonly uniform image2D uBiomeH
 
 shared float sH[18][18];
 
+// Hauteur seule (utilisée aussi pour la bordure de 1 texel de sH : ni biome ni humidité calculés ici).
 float evalFinalHeight(vec2 worldPos, out ClimateData outC, out float outRiverSDF) {
-    outC = evalClimate(worldPos);
+    outC          = evalClimate(worldPos);
+    outRiverSDF   = RIVER_SDF_FAR;
 
-    float h = evalContinentalBase(worldPos, outC);
-    h += evalSurfaceDetails(worldPos, outC);
-    h += evalIsolatedHills(worldPos, outC);
-    h += evalPlateauRelief(worldPos, outC.plateauMask);
-    h += evalAlpineRelief(worldPos, outC.alpineMask);
+    // Océan profond : fond marin seul (pas de relief terrestre, de marais ni de rivière)
+    if (outC.continentalness < OCEAN_EARLY_OUT) return evalOceanHeight(worldPos, outC);
 
+    // Domain warp montagneux : évalué une seule fois par texel (uniquement si un relief l'utilise)
+    bool  needWarp   = outC.plateauMask > 0.001 || outC.alpineMask > 0.001 || outC.continentalness > 0.38;
+    vec2  warpedPos  = needWarp ? warpCoords(worldPos) : worldPos;
+
+    float hMacro  = evalContinentalBase(worldPos, outC) + evalMacroMountainBase(warpedPos, outC);
+    float hDetail = evalSurfaceDetails(worldPos, outC)
+                  + evalIsolatedHills(warpedPos, outC)
+                  + evalPlateauRelief(warpedPos, outC.plateauMask)
+                  + evalAlpineRelief(warpedPos, outC.alpineMask);
+
+    float h = applyDrainageValleyAndRiver(worldPos, hMacro, hDetail, outC, outRiverSDF);
     h = applySwampBasin(worldPos, h, outC);
-    h = applyRiverCarving(worldPos, h, outC, outRiverSDF);
     return h;
 }
 
@@ -48,9 +58,9 @@ void main() {
     if (ly == 15u) sH[17][lx + 1] = evalFinalHeight(texelToWorld(texelCoord + ivec2( 0,  1)), dC, dR);
     barrier();
 
-    if (texelCoord.x >= CHUNK_TEX_RESOLUTION || texelCoord.y >= CHUNK_TEX_RESOLUTION) return;
+    if (texelCoord.x >= uChunkResolution || texelCoord.y >= uChunkResolution) return;
 
-    float eps    = CHUNK_SIZE_METERS / float(CHUNK_TEX_RESOLUTION);
+    float eps    = chunkTexelSize();
     float hL     = sH[ly + 1][lx];
     float hR     = sH[ly + 1][lx + 2];
     float hD     = sH[ly][lx + 1];
