@@ -123,6 +123,16 @@ struct LightingShared {
     bool      dataView             = false;  ///< vue de debug « données brutes » : pas d'exposition
     bool      hideMockWhenWorldReady = true; ///< masque le chunk mock (0,0) dès que Dev 1 fournit de vrais chunks
 
+    // --- Ombre macro du relief (TerrainShadowSystem : mosaïque 2D + balayage directionnel) ---
+    bool          terrainShadowEnabled     = true;
+    bool          terrainShadowValid       = false;
+    GLuint        terrainShadowTex         = 0;
+    glm::ivec2    terrainShadowOriginChunk{0};
+    float         terrainShadowExtent      = 0.0f;
+    float         terrainShadowTexelSize   = 8.0f;
+    glm::vec3     terrainShadowLight{0.0f, 1.0f, 0.0f};
+    std::uint64_t terrainShadowFrame       = ~std::uint64_t{0};
+
     // --- Synchronisation éclairage HDR <-> tonemap (index de frame) ---
     /// Dernière frame où la passe de tonemap a tourné (son Render).
     std::uint64_t tonemapFrame = ~std::uint64_t{0};
@@ -169,6 +179,12 @@ inline void BindSurfaceLightingResources(const core::RenderBlackboard& bb) {
     bb.BindTexture(env::bb::WorldFocusHeightNormal, tex::HeightNormal);
     // VXGI : grille publiée ce frame ; son placement est dans UBO_VoxelParams (lié par le producteur).
     bb.BindTexture(env::bb::VoxelGrid,              tex::VoxelGrid);
+    // Ombre macro du relief (TerrainShadowSystem) sur slot Dev 2 libre :
+    const LightingShared& sh = SharedLighting();
+    const GLuint tsTex = (sh.terrainShadowEnabled && sh.terrainShadowValid && sh.terrainShadowTex != 0)
+                           ? sh.terrainShadowTex
+                           : bb.FallbackTexture(bb::Fallback::Black).id;
+    glBindTextureUnit(tex::TerrainMaterialArray, tsTex);
 }
 
 /// Miroir std140 de SurfaceLightingBlock (shaders/render/surface_lighting.glsl), UBO_PostParams.
@@ -183,15 +199,22 @@ struct alignas(16) SurfaceLightingUbo {
     glm::vec4  cloudShadow1{0.0f};   ///< xyz=cloudShadowLight, w=0
     glm::vec4  lightning0{0.0f};     ///< xyz=startPos + shift, w=intensity
     glm::vec4  lightning1{0.0f};     ///< xyz=endPos + shift,   w=hasBolt ? 1.0f : 0.0f
+    glm::vec4  terrainShadow0{0.0f}; ///< xy=originRel, z=extent, w=texelSize
+    glm::vec4  terrainShadow1{0.0f}; ///< xyz=lightDir, w=valid ? 1.0f : 0.0f
 };
-static_assert(sizeof(SurfaceLightingUbo) == 10 * 16, "SurfaceLightingUbo: layout std140");
+static_assert(sizeof(SurfaceLightingUbo) == 12 * 16, "SurfaceLightingUbo: layout std140");
 
 /// Construit l'UBO d'éclairage de surface pour la frame courante.
 inline SurfaceLightingUbo BuildSurfaceLightingUbo(glm::ivec2 renderOriginChunk) {
     const LightingShared& s      = SharedLighting();
     const glm::vec2       shift  = glm::vec2(s.cloudShadowOriginChunk - renderOriginChunk) * kChunkSizeMeters;
     const glm::vec2       lShift = glm::vec2(s.lightning.originChunk - renderOriginChunk) * kChunkSizeMeters;
-    SurfaceLightingUbo    u;
+    const glm::vec2       tsOriginRel =
+        glm::vec2(s.terrainShadowOriginChunk - renderOriginChunk) * kChunkSizeMeters;
+    const bool tsValid = s.terrainShadowEnabled && s.terrainShadowValid && s.terrainShadowTex != 0 &&
+                         s.terrainShadowExtent > 0.0f;
+
+    SurfaceLightingUbo u;
     u.flags0 = {s.gbufferAvailable ? 1 : 0, s.iblAvailable ? 1 : 0, s.cloudShadowAvailable ? 1 : 0,
                 s.specularOcclusion ? 1 : 0};
     u.flags1 = {s.voxelAvailable ? 1 : 0, s.voxelShadows ? 1 : 0, s.voxelGI ? 1 : 0, s.terrainShadows ? 1 : 0};
@@ -206,6 +229,8 @@ inline SurfaceLightingUbo BuildSurfaceLightingUbo(glm::ivec2 renderOriginChunk) 
                                    s.lightning.intensity);
     u.lightning1       = glm::vec4(s.lightning.endPosRel + glm::vec3(lShift.x, 0.0f, lShift.y),
                                    s.lightning.hasBolt ? 1.0f : 0.0f);
+    u.terrainShadow0   = glm::vec4(tsOriginRel, s.terrainShadowExtent, s.terrainShadowTexelSize);
+    u.terrainShadow1   = glm::vec4(s.terrainShadowLight, tsValid ? 1.0f : 0.0f);
     return u;
 }
 

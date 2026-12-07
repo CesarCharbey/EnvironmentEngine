@@ -15,8 +15,9 @@ layout(binding = TEX_GBufferDepth)      uniform sampler2D   uGDepth;     // DEPT
 layout(binding = TEX_IblIrradiance)     uniform samplerCube uIblIrradiance;   // convention : radiance diffuse (E / π)
 layout(binding = TEX_IblPrefiltered)    uniform samplerCube uIblPrefiltered;  // mip = rugosité perceptuelle
 layout(binding = TEX_IblBrdfLut)        uniform sampler2D   uIblBrdfLut;      // (NoV, rugosité) -> (scale, bias)
-layout(binding = TEX_CloudShadow)       uniform sampler2D   uCloudShadow;     // transmittance des nuages
-layout(binding = TEX_HeightNormal)      uniform sampler2D   uFocusHeight;     // world.focus.heightNormal (R = hauteur)
+layout(binding = TEX_CloudShadow)          uniform sampler2D   uCloudShadow;     // transmittance des nuages
+layout(binding = TEX_HeightNormal)         uniform sampler2D   uFocusHeight;     // world.focus.heightNormal (R = hauteur)
+layout(binding = TEX_TerrainMaterialArray) uniform sampler2D   uTerrainShadowMap; // ombre macro relief (R=shadowY, G=occDist)
 
 layout(std140, binding = UBO_PostParams) uniform SurfaceLightingBlock {
     ivec4 flags0;
@@ -29,6 +30,8 @@ layout(std140, binding = UBO_PostParams) uniform SurfaceLightingBlock {
     vec4  cloudShadow1;
     vec4  lightning0;
     vec4  lightning1;
+    vec4  terrainShadow0;
+    vec4  terrainShadow1;
 } uLight;
 
 #define uGBufferAvailable     (uLight.flags0.x != 0)
@@ -59,6 +62,11 @@ layout(std140, binding = UBO_PostParams) uniform SurfaceLightingBlock {
 #define uSurfLightningIntensity (uLight.lightning0.w)
 #define uSurfLightningEnd       (uLight.lightning1.xyz)
 #define uSurfLightningHasBolt   (uLight.lightning1.w > 0.5)
+#define uTerrainShadowOrigin    (uLight.terrainShadow0.xy)
+#define uTerrainShadowExtent    (uLight.terrainShadow0.z)
+#define uTerrainShadowTexel     (uLight.terrainShadow0.w)
+#define uTerrainShadowLight     (uLight.terrainShadow1.xyz)
+#define uTerrainShadowAvailable (uLight.terrainShadow1.w > 0.5)
 
 const float kHalfMax = 65000.0;  // borne du RGBA16F de scene.color
 
@@ -273,112 +281,38 @@ float ComputeTerrainAndContactShadow(vec3 worldPos, vec3 normal, vec3 lightDir, 
     return s;
 }
 
-float ClipScreenRayToBox(vec2 uv0, vec2 dUv) {
-    float uMax = 1.0;
-    if (abs(dUv.x) > 1e-6) {
-        float tx = (dUv.x > 0.0 ? (1.0 - uv0.x) : -uv0.x) / dUv.x;
-        uMax = min(uMax, tx);
-    }
-    if (abs(dUv.y) > 1e-6) {
-        float ty = (dUv.y > 0.0 ? (1.0 - uv0.y) : -uv0.y) / dUv.y;
-        uMax = min(uMax, ty);
-    }
-    return max(uMax, 0.0);
-}
+// Ombre macro du relief en espace monde (TerrainShadowSystem) :
+// R = altitude d'ombre amont, G = distance horizontale à la crête occultante.
+// Filtrage bilinéaire sur la visibilité (4 texelFetch) + pénombre angulaire physique.
+float TerrainMacroShadow(vec3 P, vec3 L, float selfBias) {
+    if (!uTerrainShadowAvailable || !uTerrainShadows || L.y <= -0.02) return 1.0;
+    if (dot(L, uTerrainShadowLight) < 0.99) return 1.0;
+    vec2 uv = (P.xz - uTerrainShadowOrigin) / uTerrainShadowExtent;
+    if (any(lessThanEqual(uv, vec2(0.0))) || any(greaterThanEqual(uv, vec2(1.0)))) return 1.0;
 
-// Ombre longue portée des montagnes par marche EN ESPACE ÉCRAN le long de uv0 -> uvSun :
-// identité perspective exacte zRay(u) = z0 / (1 - u). Pas denses en pixels -> ne saute jamais
-// une crête étroite, zéro cascade d'ombres fantômes, zéro auto-ombrage sur sol/océan plat.
-float ScreenSpaceMountainShadow(vec3 P, vec3 L, float noise, int kSteps) {
-    if (!uGBufferAvailable || L.y <= -0.02 || L.y >= 0.50) return 1.0;
-    vec4 c0   = uEnv.viewProj * vec4(P, 1.0);
-    vec4 cInf = uEnv.viewProj * vec4(L, 0.0);
-    if (c0.w <= 0.1 || cInf.w <= 0.05) return 1.0;
+    ivec2 sz    = textureSize(uTerrainShadowMap, 0);
+    vec2  coord = uv * vec2(sz) - 0.5;
+    ivec2 i0    = clamp(ivec2(floor(coord)), ivec2(0), sz - ivec2(1));
+    ivec2 i1    = min(i0 + ivec2(1), sz - ivec2(1));
+    vec2  f     = clamp(coord - vec2(i0), 0.0, 1.0);
 
-    vec2  uv0   = c0.xy / c0.w * 0.5 + 0.5;
-    vec2  uvInf = cInf.xy / cInf.w * 0.5 + 0.5;
-    vec2  dUv   = uvInf - uv0;
-    float uMax  = min(ClipScreenRayToBox(uv0, dUv), 0.999);
-    float lenUv = length(dUv * uMax);
-    if (lenUv < 0.004) return 1.0;
+    vec2 s00 = texelFetch(uTerrainShadowMap, ivec2(i0.x, i0.y), 0).rg;
+    vec2 s10 = texelFetch(uTerrainShadowMap, ivec2(i1.x, i0.y), 0).rg;
+    vec2 s01 = texelFetch(uTerrainShadowMap, ivec2(i0.x, i1.y), 0).rg;
+    vec2 s11 = texelFetch(uTerrainShadowMap, ivec2(i1.x, i1.y), 0).rg;
 
-    float elevFade = 1.0 - smoothstep(0.32, 0.50, L.y);
-    float z0       = c0.w;
-    float minOccZ  = z0 + max(4.0, 0.006 * z0);
-    float uMin     = min(max(0.004 / max(length(dUv), 1e-4), 0.003), uMax * 0.5);
-    float occ      = 0.0;
+    float tanPen = max(uShadowPenumbra, 0.012);
+    float minPen = max(uTerrainShadowTexel * 0.45, 2.0);
+    float py     = P.y + selfBias;
 
-    for (int i = 0; i < kSteps; ++i) {
-        float f  = (float(i) + 0.35 + 0.30 * noise) / float(kSteps);
-        float u  = uMin + (uMax - uMin) * mix(f, f * f, 0.40);
-        vec2  uv = uv0 + dUv * u;
-        float d  = textureLod(uGDepth, uv, 0.0).r;
-        if (envIsSky(d)) continue;
-        float zScene = envLinearDepth(d);
-        if (zScene <= minOccZ) continue;
-        float zRay   = z0 / max(1.0 - u, 1e-4);
-        float bias   = max(4.0, 0.008 * zScene);
-        float behind = zRay - zScene;
-        if (behind > bias && behind < max(1500.0, 2.5 * zScene)) {
-            float edgeW = smoothstep(0.0, 0.04, min(uv.x, min(1.0 - uv.x, uv.y)));
-            float soft  = smoothstep(bias, bias + max(20.0, 0.035 * zScene), behind);
-            occ = max(occ, edgeW * soft);
-            if (occ >= 0.99) break;
-        }
-    }
-    return 1.0 - occ * elevFade;
-}
+    float v00 = s00.x < -1500.0 ? 1.0 : smoothstep(s00.x - max(minPen, s00.y * tanPen), s00.x + max(minPen, s00.y * tanPen), py);
+    float v10 = s10.x < -1500.0 ? 1.0 : smoothstep(s10.x - max(minPen, s10.y * tanPen), s10.x + max(minPen, s10.y * tanPen), py);
+    float v01 = s01.x < -1500.0 ? 1.0 : smoothstep(s01.x - max(minPen, s01.y * tanPen), s01.x + max(minPen, s01.y * tanPen), py);
+    float v11 = s11.x < -1500.0 ? 1.0 : smoothstep(s11.x - max(minPen, s11.y * tanPen), s11.x + max(minPen, s11.y * tanPen), py);
 
-// Marche UNE seule fois en espace écran (uv0 -> uvSun) et calcule l'intervalle continu
-// [zShadMin, zShadMax] (en profondeur linéaire) ombré le long du rayon caméra :
-// supprime totalement les cascades de silhouettes fantômes (4/8 pas) dans le brouillard et god rays.
-float ScreenSpaceMountainShadowInterval(vec2 uv0, float zEnd, vec3 L, float noise,
-                                        out float zShadMin, out float zShadMax) {
-    zShadMin = 1.0e30;
-    zShadMax = -1.0;
-    if (!uGBufferAvailable || L.y <= -0.02 || L.y >= 0.50 || zEnd <= 150.0) return 0.0;
-    vec4 cInf = uEnv.viewProj * vec4(L, 0.0);
-    if (cInf.w <= 0.05) return 0.0;
-
-    vec2  uvInf = cInf.xy / cInf.w * 0.5 + 0.5;
-    vec2  dUv   = uvInf - uv0;
-    float uMax  = min(ClipScreenRayToBox(uv0, dUv), 0.999);
-    float elevFade = 1.0 - smoothstep(0.32, 0.50, L.y);
-    if (length(dUv * uMax) < 0.004) {
-        // Rayon quasi colinéaire à L : si le pixel cible est une montagne (> 150 m),
-        // toute la ligne de vue [0, zEnd] devant lui est directement dans son ombre.
-        zShadMin = 0.0;
-        zShadMax = zEnd;
-        float edgeW = smoothstep(0.0, 0.04, min(uv0.x, min(1.0 - uv0.x, uv0.y)));
-        return edgeW * elevFade;
-    }
-
-    float uMin     = min(0.002, uMax * 0.25);
-    const int kSteps = 24;
-    float maxOcc = 0.0;
-
-    for (int i = 0; i < kSteps; ++i) {
-        float f  = (float(i) + 0.35 + 0.30 * noise) / float(kSteps);
-        float u  = uMin + (uMax - uMin) * mix(f, f * f, 0.40);
-        vec2  uv = uv0 + dUv * u;
-        float d  = textureLod(uGDepth, uv, 0.0).r;
-        if (envIsSky(d)) continue;
-        float zScene = envLinearDepth(d);
-        if (zScene < 150.0) continue;  // premier plan proche : déjà géré par VXGI
-        float bias   = max(8.0, 0.012 * zScene);
-        float zEnter = zScene * (1.0 - u) + bias * (1.0 - u);
-        if (zEnter >= zEnd) continue;
-        float zExit  = min(zScene, (zScene + max(450.0, 0.65 * zScene)) * (1.0 - u));
-        float edgeW  = smoothstep(0.0, 0.04, min(uv.x, min(1.0 - uv.x, uv.y)));
-        float depthW = smoothstep(zEnter, zEnter + max(25.0, 0.03 * zScene), zEnd);
-        float wOcc   = edgeW * depthW;
-        if (wOcc > 0.01) {
-            zShadMin = min(zShadMin, zEnter);
-            zShadMax = max(zShadMax, zExit);
-            maxOcc   = max(maxOcc, wOcc);
-        }
-    }
-    return maxOcc * elevFade;
+    float vis      = mix(mix(v00, v10, f.x), mix(v01, v11, f.x), f.y);
+    float edgeFade = smoothstep(0.0, 0.03, min(min(uv.x, 1.0 - uv.x), min(uv.y, 1.0 - uv.y)));
+    return mix(1.0, vis, edgeFade);
 }
 
 // =============================================================================
@@ -533,54 +467,35 @@ float FogOpticalDepth(float t, float dirY) {
 
 // Ombre VOLUMÉTRIQUE du brouillard : visibilité moyenne de l'astre L le long du rayon caméra -> point
 // visé, chaque tronçon pondéré par ce qu'il apporte à la diffusion (T(début) - T(fin)). Combine la
-// grille VXGI (~1 km) et l'intervalle continu ScreenSpaceMountainShadowInterval (zéro cascade).
-const int kFogShadowSamples = 4;
+// grille VXGI (~1 km) et la carte d'ombre macro du relief (TerrainShadowSystem).
+const int kFogShadowSamples = 6;
 float FogLightVisibility(vec3 rayDir, float startDist, float dist, vec3 L, float noise) {
     if (!uFogShadows || dist <= startDist + 1e-3) return 1.0;
     bool hasVox = uVoxelAvailable && uVoxel.uGridExtent.w > 0.5;
-    if (!hasVox && !uGBufferAvailable) return 1.0;
+    if (!hasVox && !uTerrainShadowAvailable) return 1.0;
     vec3  cam   = envCameraPosition();
     float voxel = VoxelSize();
     float Tprev = startDist > 0.0 ? exp(-max(FogOpticalDepth(startDist, rayDir.y), 0.0)) : 1.0;
     float acc   = 0.0, wsum = 0.0;
-    if (hasVox) {
-        for (int i = 0; i < kFogShadowSamples; ++i) {
-            float t1 = mix(startDist, dist, float(i + 1) / float(kFogShadowSamples));
-            float tm = mix(startDist, dist, (float(i) + 0.5) / float(kFogShadowSamples));
-            float T1 = exp(-max(FogOpticalDepth(t1, rayDir.y), 0.0));
-            float w  = Tprev - T1;
-            Tprev    = T1;
-            if (w <= 0.0) continue;
-            vec3 p = cam + rayDir * tm;
-            acc  += w * VoxelConeVisibility(uVoxel.uGridMin.xyz, p, L, 0.12, 0.5 * voxel, 1500.0, 14, 1.0);
-            wsum += w;
+    for (int i = 0; i < kFogShadowSamples; ++i) {
+        float t1 = mix(startDist, dist, float(i + 1) / float(kFogShadowSamples));
+        float tm = mix(startDist, dist, (float(i) + 0.25 + 0.5 * noise) / float(kFogShadowSamples));
+        float T1 = exp(-max(FogOpticalDepth(t1, rayDir.y), 0.0));
+        float w  = Tprev - T1;
+        Tprev    = T1;
+        if (w <= 0.0) continue;
+        vec3  p = cam + rayDir * tm;
+        float v = 1.0;
+        if (hasVox && VoxelUvwInside(VoxelUvw(p, uVoxel.uGridMin.xyz))) {
+            v = min(v, VoxelConeVisibility(uVoxel.uGridMin.xyz, p, L, 0.12, 0.5 * voxel, 1500.0, 14, 1.0));
         }
-    }
-    float voxVis = wsum > 0.0 ? acc / wsum : 1.0;
-
-    float mtnVis = 1.0;
-    if (uGBufferAvailable) {
-        vec4 cEnd = uEnv.viewProj * vec4(cam + rayDir * dist, 1.0);
-        if (cEnd.w > 150.0) {
-            vec2  uv0    = cEnd.xy / cEnd.w * 0.5 + 0.5;
-            float cosCam = max(cEnd.w / max(dist, 1e-3), 1e-3);
-            float zShadMin, zShadMax;
-            float occ = ScreenSpaceMountainShadowInterval(uv0, cEnd.w, L, noise, zShadMin, zShadMax);
-            if (occ > 0.001 && zShadMax > zShadMin) {
-                float t0 = clamp(zShadMin / cosCam, startDist, dist);
-                float t1 = clamp(zShadMax / cosCam, startDist, dist);
-                if (t1 > t0) {
-                    float T0   = exp(-max(FogOpticalDepth(startDist, rayDir.y), 0.0));
-                    float Tend = exp(-max(FogOpticalDepth(dist, rayDir.y), 0.0));
-                    float Ts0  = exp(-max(FogOpticalDepth(t0, rayDir.y), 0.0));
-                    float Ts1  = exp(-max(FogOpticalDepth(t1, rayDir.y), 0.0));
-                    float frac = clamp((Ts0 - Ts1) / max(T0 - Tend, 1e-6), 0.0, 1.0);
-                    mtnVis     = 1.0 - occ * frac;
-                }
-            }
+        if (uTerrainShadowAvailable) {
+            v = min(v, TerrainMacroShadow(p, L, 0.0));
         }
+        acc  += w * v;
+        wsum += w;
     }
-    return min(voxVis, mtnVis);
+    return wsum > 0.0 ? acc / wsum : 1.0;
 }
 
 // Brouillard de hauteur : densité σ(y) = σ0 exp(-k y), intégrée analytiquement le long du rayon.

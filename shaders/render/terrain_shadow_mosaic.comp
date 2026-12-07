@@ -1,0 +1,31 @@
+#version 460 core
+//  shaders/render/terrain_shadow_mosaic.comp                           [DEV 2]
+//  Assemble les cartes d'altitude (heightNormalTex) des chunks résidents dans une mosaïque 2D globale
+//  (GL_R32F) pour permettre le calcul d'ombres macro sur toute l'emprise chargée.
+layout(local_size_x = 8, local_size_y = 8, local_size_z = 1) in;
+
+layout(binding = TEX_HeightNormal) uniform sampler2D uChunkHeight;
+layout(r32f, binding = IMG_AtmoLutOut) writeonly uniform image2D uHeightMosaicOut;
+
+uniform ivec2 uDstOffset;
+uniform int   uTexelsPerChunk;
+uniform int   uMosaicSize;
+
+void main() {
+    ivec2 lid = ivec2(gl_GlobalInvocationID.xy);
+    if (any(greaterThanEqual(lid, ivec2(uTexelsPerChunk)))) return;
+
+    ivec2 dst = uDstOffset + lid;
+    if (any(lessThan(dst, ivec2(0))) || any(greaterThanEqual(dst, ivec2(uMosaicSize)))) return;
+
+    vec2  baseUv = (vec2(lid) + 0.5) / float(uTexelsPerChunk);
+    float q      = 0.25 / float(uTexelsPerChunk);
+    float h00    = textureLod(uChunkHeight, baseUv + vec2(-q, -q), 0.0).r;
+    float h10    = textureLod(uChunkHeight, baseUv + vec2( q, -q), 0.0).r;
+    float h01    = textureLod(uChunkHeight, baseUv + vec2(-q,  q), 0.0).r;
+    float h11    = textureLod(uChunkHeight, baseUv + vec2( q,  q), 0.0).r;
+    float hAvg   = 0.25 * (h00 + h10 + h01 + h11);
+    float hMax   = max(max(h00, h10), max(h01, h11));
+    float h      = mix(hAvg, hMax, 0.25);
+    imageStore(uHeightMosaicOut, dst, vec4(h, 0.0, 0.0, 0.0));
+}

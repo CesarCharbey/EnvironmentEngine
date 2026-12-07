@@ -79,6 +79,9 @@ public:
         // précédente ; sinon (système désactivé) repli : exposition provisoire + ACES directement ici.
         const std::uint64_t frame = ctx.time.frameIndex;
         writeHdr_ = sh.tonemapFrame != ~std::uint64_t{0} && sh.tonemapFrame + 1 >= frame;
+        if (sh.terrainShadowFrame == ~std::uint64_t{0} || sh.terrainShadowFrame + 1 < frame) {
+            sh.terrainShadowValid = false;
+        }
 
         // Ombres du relief : la carte world.focus.heightNormal ne dit pas QUEL chunk elle couvre.
         // On retrouve l'entité chunk qui porte la même texture pour connaître son origine exacte
@@ -156,6 +159,7 @@ public:
         StatusLine("IBL", sh.iblAvailable, "repli sur la sky-view");
         StatusLine("Ombre des nuages", sh.cloudShadowAvailable, "pas d'ombre");
         StatusLine("Chunk focus (ombres du relief)", sh.focusAvailable, "pas d'ombre du relief");
+        StatusLine("Ombre macro du relief", sh.terrainShadowValid && sh.terrainShadowEnabled, "pas d'ombre lointaine");
         StatusLine("Grille VXGI (voxel.grid)", sh.voxelAvailable, "ni ombre lointaine ni GI");
         StatusLine("Tonemap (scene.display)", writeHdr_, "exposition + ACES provisoires ici, eau desactivee");
 

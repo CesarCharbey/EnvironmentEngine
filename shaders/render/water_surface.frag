@@ -241,12 +241,12 @@ void main() {
     if (sunDir.y > -0.01) {
         sunShadow = HeightfieldShadow(P + up * 0.15, sunDir, noise);
         if (sunShadow > 0.0) sunShadow = min(sunShadow, WaterVoxelShadow(P, sunDir, noise));
-        if (sunShadow > 0.0) sunShadow = min(sunShadow, ScreenSpaceMountainShadow(P + up * 0.15, sunDir, noise, 22));
+        if (sunShadow > 0.0) sunShadow = min(sunShadow, TerrainMacroShadow(P + up * 0.5, sunDir, 1.0));
     }
     if (moonDir.y > -0.01 && sunDir.y < 0.05) {
         moonShadow = HeightfieldShadow(P + up * 0.15, moonDir, noise);
         if (moonShadow > 0.0) moonShadow = min(moonShadow, WaterVoxelShadow(P, moonDir, noise));
-        if (moonShadow > 0.0) moonShadow = min(moonShadow, ScreenSpaceMountainShadow(P + up * 0.15, moonDir, noise, 22));
+        if (moonShadow > 0.0) moonShadow = min(moonShadow, TerrainMacroShadow(P + up * 0.5, moonDir, 1.0));
     }
     vec3 sunE  = SunIlluminanceTOA()  * LightTransmittance(P.y, sunDir, SunAngularRadius())
                * CloudShadow(P, sunDir) * uSunScale;

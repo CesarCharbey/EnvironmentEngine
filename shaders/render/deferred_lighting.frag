@@ -224,14 +224,14 @@ void main() {
         if (sunLit && (sunCloud > 0.001 || uDebugView == 9)) {
             sunShadow = ComputeTerrainAndContactShadow(P, s.N, sunDir, vUv);
             if (sunShadow > 0.001) sunShadow = min(sunShadow, VoxelShadow(P, s.N, sunDir, shadowNoise));
-            if (sunShadow > 0.001) sunShadow = min(sunShadow, ScreenSpaceMountainShadow(P, sunDir, shadowNoise, 20));
+            if (sunShadow > 0.001) sunShadow = min(sunShadow, TerrainMacroShadow(P + s.N * 1.5, sunDir, uTerrainShadowTexel * 0.45));
         }
         float moonShadow = 0.0;
         bool  moonRelevant = moonLit && (sunDir.y < 0.05 || uDebugView == 9) && (moonCloud > 0.001 || uDebugView == 9);
         if (moonRelevant) {
             moonShadow = ComputeTerrainAndContactShadow(P, s.N, moonDir, vUv);
             if (moonShadow > 0.001) moonShadow = min(moonShadow, VoxelShadow(P, s.N, moonDir, shadowNoise));
-            if (moonShadow > 0.001) moonShadow = min(moonShadow, ScreenSpaceMountainShadow(P, moonDir, shadowNoise, 20));
+            if (moonShadow > 0.001) moonShadow = min(moonShadow, TerrainMacroShadow(P + s.N * 1.5, moonDir, uTerrainShadowTexel * 0.45));
         }
         vec3 sunE  = SunIlluminanceTOA()  * LightTransmittance(P.y, sunDir, SunAngularRadius())
                    * sunCloud * sunShadow * uSunScale;
