@@ -69,6 +69,16 @@ public:
         if (sh.ssgiPrevLitFrame == ~std::uint64_t{0} || sh.ssgiPrevLitFrame + 1 < frame) {
             sh.ssgiPrevLitValid = false;
         }
+        const glm::vec3 sunNow(ctx.environment.sunDirIlluminance);
+        const glm::vec3 moonNow(ctx.environment.moonDirPhase);
+        if (hasLastLight_ &&
+            (glm::length(sunNow - lastSunDir_) > 0.045f || glm::length(moonNow - lastMoonDir_) > 0.045f)) {
+            historyValid_       = false;
+            sh.ssgiPrevLitValid = false;
+        }
+        lastSunDir_   = sunNow;
+        lastMoonDir_  = moonNow;
+        hasLastLight_ = true;
     }
 
     void Render(EngineContext& ctx) override {
@@ -288,6 +298,9 @@ private:
     int  histIndex_    = 0;
     bool historyValid_ = false;
     bool gbufferReady_ = false;
+    glm::vec3 lastSunDir_{0.0f, 1.0f, 0.0f};
+    glm::vec3 lastMoonDir_{0.0f, -1.0f, 0.0f};
+    bool hasLastLight_ = false;
 
     float radius_        = 10.0f;
     float thickness_     = 0.45f;

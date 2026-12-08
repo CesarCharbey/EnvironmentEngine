@@ -263,6 +263,10 @@ public:
         const bool            csAvail   = sh.cloudShadowValid && bb.IsPublished(env::bb::CloudShadowMap);
 
         const float sunTol = (sunNow.y < 0.15f) ? 0.0015f : 0.004f;
+        if (prevValid_ && (glm::length(sunNow - lastSunDir_) > 0.045f || glm::length(moonNow - lastMoonDir_) > 0.045f)) {
+            prevValid_     = false;
+            finePrevValid_ = false;
+        }
         const bool  dirty  = !cacheEnabled_ || !prevValid_ || forceRebuild_ ||
                             currentAbs_ != prevAbs_ || (fineEnabled_ && fineCurrentAbs_ != finePrevAbs_) ||
                             fineEnabled_ != lastFineEnabled_ ||

@@ -22,6 +22,7 @@ uniform float uHighPercentile;
 uniform float uExposureCompensation;
 uniform float uNightAdaptation;
 uniform float uLightningIntensity;
+uniform float uSunScale;
 uniform bool  uReset;
 
 const float kMinLogLum   = -10.0;
@@ -71,21 +72,38 @@ void main() {
         }
     }
 
+    // Plancher physique diurne : évite que l'exposition ne s'ouvre trop quand la caméra ne regarde
+    // que le terrain ombragé en plein jour (disparaît naturellement la nuit, modulé sous couverture dense).
+    float sunY     = max(uEnv.sunDirIlluminance.y, 0.0);
+    float floorLum = 0.15 * uEnv.sunDirIlluminance.w * max(uSunScale, 0.0) * sunY
+                   * (1.0 - 0.75 * clamp(uEnv.weatherExtra.x, 0.0, 1.0)) / 3.14159265;
+    targetLum = max(targetLum, floorLum);
+
     float adapted = targetLum;
     if (uExposureHist.initialized == 0u || uReset) {
         uExposureHist.initialized = 1u;
     } else {
-        float prev  = max(uExposureHist.adaptedLum, 1e-8);
-        float speed = targetLum > prev ? uSpeedUp : uSpeedDown;
-        if (uLightningIntensity > 0.1 && targetLum > prev) {
+        float prevLog   = log2(max(uExposureHist.adaptedLum, 1e-8));
+        float targetLog = log2(max(targetLum, 1e-8));
+        float speed     = targetLog > prevLog ? uSpeedUp : uSpeedDown;
+        if (uLightningIntensity > 0.1 && targetLog > prevLog) {
             speed *= 0.15;  // évite le pompage d'exposition sur un éclair bref
         }
-        float tau = 1.0 - exp(-clamp(uDt, 0.0, 0.25) * max(speed, 0.01));
-        adapted   = mix(prev, targetLum, tau);
+        float bigJump = smoothstep(3.0, 8.0, abs(targetLog - prevLog));
+        speed         = mix(speed, 12.0, bigJump);
+        float tau     = 1.0 - exp(-clamp(uDt, 0.0, 0.25) * max(speed, 0.01));
+        adapted       = exp2(mix(prevLog, targetLog, tau));
     }
 
-    float ev100 = log2(max(adapted, 1e-8) * 100.0 / 12.5);
-    if (ev100 < 0.0) ev100 *= uNightAdaptation;
+    float rawEv = log2(max(adapted, 1e-8) * 100.0 / 12.5);
+    float ev100 = rawEv;
+    if (rawEv < 0.0) {
+        float uncomp  = (-rawEv) * (1.0 - uNightAdaptation);
+        float maxGap  = mix(12.0, 3.65, smoothstep(0.0, 0.15, uNightAdaptation));
+        float ratio   = uncomp / maxGap;
+        float softGap = uncomp / pow(1.0 + ratio * ratio * ratio, 1.0 / 3.0);
+        ev100         = rawEv + softGap;
+    }
     ev100 = clamp(ev100, -10.0, 16.0) - uExposureCompensation;
 
     uExposureHist.adaptedLum      = adapted;

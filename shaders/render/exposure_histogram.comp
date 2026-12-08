@@ -44,11 +44,10 @@ void main() {
             rgb     = rgb * cl.a + cl.rgb;
         }
 
-        // Pondération paysage : centre et moitié basse plus forts que les bords/sommet du ciel.
+        // Pondération douce : léger accent au centre sans sur-pondérer les ombres du bas de l'image.
         uint weight = 1u;
-        vec2 distC  = abs(uv - vec2(0.5, 0.42));
+        vec2 distC  = abs(uv - vec2(0.5, 0.45));
         if (distC.x < 0.35 && distC.y < 0.35) weight = 2u;
-        if (distC.x < 0.22 && uv.y > 0.12 && uv.y < 0.65) weight = 3u;
 
         float lum = Luminance(max(rgb, vec3(0.0)));
         uint  bin = 0u;

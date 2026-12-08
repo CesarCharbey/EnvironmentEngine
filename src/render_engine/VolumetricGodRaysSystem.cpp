@@ -448,6 +448,9 @@ public:
         if (jump) {
             historyValid_        = false;
             godRaysHistoryValid_ = false;
+            if (hasPrevFrame_ && glm::dot(lightNow, prevLight_) < std::cos(glm::radians(2.0f))) {
+                resetExposureHist_ = true;
+            }
         }
         prevViewProj_     = hasPrevFrame_ ? lastViewProj_ : ctx.environment.viewProj;
         prevOriginChunk_  = hasPrevFrame_ ? lastOriginChunk_ : ctx.renderOriginChunk;
@@ -1003,6 +1006,7 @@ private:
         ap.Set("uExposureCompensation",  sh.exposureCompensationEv);
         ap.Set("uNightAdaptation",       sh.nightAdaptation);
         ap.Set("uLightningIntensity",    lightningIntensity_);
+        ap.Set("uSunScale",              sh.sunScale);
         ap.Set("uReset",                 resetExposureHist_);
         ap.Use();
         glDispatchCompute(1u, 1u, 1u);
@@ -1354,10 +1358,10 @@ private:
     bool  autoExposure_      = true;
     bool  histogramExposure_ = true;
     bool  resetExposureHist_ = true;
-    float adaptSpeedUp_      = 3.0f;
-    float adaptSpeedDown_    = 1.2f;
-    float histLowPct_        = 0.15f;
-    float histHighPct_       = 0.92f;
+    float adaptSpeedUp_      = 4.0f;
+    float adaptSpeedDown_    = 2.5f;
+    float histLowPct_        = 0.40f;
+    float histHighPct_       = 0.94f;
     int   tonemapper_        = 0;      // ACES : même rendu qu'avant la passe de tonemap
     float whitePoint_       = 8.0f;
 };

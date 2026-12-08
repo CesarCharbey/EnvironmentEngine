@@ -110,8 +110,8 @@ struct LightingShared {
     float             dustAccumulation = 0.0f; ///< dépôt de poussière/sable au sol [0, 1] (machine à états Celestial)
 
     // --- Réglages d'exposition (panneau de VolumetricGodRaysSystem) ---
-    float exposureCompensationEv = 1.0f;
-    float nightAdaptation        = 0.6f;
+    float exposureCompensationEv = 0.15f;
+    float nightAdaptation        = 0.38f;
     bool  moonlightShift         = true;
 
     // --- État de la frame (DeferredLightingSystem::Update / Render) ---

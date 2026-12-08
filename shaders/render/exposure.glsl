@@ -55,8 +55,15 @@ float FallbackExposure() {
     // EV100 (S = 100, K = 12.5). Sous EV 0 (crépuscule avancé, nuit), l'œil ne s'adapte que
     // partiellement : on ne compense qu'une fraction uNightAdaptation de l'obscurité. Le reste
     // de l'obscurité est conservé -> contraste et noirs réels, sans voile gris.
-    float ev100 = log2(max(lAvg, 1e-8) * 100.0 / 12.5);
-    if (ev100 < 0.0) ev100 *= uNightAdaptation;
+    float rawEv = log2(max(lAvg, 1e-8) * 100.0 / 12.5);
+    float ev100 = rawEv;
+    if (rawEv < 0.0) {
+        float uncomp  = (-rawEv) * (1.0 - uNightAdaptation);
+        float maxGap  = mix(12.0, 3.65, smoothstep(0.0, 0.15, uNightAdaptation));
+        float ratio   = uncomp / maxGap;
+        float softGap = uncomp / pow(1.0 + ratio * ratio * ratio, 1.0 / 3.0);
+        ev100         = rawEv + softGap;
+    }
     ev100 = clamp(ev100, -10.0, 16.0) - uExposureCompensation;
     return 1.0 / (1.2 * exp2(ev100));
 }

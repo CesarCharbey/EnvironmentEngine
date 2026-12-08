@@ -106,6 +106,12 @@ public:
         const glm::vec3 moonDir(ctx.environment.moonDirPhase);
         lastSunDelta_  = AngleDeg(sunDir, cycleSunDir_);
         lastMoonDelta_ = AngleDeg(moonDir, cycleMoonDir_);
+        const bool suddenJump =
+            hasPrevUpdateLight_ &&
+            (AngleDeg(sunDir, prevUpdateSunDir_) > 2.5f || AngleDeg(moonDir, prevUpdateMoonDir_) > 2.5f);
+        prevUpdateSunDir_   = sunDir;
+        prevUpdateMoonDir_  = moonDir;
+        hasPrevUpdateLight_ = true;
 
         // Nuages : capturés si VolumetricGodRaysSystem les a calculés (paramètres partagés) et publiés.
         cloudsAvailable_ = includeClouds_ && SharedLighting().clouds.valid &&
@@ -117,9 +123,23 @@ public:
                                    SharedLighting().snowAccumulation);
         lastCloudDelta_ = glm::length(cloudKey - cycleCloudKey_) + glm::length(weatherKey - cycleWeatherKey_);
 
-        if (cycleActive_) return;
-        timeSinceCycle_ += ctx.time.dt;
+        if (!cycleActive_) timeSinceCycle_ += ctx.time.dt;
         if (!atmoAvailable_) return;  // ciel pas encore calculé : rien à capturer
+        if (suddenJump && !freeze_) {
+            cycleActive_     = true;
+            instantJump_     = true;
+            step_            = Step::Capture;
+            prefilterMip_    = 0;
+            cycleFrames_     = 0;
+            requestUpdate_   = false;
+            timeSinceCycle_  = 0.0f;
+            cycleSunDir_     = sunDir;
+            cycleMoonDir_    = moonDir;
+            cycleCloudKey_   = cloudKey;
+            cycleWeatherKey_ = weatherKey;
+            return;
+        }
+        if (cycleActive_) return;
 
         const bool manual = requestUpdate_;
         bool start = manual;
@@ -155,7 +175,13 @@ public:
         }
         if (cycleActive_) {
             ++cycleFrames_;
-            for (int i = 0; i < stepsPerFrame_ && cycleActive_; ++i) RunStep(ctx);
+            if (instantJump_) {
+                while (cycleActive_) RunStep(ctx);
+                instantJump_ = false;
+                snapDisplay_ = true;
+            } else {
+                for (int i = 0; i < stepsPerFrame_ && cycleActive_; ++i) RunStep(ctx);
+            }
         }
         if (target_ >= 0) UpdateDisplay(ctx);  // après un éventuel fin de cycle de cette frame
     }
@@ -420,10 +446,12 @@ private:
     void UpdateDisplay(EngineContext& ctx) {
         const IblSet& t     = sets_[target_];
         const bool    fresh = EnsureDisplay(t) || !displayValid_;
-        if (!fresh && blendResidual_ <= 0.0f) return;
+        const bool    snap  = fresh || snapDisplay_;
+        snapDisplay_        = false;
+        if (!snap && blendResidual_ <= 0.0f) return;
 
         float weight = 1.0f;
-        if (!fresh && smoothingTime_ > 0.0f) {
+        if (!snap && smoothingTime_ > 0.0f) {
             weight = 1.0f - std::exp(-std::max(ctx.time.dt, 0.0f) / smoothingTime_);
             if (blendResidual_ * (1.0f - weight) < 0.002f) weight = 1.0f;  // dernier pas : atterrit exactement
         }
@@ -490,6 +518,11 @@ private:
     float         lastMoonDelta_ = 0.0f;
     bool          atmoAvailable_ = false;
     bool          requestUpdate_ = false;
+    glm::vec3     prevUpdateSunDir_{0.0f, 1.0f, 0.0f};
+    glm::vec3     prevUpdateMoonDir_{0.0f, -1.0f, 0.0f};
+    bool          hasPrevUpdateLight_ = false;
+    bool          instantJump_        = false;
+    bool          snapDisplay_        = false;
 
     // Paramètres (OnGui)
     int   environmentResolution_ = 256;
