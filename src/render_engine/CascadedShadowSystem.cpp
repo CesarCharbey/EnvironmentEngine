@@ -1,0 +1,433 @@
+// =============================================================================
+//  src/render_engine/CascadedShadowSystem.cpp                         [DEV 2]
+//  Stage : LightingWater (ordre -12, avant VoxelIlluminationSystem)
+//
+//  Rôle : Shadow Maps en Cascades (CSM) haute résolution (3 × 2048², DEPTH32F)
+//  couvrant terrain ET végétation (arbres, buissons, rochers, herbe proche) sur
+//  les 500 premiers mètres, avec stabilisation par texel snapping en espace monde
+//  absolu (zéro scintillement) et synchronisation complète du vent végétation.
+//
+//  RÈGLE : ce fichier n'inclut jamais src/world_engine/ (vérifié au build).
+// =============================================================================
+#include <imgui.h>
+#include <glad/glad.h>
+#include <glm/glm.hpp>
+#include <glm/gtc/matrix_transform.hpp>
+#include <entt/entt.hpp>
+
+#include <algorithm>
+#include <array>
+#include <cmath>
+#include <cstdint>
+#include <cstdio>
+#include <span>
+#include <vector>
+
+#include "contracts/ISystemModule.hpp"
+#include "contracts/WorldContracts.hpp"
+#include "contracts/GpuBindings.hpp"
+#include "core/SystemRegistry.hpp"
+#include "core/gpu/ShaderManager.hpp"
+#include "core/gpu/GpuBuffer.hpp"
+#include "render_engine/LightingShared.hpp"
+
+namespace env::render {
+namespace {
+
+constexpr int           kCascadeCount         = 3;
+constexpr GLsizei       kShadowRes            = 2048;
+constexpr float         kZPullBack            = 480.0f;  ///< marge amont pour arbres/falaises hors frustum côté soleil
+constexpr float         kSkirtDepth           = 8.0f;
+constexpr float         kFoliageHeightMargin  = 24.0f;
+constexpr std::uint32_t kFoliageIndexCapacity = 16384;
+
+struct TerrainGrid {
+    gpu::GpuBuffer   vertices;
+    gpu::GpuBuffer   indices;
+    gpu::VertexArray vao;
+    GLsizei          indexCount = 0;
+};
+
+void BuildTerrainGrid(TerrainGrid& grid, int res, const char* debugName) {
+    res = std::max(res, 2);
+    const float step = kChunkSizeMeters / static_cast<float>(res);
+    std::vector<glm::vec3>     v;
+    std::vector<std::uint32_t> idx;
+    v.reserve(static_cast<std::size_t>((res + 1) * (res + 1) + 4 * (res + 1)));
+    idx.reserve(static_cast<std::size_t>(res * res * 6 + 4 * res * 6));
+
+    for (int j = 0; j <= res; ++j)
+        for (int i = 0; i <= res; ++i)
+            v.emplace_back(static_cast<float>(i) * step, 0.0f, static_cast<float>(j) * step);
+
+    auto at = [res](int i, int j) { return static_cast<std::uint32_t>(j * (res + 1) + i); };
+    for (int j = 0; j < res; ++j)
+        for (int i = 0; i < res; ++i) {
+            const std::uint32_t a = at(i, j), b = at(i + 1, j), c = at(i, j + 1), d = at(i + 1, j + 1);
+            idx.insert(idx.end(), {a, c, b, b, c, d});
+        }
+
+    auto addSkirt = [&](auto edgeVertex, bool flip) {
+        const auto base = static_cast<std::uint32_t>(v.size());
+        for (int k = 0; k <= res; ++k) {
+            glm::vec3 p = v[edgeVertex(k)];
+            p.y         = 1.0f;
+            v.push_back(p);
+        }
+        for (int k = 0; k < res; ++k) {
+            const std::uint32_t e0 = edgeVertex(k), e1 = edgeVertex(k + 1);
+            const std::uint32_t s0 = base + static_cast<std::uint32_t>(k), s1 = s0 + 1;
+            if (flip)
+                idx.insert(idx.end(), {e0, e1, s0, e1, s1, s0});
+            else
+                idx.insert(idx.end(), {e0, s0, e1, e1, s0, s1});
+        }
+    };
+    addSkirt([&](int k) { return at(k, 0); }, true);
+    addSkirt([&](int k) { return at(k, res); }, false);
+    addSkirt([&](int k) { return at(0, k); }, false);
+    addSkirt([&](int k) { return at(res, k); }, true);
+
+    grid.vertices.CreateFrom(std::span<const glm::vec3>(v), 0, debugName);
+    grid.indices.CreateFrom(std::span<const std::uint32_t>(idx), 0, debugName);
+    grid.vao.Create(debugName);
+    grid.vao.SetVertexBuffer(0, grid.vertices, 0, sizeof(glm::vec3));
+    grid.vao.SetElementBuffer(grid.indices);
+    grid.vao.SetAttribute(0, 0, 3, GL_FLOAT, 0);
+    grid.indexCount = static_cast<GLsizei>(idx.size());
+}
+
+class CascadedShadowSystem final : public ISystemModule {
+public:
+    void Init(EngineContext& ctx) override {
+        terrainProg_ = &ctx.shaders.LoadGraphics("render.csm_terrain", "render/csm_terrain.vert",
+                                                 "render/csm_depth.frag");
+        foliageProg_ = &ctx.shaders.LoadGraphics("render.csm_foliage", "render/csm_foliage.vert",
+                                                 "render/csm_depth.frag");
+
+        static constexpr std::array<int, kCascadeCount>   kGridRes   = {128, 64, 32};
+        static constexpr std::array<const char*, 3>       kGridNames = {"csm.grid0", "csm.grid1", "csm.grid2"};
+        for (int c = 0; c < kCascadeCount; ++c) {
+            BuildTerrainGrid(terrainGrids_[static_cast<std::size_t>(c)], kGridRes[static_cast<std::size_t>(c)],
+                             kGridNames[static_cast<std::size_t>(c)]);
+        }
+
+        std::vector<std::uint32_t> identity(kFoliageIndexCapacity);
+        for (std::uint32_t i = 0; i < kFoliageIndexCapacity; ++i) identity[i] = i;
+        foliageIndices_.CreateFrom(std::span<const std::uint32_t>(identity), 0, "csm.foliageIndices");
+        foliageVao_.Create("csm.foliageVao");
+        foliageVao_.SetElementBuffer(foliageIndices_);
+
+        glCreateTextures(GL_TEXTURE_2D_ARRAY, 1, &shadowArray_);
+        glTextureStorage3D(shadowArray_, 1, GL_DEPTH_COMPONENT32F, kShadowRes, kShadowRes, kCascadeCount);
+        glTextureParameteri(shadowArray_, GL_TEXTURE_MIN_FILTER, GL_LINEAR);
+        glTextureParameteri(shadowArray_, GL_TEXTURE_MAG_FILTER, GL_LINEAR);
+        glTextureParameteri(shadowArray_, GL_TEXTURE_WRAP_S, GL_CLAMP_TO_BORDER);
+        glTextureParameteri(shadowArray_, GL_TEXTURE_WRAP_T, GL_CLAMP_TO_BORDER);
+        const float border[4] = {1.0f, 1.0f, 1.0f, 1.0f};
+        glTextureParameterfv(shadowArray_, GL_TEXTURE_BORDER_COLOR, border);
+        glTextureParameteri(shadowArray_, GL_TEXTURE_COMPARE_MODE, GL_COMPARE_REF_TO_TEXTURE);
+        glTextureParameteri(shadowArray_, GL_TEXTURE_COMPARE_FUNC, GL_LEQUAL);
+        glObjectLabel(GL_TEXTURE, shadowArray_, -1, "csm.shadowArray");
+
+        glCreateFramebuffers(kCascadeCount, fbos_.data());
+        for (int c = 0; c < kCascadeCount; ++c) {
+            const GLuint fbo = fbos_[static_cast<std::size_t>(c)];
+            glNamedFramebufferTextureLayer(fbo, GL_DEPTH_ATTACHMENT, shadowArray_, 0, c);
+            glNamedFramebufferDrawBuffer(fbo, GL_NONE);
+            glNamedFramebufferReadBuffer(fbo, GL_NONE);
+            const GLenum st = glCheckNamedFramebufferStatus(fbo, GL_FRAMEBUFFER);
+            if (st != GL_FRAMEBUFFER_COMPLETE) {
+                std::fprintf(stderr, "[CascadedShadowSystem] FBO cascade %d incomplet (0x%x)\n", c, st);
+            }
+        }
+
+        SharedLighting().csmShadowTex = shadowArray_;
+    }
+
+    void Update(EngineContext& ctx) override {
+        LightingShared& sh = SharedLighting();
+        sh.csmFrame        = ctx.time.frameIndex;
+        sh.csmShadowTex    = shadowArray_;
+        sh.csmSplits       = splits_;
+        sh.csmSoftness     = softness_;
+
+        const glm::vec3 sunRaw(ctx.environment.sunDirIlluminance);
+        const glm::vec3 moonRaw(ctx.environment.moonDirPhase);
+        const glm::vec3 sunDir  = glm::length(sunRaw) > 1e-4f ? glm::normalize(sunRaw) : glm::vec3(0.0f, 1.0f, 0.0f);
+        const glm::vec3 moonDir = glm::length(moonRaw) > 1e-4f ? glm::normalize(moonRaw) : glm::vec3(0.0f, -1.0f, 0.0f);
+        const bool      sunUp   = sunDir.y > -0.01f;
+        lightDir_               = sunUp ? sunDir : moonDir;
+        lightActive_            = sh.csmEnabled && (sunUp || moonDir.y > -0.01f) && lightDir_.y > 0.015f;
+        sh.csmLightDir          = lightDir_;
+
+        for (auto& v : cascadeChunks_) v.clear();
+        chunks_.clear();
+        if (!lightActive_) return;
+
+        // Inventaire des chunks valides
+        const bool skipMock = sh.hideMockWhenWorldReady && HasReadyWorldChunks(ctx.registry);
+        auto       view =
+            ctx.registry.view<const ChunkCoordComponent, const ChunkStateComponent, const ChunkGpuResources>();
+        for (const entt::entity e : view) {
+            if (skipMock && ctx.registry.all_of<MockChunkTag>(e)) continue;
+            const auto& [coord, state, res] = view.get(e);
+            if (state.state == ChunkState::Evicting) continue;
+            if ((state.readyMask & ChunkReady::HeightNormal) == 0 || res.heightNormalTex == 0) continue;
+
+            const bool  known = res.heightRange.x != 0.0f || res.heightRange.y != 0.0f;
+            const float hMin  = (known ? res.heightRange.x : -500.0f) - kSkirtDepth;
+            const float hMax  = (known ? res.heightRange.y : 3000.0f) + kFoliageHeightMargin;
+
+            ChunkItem item;
+            item.entity           = e;
+            item.offset           = ChunkOriginRelative(coord.coord, ctx.renderOriginChunk);
+            item.boxCenter        = item.offset + glm::vec3(kChunkSizeMeters * 0.5f, 0.5f * (hMin + hMax), kChunkSizeMeters * 0.5f);
+            item.boxHalf          = glm::vec3(kChunkSizeMeters * 0.5f, 0.5f * (hMax - hMin), kChunkSizeMeters * 0.5f);
+            item.hasFoliage       = (state.readyMask & ChunkReady::Foliage) != 0 && res.foliageInstanceSSBO != 0 &&
+                                    res.foliageIndirectCmdBuffer != 0 && res.foliageCommandCount > 0;
+            chunks_.push_back(item);
+        }
+
+        // Orthonormalisation de la base lumière
+        const glm::vec3 upRef      = std::abs(lightDir_.y) < 0.98f ? glm::vec3(0.0f, 1.0f, 0.0f) : glm::vec3(1.0f, 0.0f, 0.0f);
+        const glm::vec3 lightRight = glm::normalize(glm::cross(upRef, lightDir_));
+        const glm::vec3 lightUp    = glm::cross(lightDir_, lightRight);
+
+        const float nearPlane = std::max(ctx.environment.cameraParams.x, 0.1f);
+        const float s0        = std::max(splits_.x, nearPlane + 2.0f);
+        const float s1        = std::max(splits_.y, s0 + 10.0f);
+        const float s2        = std::max(splits_.z, s1 + 20.0f);
+        sh.csmSplits          = {s0, s1, s2};
+
+        const std::array<float, 3> sliceNear = {nearPlane, s0 * 0.88f, s1 * 0.88f};
+        const std::array<float, 3> sliceFar  = {s0, s1, s2};
+
+        const float tanY = std::clamp(ctx.environment.cameraParams.z, 0.1f, 3.0f);
+        const float asp  = std::clamp(ctx.environment.cameraParams.w, 0.25f, 4.0f);
+        const float tanX = tanY * asp;
+
+        const glm::dvec3 originWorld(static_cast<double>(ctx.renderOriginChunk.x) * kChunkSizeMeters, 0.0,
+                                     static_cast<double>(ctx.renderOriginChunk.y) * kChunkSizeMeters);
+
+        for (int c = 0; c < kCascadeCount; ++c) {
+            glm::vec3 corners[8];
+            int       idx = 0;
+            for (int zi = 0; zi < 2; ++zi) {
+                const float d = (zi == 0) ? sliceNear[static_cast<std::size_t>(c)]
+                                          : sliceFar[static_cast<std::size_t>(c)];
+                const float x = tanX * d;
+                const float y = tanY * d;
+                for (int yi = 0; yi < 2; ++yi)
+                    for (int xi = 0; xi < 2; ++xi) {
+                        const glm::vec4 vc(xi ? x : -x, yi ? y : -y, -d, 1.0f);
+                        corners[idx++] = glm::vec3(ctx.environment.invView * vc);
+                    }
+            }
+
+            glm::vec3 center(0.0f);
+            for (const glm::vec3& p : corners) center += p;
+            center *= (1.0f / 8.0f);
+
+            float radius = 0.0f;
+            for (const glm::vec3& p : corners) radius = std::max(radius, glm::length(p - center));
+            radius = std::ceil(radius * 2.0f) * 0.5f;  // rayon constant indépendant de l'angle de caméra
+
+            const float texelWorld = (2.0f * radius) / static_cast<float>(kShadowRes);
+            sh.csmTexelSizes[c]    = texelWorld;
+
+            // Texel snapping en coordonnées absolues double précision (zéro dérive au recentrage)
+            const glm::dvec3 centerAbs = originWorld + glm::dvec3(center);
+            const double     px = std::floor(glm::dot(centerAbs, glm::dvec3(lightRight)) / texelWorld + 0.5) * texelWorld;
+            const double     py = std::floor(glm::dot(centerAbs, glm::dvec3(lightUp)) / texelWorld + 0.5) * texelWorld;
+            const double     pz = glm::dot(centerAbs, glm::dvec3(lightDir_));
+            const glm::dvec3 snappedAbs =
+                glm::dvec3(lightRight) * px + glm::dvec3(lightUp) * py + glm::dvec3(lightDir_) * pz;
+            const glm::vec3 snappedRel = glm::vec3(snappedAbs - originWorld);
+
+            const float     backDist  = radius + kZPullBack;
+            const float     zFarClip  = 2.0f * radius + kZPullBack + 250.0f;
+            const glm::mat4 lightView = glm::lookAt(snappedRel + lightDir_ * backDist, snappedRel, lightUp);
+            const glm::mat4 lightProj = glm::orthoRH_ZO(-radius, radius, -radius, radius, 1.0f, zFarClip);
+            sh.csmViewProj[static_cast<std::size_t>(c)] = lightProj * lightView;
+
+            // Culling SAT exact dans le plan (lightRight, lightUp) : capture aussi les sommets/arbres en amont
+            auto& outList = cascadeChunks_[static_cast<std::size_t>(c)];
+            const float bound = radius + 4.0f;
+            for (std::uint32_t i = 0; i < chunks_.size(); ++i) {
+                const ChunkItem& item = chunks_[i];
+                const glm::vec3  rel  = item.boxCenter - snappedRel;
+                const float      cR   = glm::dot(rel, lightRight);
+                const float      rR   = glm::dot(item.boxHalf, glm::abs(lightRight));
+                if (cR + rR < -bound || cR - rR > bound) continue;
+                const float cU = glm::dot(rel, lightUp);
+                const float rU = glm::dot(item.boxHalf, glm::abs(lightUp));
+                if (cU + rU < -bound || cU - rU > bound) continue;
+                outList.push_back(i);
+            }
+        }
+    }
+
+    void Render(EngineContext& ctx) override {
+        LightingShared& sh = SharedLighting();
+        sh.csmValid        = false;
+        if (!lightActive_ || !terrainProg_ || !terrainProg_->IsValid() || !foliageProg_ || !foliageProg_->IsValid()) {
+            return;
+        }
+
+        const GLuint tPid          = terrainProg_->Id();
+        const GLint  tLocMvp       = glGetUniformLocation(tPid, "uLightViewProj");
+        const GLint  tLocOffset    = glGetUniformLocation(tPid, "uChunkOffset");
+        const GLint  tLocSkirt     = glGetUniformLocation(tPid, "uSkirtDepth");
+
+        const GLuint fPid          = foliageProg_->Id();
+        const GLint  fLocMvp       = glGetUniformLocation(fPid, "uLightViewProj");
+        const GLint  fLocOffset    = glGetUniformLocation(fPid, "uChunkOffset");
+        const GLint  fLocWind      = glGetUniformLocation(fPid, "uWindStrength");
+        const GLint  fLocSkipGrass = glGetUniformLocation(fPid, "uSkipGrass");
+
+        glViewport(0, 0, kShadowRes, kShadowRes);
+        glColorMask(GL_FALSE, GL_FALSE, GL_FALSE, GL_FALSE);
+        glEnable(GL_DEPTH_TEST);
+        glDepthFunc(GL_LESS);
+        glDepthMask(GL_TRUE);
+        glEnable(GL_DEPTH_CLAMP);
+
+        constexpr float kClearOne = 1.0f;
+
+        for (int c = 0; c < kCascadeCount; ++c) {
+            const GLuint fbo = fbos_[static_cast<std::size_t>(c)];
+            glBindFramebuffer(GL_FRAMEBUFFER, fbo);
+            glClearNamedFramebufferfv(fbo, GL_DEPTH, 0, &kClearOne);
+
+            const glm::mat4& mvp  = sh.csmViewProj[static_cast<std::size_t>(c)];
+            const auto&      list = cascadeChunks_[static_cast<std::size_t>(c)];
+            const TerrainGrid& grid = terrainGrids_[static_cast<std::size_t>(c)];
+
+            // 1) Terrain de la cascade
+            glEnable(GL_CULL_FACE);
+            glCullFace(GL_BACK);
+            glEnable(GL_POLYGON_OFFSET_FILL);
+            glPolygonOffset(slopeScaleBias_, constantBias_);
+            terrainProg_->Use();
+            if (tLocMvp >= 0) glProgramUniformMatrix4fv(tPid, tLocMvp, 1, GL_FALSE, &mvp[0][0]);
+            if (tLocSkirt >= 0) glProgramUniform1f(tPid, tLocSkirt, kSkirtDepth);
+            grid.vao.Bind();
+            for (const std::uint32_t idx : list) {
+                const ChunkItem& item = chunks_[idx];
+                const auto*      res  = ctx.registry.try_get<ChunkGpuResources>(item.entity);
+                if (!res || res->heightNormalTex == 0) continue;
+                glBindTextureUnit(env::bind::tex::HeightNormal, res->heightNormalTex);
+                if (tLocOffset >= 0) glProgramUniform3fv(tPid, tLocOffset, 1, &item.offset.x);
+                glDrawElements(GL_TRIANGLES, grid.indexCount, GL_UNSIGNED_INT, nullptr);
+            }
+
+            // 2) Végétation de la cascade (arbres, buissons, rochers ; herbe optionnelle en cascade 0)
+            glDisable(GL_CULL_FACE);
+            glDisable(GL_POLYGON_OFFSET_FILL);
+            foliageProg_->Use();
+            if (fLocMvp >= 0) glProgramUniformMatrix4fv(fPid, fLocMvp, 1, GL_FALSE, &mvp[0][0]);
+            if (fLocWind >= 0) glProgramUniform1f(fPid, fLocWind, windStrength_);
+            if (fLocSkipGrass >= 0) {
+                const int skipGrass = (c > 0 || !grassShadows_) ? 1 : 0;
+                glProgramUniform1i(fPid, fLocSkipGrass, skipGrass);
+            }
+            foliageVao_.Bind();
+            for (const std::uint32_t idx : list) {
+                const ChunkItem& item = chunks_[idx];
+                if (!item.hasFoliage) continue;
+                const auto* res = ctx.registry.try_get<ChunkGpuResources>(item.entity);
+                if (!res || res->foliageInstanceSSBO == 0 || res->foliageIndirectCmdBuffer == 0 ||
+                    res->foliageCommandCount == 0)
+                    continue;
+                if (fLocOffset >= 0) glProgramUniform3fv(fPid, fLocOffset, 1, &item.offset.x);
+                glBindBufferBase(GL_SHADER_STORAGE_BUFFER, env::bind::ssbo::FoliageInstances, res->foliageInstanceSSBO);
+                glBindBuffer(GL_DRAW_INDIRECT_BUFFER, res->foliageIndirectCmdBuffer);
+                glMultiDrawElementsIndirect(GL_TRIANGLES, GL_UNSIGNED_INT, nullptr,
+                                            static_cast<GLsizei>(res->foliageCommandCount), 0);
+            }
+        }
+
+        // Restauration de l'état OpenGL (Reverse-Z)
+        glDisable(GL_DEPTH_CLAMP);
+        glDisable(GL_POLYGON_OFFSET_FILL);
+        glDisable(GL_CULL_FACE);
+        glColorMask(GL_TRUE, GL_TRUE, GL_TRUE, GL_TRUE);
+        glDepthFunc(GL_GREATER);
+        glBindBuffer(GL_DRAW_INDIRECT_BUFFER, 0);
+        glBindVertexArray(0);
+        glViewport(0, 0, ctx.viewportSize.x, ctx.viewportSize.y);
+
+        sh.csmValid = true;
+    }
+
+    void Shutdown(EngineContext&) override {
+        for (GLuint& fbo : fbos_) {
+            if (fbo != 0) {
+                glDeleteFramebuffers(1, &fbo);
+                fbo = 0;
+            }
+        }
+        if (shadowArray_ != 0) {
+            glDeleteTextures(1, &shadowArray_);
+            shadowArray_ = 0;
+        }
+        for (TerrainGrid& g : terrainGrids_) g = TerrainGrid{};
+        foliageVao_.Destroy();
+        foliageIndices_.Destroy();
+        terrainProg_ = foliageProg_ = nullptr;
+
+        LightingShared& sh = SharedLighting();
+        sh.csmValid        = false;
+        sh.csmShadowTex    = 0;
+    }
+
+    void OnGui(EngineContext&) override {
+        LightingShared& sh = SharedLighting();
+        ImGui::Checkbox("Activer CSM (2048x3)", &sh.csmEnabled);
+        ImGui::Checkbox("Ombres herbe (cascade 0)", &grassShadows_);
+        ImGui::DragFloat3("Distances cascades (m)", &splits_.x, 2.0f, 10.0f, 1200.0f, "%.0f m");
+        ImGui::SliderFloat("Douceur PCF", &softness_, 0.25f, 3.0f, "x%.2f");
+        ImGui::SliderFloat("Force vent (ombres)", &windStrength_, 0.0f, 4.0f, "%.2f");
+        ImGui::SliderFloat("Slope bias", &slopeScaleBias_, 0.0f, 4.0f, "%.2f");
+        ImGui::SliderFloat("Const bias", &constantBias_, 0.0f, 8.0f, "%.2f");
+        ImGui::SeparatorText("Statistiques CSM");
+        for (int c = 0; c < kCascadeCount; ++c) {
+            ImGui::Text("C%d (<= %.0f m) : %.1f cm/texel | %zu chunks", c, splits_[c],
+                        sh.csmTexelSizes[c] * 100.0f, cascadeChunks_[static_cast<std::size_t>(c)].size());
+        }
+    }
+
+private:
+    struct ChunkItem {
+        entt::entity entity = entt::null;
+        glm::vec3    offset{0.0f};
+        glm::vec3    boxCenter{0.0f};
+        glm::vec3    boxHalf{0.0f};
+        bool         hasFoliage = false;
+    };
+
+    gpu::ShaderProgram*                   terrainProg_ = nullptr;
+    gpu::ShaderProgram*                   foliageProg_ = nullptr;
+    std::array<TerrainGrid, kCascadeCount> terrainGrids_;
+    gpu::GpuBuffer                        foliageIndices_;
+    gpu::VertexArray                      foliageVao_;
+    GLuint                                shadowArray_ = 0;
+    std::array<GLuint, kCascadeCount>     fbos_{0, 0, 0};
+
+    std::vector<ChunkItem>                            chunks_;
+    std::array<std::vector<std::uint32_t>, kCascadeCount> cascadeChunks_;
+    glm::vec3                                         lightDir_{0.0f, 1.0f, 0.0f};
+    bool                                              lightActive_ = false;
+
+    glm::vec3 splits_{40.0f, 160.0f, 500.0f};
+    float     softness_       = 1.0f;
+    float     windStrength_   = 1.0f;
+    float     slopeScaleBias_ = 1.25f;
+    float     constantBias_   = 2.0f;
+    bool      grassShadows_   = false;
+};
+
+}  // namespace
+REGISTER_SYSTEM_ORDERED(CascadedShadowSystem, PassStage::LightingWater, -12);
+}  // namespace env::render

@@ -210,28 +210,51 @@ void main() {
         // --- Lumières directes ---
         vec3 sunDir  = normalize(envSunDirection());
         vec3 moonDir = normalize(envMoonDirection());
-        // Ombres portées = min(proche, lointaine) :
-        //  * proche : heightfield 1 m du chunk focus + contact écran (arbres, petits reliefs) ;
-        //  * lointaine : cône dans voxel.grid (ADR-008), tous chunks confondus, jusqu'à ~1 km.
-        // Évaluées seulement si l'astre est levé ET éclaire la face (N·L > 0) : sinon la lumière directe
-        // est nulle de toute façon. La lune n'a son cône voxel que la nuit (de jour, elle est négligeable).
-        bool  sunLit     = sunDir.y  > -0.01 && dot(s.N, sunDir)  > 0.0;
-        bool  moonLit    = moonDir.y > -0.01 && dot(s.N, moonDir) > 0.0;
-        float sunCloud   = sunLit  ? CloudShadow(P, sunDir)  : 0.0;
-        float moonCloud  = moonLit ? CloudShadow(P, moonDir) : 0.0;
+        float dist = length(envCameraPosition() - P);
+        // Ombres portées :
+        //  * CSM haute résolution 2048² (0..500 m : terrain + arbres/buissons/rochers + vent) + contact ;
+        //  * au-delà (ou si CSM inactif) : cône VXGI + TerrainMacroShadow (10–20 km).
+        bool  sunLit      = sunDir.y  > -0.01 && dot(s.N, sunDir)  > 0.0;
+        bool  moonLit     = moonDir.y > -0.01 && dot(s.N, moonDir) > 0.0;
+        float sunCloud    = sunLit  ? CloudShadow(P, sunDir)  : 0.0;
+        float moonCloud   = moonLit ? CloudShadow(P, moonDir) : 0.0;
         float shadowNoise = (sunLit || moonLit) ? InterleavedGradientNoise(vUv * uEnv.viewportSize.xy) : 0.5;
-        float sunShadow  = 0.0;
-        if (sunLit && (sunCloud > 0.001 || uDebugView == 9)) {
-            sunShadow = ComputeTerrainAndContactShadow(P, s.N, sunDir, vUv);
-            if (sunShadow > 0.001) sunShadow = min(sunShadow, VoxelShadow(P, s.N, sunDir, shadowNoise));
-            if (sunShadow > 0.001) sunShadow = min(sunShadow, TerrainMacroShadow(P + s.N * 1.5, sunDir, uTerrainShadowTexel * 0.45));
+        int   csmCascade  = -1;
+        float sunShadow   = 0.0;
+        if (sunLit && (sunCloud > 0.001 || uDebugView == 9 || uDebugView == 12)) {
+            if (uCsmAvailable && dot(sunDir, uCsmLightDir) > 0.99) {
+                sunShadow = CascadedShadow(P, s.N, sunDir, dist, shadowNoise, csmCascade);
+                if (sunShadow > 0.001) sunShadow = min(sunShadow, ContactShadow(P, s.N, sunDir, dist, shadowNoise));
+                if (sunShadow > 0.001) sunShadow = min(sunShadow, TerrainMacroShadow(P + s.N * 1.5, sunDir, uTerrainShadowTexel * 0.45));
+                if (sunShadow > 0.001 && (csmCascade < 0 || dist > uLight.csmSplits.z * 0.85)) {
+                    float voxVis = VoxelShadow(P, s.N, sunDir, shadowNoise);
+                    float wFar   = csmCascade < 0 ? 1.0 : smoothstep(uLight.csmSplits.z * 0.85, uLight.csmSplits.z, dist);
+                    sunShadow    = min(sunShadow, mix(1.0, voxVis, wFar));
+                }
+            } else {
+                sunShadow = ComputeTerrainAndContactShadow(P, s.N, sunDir, vUv);
+                if (sunShadow > 0.001) sunShadow = min(sunShadow, VoxelShadow(P, s.N, sunDir, shadowNoise));
+                if (sunShadow > 0.001) sunShadow = min(sunShadow, TerrainMacroShadow(P + s.N * 1.5, sunDir, uTerrainShadowTexel * 0.45));
+            }
         }
         float moonShadow = 0.0;
-        bool  moonRelevant = moonLit && (sunDir.y < 0.05 || uDebugView == 9) && (moonCloud > 0.001 || uDebugView == 9);
+        bool  moonRelevant = moonLit && (sunDir.y < 0.05 || uDebugView == 9 || uDebugView == 12) &&
+                             (moonCloud > 0.001 || uDebugView == 9 || uDebugView == 12);
         if (moonRelevant) {
-            moonShadow = ComputeTerrainAndContactShadow(P, s.N, moonDir, vUv);
-            if (moonShadow > 0.001) moonShadow = min(moonShadow, VoxelShadow(P, s.N, moonDir, shadowNoise));
-            if (moonShadow > 0.001) moonShadow = min(moonShadow, TerrainMacroShadow(P + s.N * 1.5, moonDir, uTerrainShadowTexel * 0.45));
+            if (uCsmAvailable && dot(moonDir, uCsmLightDir) > 0.99) {
+                int mCas = -1;
+                moonShadow = CascadedShadow(P, s.N, moonDir, dist, shadowNoise, mCas);
+                if (csmCascade < 0) csmCascade = mCas;
+                if (moonShadow > 0.001) moonShadow = min(moonShadow, ContactShadow(P, s.N, moonDir, dist, shadowNoise));
+                if (moonShadow > 0.001) moonShadow = min(moonShadow, TerrainMacroShadow(P + s.N * 1.5, moonDir, uTerrainShadowTexel * 0.45));
+                if (moonShadow > 0.001 && mCas < 0) {
+                    moonShadow = min(moonShadow, VoxelShadow(P, s.N, moonDir, shadowNoise));
+                }
+            } else {
+                moonShadow = ComputeTerrainAndContactShadow(P, s.N, moonDir, vUv);
+                if (moonShadow > 0.001) moonShadow = min(moonShadow, VoxelShadow(P, s.N, moonDir, shadowNoise));
+                if (moonShadow > 0.001) moonShadow = min(moonShadow, TerrainMacroShadow(P + s.N * 1.5, moonDir, uTerrainShadowTexel * 0.45));
+            }
         }
         vec3 sunE  = SunIlluminanceTOA()  * LightTransmittance(P.y, sunDir, SunAngularRadius())
                    * sunCloud * sunShadow * uSunScale;
@@ -246,7 +269,6 @@ void main() {
         Ambient(s, P, V, ambD, ambS);
         vec3 ambient = (ambD + ambS) * uIblScale;
 
-        float dist = length(envCameraPosition() - P);
         switch (uDebugView) {
             case 1:  color = gA.rgb; break;
             case 2:  color = s.N * 0.5 + 0.5; break;
@@ -259,6 +281,15 @@ void main() {
             case 9:  color = vec3(sunShadow, moonShadow, sunShadow); break;  // blanc = éclairé, vert = lune seule
             case 10: color = vec3(gVxao); break;                             // VXAO : 1 = ciel entièrement visible
             case 11: color = gVxgiRadiance; break;                           // lumière indirecte reçue (E/π)
+            case 12: {
+                vec3 casTint = csmCascade == 0 ? vec3(0.25, 0.90, 0.35)
+                             : csmCascade == 1 ? vec3(0.95, 0.85, 0.25)
+                             : csmCascade == 2 ? vec3(0.25, 0.60, 0.95)
+                             :                   vec3(0.75, 0.25, 0.75);
+                float visDbg = sunDir.y > -0.01 ? sunShadow : moonShadow;
+                color = casTint * mix(0.22, 1.0, visDbg);
+                break;
+            }
             default: color = ApplyHeightFog(sunL + moonL + lightningL + ambient, P, rayDir, dist, sunShadow, moonShadow, shadowNoise); break;
         }
     }

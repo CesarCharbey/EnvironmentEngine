@@ -10,6 +10,8 @@
 //
 //  Interne au territoire Dev 2 (aucun contrat) : jamais inclus hors de src/render_engine/.
 // =============================================================================
+#include <algorithm>
+#include <array>
 #include <cmath>
 #include <cstdint>
 #include <string_view>
@@ -133,6 +135,17 @@ struct LightingShared {
     glm::vec3     terrainShadowLight{0.0f, 1.0f, 0.0f};
     std::uint64_t terrainShadowFrame       = ~std::uint64_t{0};
 
+    // --- Shadow maps en cascades (CascadedShadowSystem : terrain + végétation 0..500 m) ---
+    bool                        csmEnabled = true;
+    bool                        csmValid   = false;
+    GLuint                      csmShadowTex = 0;  ///< GL_TEXTURE_2D_ARRAY DEPTH32F compare
+    std::array<glm::mat4, 3>    csmViewProj{glm::mat4(1.0f), glm::mat4(1.0f), glm::mat4(1.0f)};
+    glm::vec3                   csmSplits{40.0f, 160.0f, 500.0f};
+    glm::vec3                   csmTexelSizes{0.04f, 0.16f, 0.49f};
+    float                       csmSoftness = 1.0f;
+    glm::vec3                   csmLightDir{0.0f, 1.0f, 0.0f};
+    std::uint64_t               csmFrame = ~std::uint64_t{0};
+
     // --- Synchronisation éclairage HDR <-> tonemap (index de frame) ---
     /// Dernière frame où la passe de tonemap a tourné (son Render).
     std::uint64_t tonemapFrame = ~std::uint64_t{0};
@@ -185,6 +198,10 @@ inline void BindSurfaceLightingResources(const core::RenderBlackboard& bb) {
                            ? sh.terrainShadowTex
                            : bb.FallbackTexture(bb::Fallback::Black).id;
     glBindTextureUnit(tex::TerrainMaterialArray, tsTex);
+    // CSM 2D_ARRAY shadow map (CascadedShadowSystem) sur slot Dev 2 libre :
+    if (sh.csmShadowTex != 0) {
+        glBindTextureUnit(tex::BlueNoise, sh.csmShadowTex);
+    }
 }
 
 /// Miroir std140 de SurfaceLightingBlock (shaders/render/surface_lighting.glsl), UBO_PostParams.
@@ -201,8 +218,12 @@ struct alignas(16) SurfaceLightingUbo {
     glm::vec4  lightning1{0.0f};     ///< xyz=endPos + shift,   w=hasBolt ? 1.0f : 0.0f
     glm::vec4  terrainShadow0{0.0f}; ///< xy=originRel, z=extent, w=texelSize
     glm::vec4  terrainShadow1{0.0f}; ///< xyz=lightDir, w=valid ? 1.0f : 0.0f
+    glm::mat4  csmViewProj[3]{glm::mat4(1.0f), glm::mat4(1.0f), glm::mat4(1.0f)};
+    glm::vec4  csmSplits{0.0f};      ///< xyz=splits (m), w=valid ? 1.0f : 0.0f
+    glm::vec4  csmTexelSizes{0.0f};  ///< xyz=texel size (m) per cascade, w=softness
+    glm::vec4  csmLightDir{0.0f};    ///< xyz=lightDir, w=enabled ? 1.0f : 0.0f
 };
-static_assert(sizeof(SurfaceLightingUbo) == 12 * 16, "SurfaceLightingUbo: layout std140");
+static_assert(sizeof(SurfaceLightingUbo) == 27 * 16, "SurfaceLightingUbo: layout std140");
 
 /// Construit l'UBO d'éclairage de surface pour la frame courante.
 inline SurfaceLightingUbo BuildSurfaceLightingUbo(glm::ivec2 renderOriginChunk) {
@@ -213,6 +234,7 @@ inline SurfaceLightingUbo BuildSurfaceLightingUbo(glm::ivec2 renderOriginChunk) 
         glm::vec2(s.terrainShadowOriginChunk - renderOriginChunk) * kChunkSizeMeters;
     const bool tsValid = s.terrainShadowEnabled && s.terrainShadowValid && s.terrainShadowTex != 0 &&
                          s.terrainShadowExtent > 0.0f;
+    const bool csmOk = s.csmEnabled && s.csmValid && s.csmShadowTex != 0;
 
     SurfaceLightingUbo u;
     u.flags0 = {s.gbufferAvailable ? 1 : 0, s.iblAvailable ? 1 : 0, s.cloudShadowAvailable ? 1 : 0,
@@ -231,6 +253,10 @@ inline SurfaceLightingUbo BuildSurfaceLightingUbo(glm::ivec2 renderOriginChunk) 
                                    s.lightning.hasBolt ? 1.0f : 0.0f);
     u.terrainShadow0   = glm::vec4(tsOriginRel, s.terrainShadowExtent, s.terrainShadowTexelSize);
     u.terrainShadow1   = glm::vec4(s.terrainShadowLight, tsValid ? 1.0f : 0.0f);
+    for (int i = 0; i < 3; ++i) u.csmViewProj[i] = s.csmViewProj[static_cast<std::size_t>(i)];
+    u.csmSplits     = glm::vec4(s.csmSplits, csmOk ? 1.0f : 0.0f);
+    u.csmTexelSizes = glm::vec4(s.csmTexelSizes, s.csmSoftness);
+    u.csmLightDir   = glm::vec4(s.csmLightDir, s.csmEnabled ? 1.0f : 0.0f);
     return u;
 }
 

@@ -18,6 +18,7 @@ layout(binding = TEX_IblBrdfLut)        uniform sampler2D   uIblBrdfLut;      //
 layout(binding = TEX_CloudShadow)          uniform sampler2D   uCloudShadow;     // transmittance des nuages
 layout(binding = TEX_HeightNormal)         uniform sampler2D   uFocusHeight;     // world.focus.heightNormal (R = hauteur)
 layout(binding = TEX_TerrainMaterialArray) uniform sampler2D   uTerrainShadowMap; // ombre macro relief (R=shadowY, G=occDist)
+layout(binding = TEX_BlueNoise)            uniform sampler2DArrayShadow uCsmShadowMap; // CSM 2048x2048x3
 
 layout(std140, binding = UBO_PostParams) uniform SurfaceLightingBlock {
     ivec4 flags0;
@@ -32,6 +33,10 @@ layout(std140, binding = UBO_PostParams) uniform SurfaceLightingBlock {
     vec4  lightning1;
     vec4  terrainShadow0;
     vec4  terrainShadow1;
+    mat4  csmViewProj[3];
+    vec4  csmSplits;
+    vec4  csmTexelSizes;
+    vec4  csmLightDir;
 } uLight;
 
 #define uGBufferAvailable     (uLight.flags0.x != 0)
@@ -67,6 +72,9 @@ layout(std140, binding = UBO_PostParams) uniform SurfaceLightingBlock {
 #define uTerrainShadowTexel     (uLight.terrainShadow0.w)
 #define uTerrainShadowLight     (uLight.terrainShadow1.xyz)
 #define uTerrainShadowAvailable (uLight.terrainShadow1.w > 0.5)
+#define uCsmAvailable           (uLight.csmSplits.w > 0.5 && uLight.csmLightDir.w > 0.5)
+#define uCsmSoftness            (uLight.csmTexelSizes.w)
+#define uCsmLightDir            (uLight.csmLightDir.xyz)
 
 const float kHalfMax = 65000.0;  // borne du RGBA16F de scene.color
 
@@ -242,9 +250,9 @@ float HeightfieldShadow(vec3 P, vec3 L, float noise) {
 //    la distance pour rester à l'échelle de quelques pixels.
 float ContactShadow(vec3 P, vec3 N, vec3 L, float dist, float noise) {
     if (!uGBufferAvailable || !uContactShadows) return 1.0;
-    const int kSteps = 8;
-    float len       = clamp(dist * 0.025, 0.4, 60.0);
-    float thickness = clamp(dist * 0.015, 0.25, 30.0);
+    const int kSteps = 16;
+    float len       = uCsmAvailable ? clamp(dist * 0.015, 0.35, 3.5) : clamp(dist * 0.025, 0.4, 40.0);
+    float thickness = uCsmAvailable ? clamp(dist * 0.008, 0.10, 1.0) : clamp(dist * 0.015, 0.20, 20.0);
     // Anti-acné : le maillage rendu (grille de 2 m) et la normale lisse de la carte de hauteur divergent
     // de quelques cm, et un pixel couvre plus de terrain avec la distance -> départ décalé le long de la
     // normale et seuil de détection proportionnels à la distance.
@@ -313,6 +321,77 @@ float TerrainMacroShadow(vec3 P, vec3 L, float selfBias) {
     float vis      = mix(mix(v00, v10, f.x), mix(v01, v11, f.x), f.y);
     float edgeFade = smoothstep(0.0, 0.03, min(min(uv.x, 1.0 - uv.x), min(uv.y, 1.0 - uv.y)));
     return mix(1.0, vis, edgeFade);
+}
+
+// Disque de Vogel tourné + filtrage PCF matériel (GL_COMPARE_REF_TO_TEXTURE, 16 échantillons) sur une cascade CSM.
+float SampleCsmCascade(int c, vec3 P, vec3 N, vec3 L, float noise) {
+    float texelW   = max(uLight.csmTexelSizes[c], 0.02);
+    float NoL      = clamp(dot(N, L), 0.0, 1.0);
+    float nBias    = texelW * (1.2 + 2.4 * (1.0 - NoL)) * (0.65 + 0.35 * uCsmSoftness);
+    vec4  clip     = uLight.csmViewProj[c] * vec4(P + N * nBias, 1.0);
+    vec3  ndc      = clip.xyz / clip.w;
+    vec2  uv       = ndc.xy * 0.5 + 0.5;
+    if (ndc.z < 0.0 || ndc.z > 1.0) return 1.0;
+
+    float dBias    = 0.00020 + 0.00015 * texelW;
+    float depthRef = clamp(ndc.z - dBias, 0.0, 1.0);
+    float penUv    = max(texelW * (1.8 + 1.4 * uCsmSoftness), 0.0008 * float(c + 1));
+    // Taille UV du rayon PCF dans l'atlas [0..1] (2*radius = texelW * 2048)
+    float invExt   = 1.0 / max(texelW * 2048.0, 1.0);
+    float uvRad    = max(1.5 / 2048.0, penUv * invExt * 2.5);
+
+    float angle    = noise * 6.2831853;
+    float ca       = cos(angle), sa = sin(angle);
+    const int   kTaps = 16;
+    const float kGold = 2.39996323;
+    float acc = 0.0;
+    for (int i = 0; i < kTaps; ++i) {
+        float r   = sqrt((float(i) + 0.5) / float(kTaps)) * uvRad;
+        float th  = float(i) * kGold;
+        vec2  off = vec2(cos(th), sin(th));
+        off       = vec2(ca * off.x - sa * off.y, sa * off.x + ca * off.y) * r;
+        vec2  suv = clamp(uv + off, vec2(0.0005), vec2(0.9995));
+        acc += texture(uCsmShadowMap, vec4(suv, float(c), depthRef));
+    }
+    return acc / float(kTaps);
+}
+
+// Ombre CSM 3 cascades avec transition douce de 12 % entre cascades et fondu vers TerrainMacroShadow au bord.
+float CascadedShadow(vec3 P, vec3 N, vec3 L, float viewDist, float noise, out int outCascade) {
+    outCascade = -1;
+    if (!uCsmAvailable || L.y <= 0.015 || dot(L, uCsmLightDir) < 0.99) return 1.0;
+
+    float elevFade = smoothstep(0.015, 0.055, L.y);
+    for (int c = 0; c < 3; ++c) {
+        vec4 clip = uLight.csmViewProj[c] * vec4(P, 1.0);
+        vec2 uv   = (clip.xy / clip.w) * 0.5 + 0.5;
+        float dEdge = 0.485 - max(abs(uv.x - 0.5), abs(uv.y - 0.5));
+        float distLimit = uLight.csmSplits[c] * 1.15;
+        if (dEdge > 0.0 && viewDist <= distLimit) {
+            outCascade = c;
+            float vis   = SampleCsmCascade(c, P, N, L, noise);
+            float dDist = 1.0 - smoothstep(uLight.csmSplits[c] * 0.92, distLimit, viewDist);
+            float blend = min(clamp(dEdge / 0.06, 0.0, 1.0), dDist);
+            if (blend < 1.0) {
+                float nextVis = 1.0;
+                if (c < 2) {
+                    vec4 clipN = uLight.csmViewProj[c + 1] * vec4(P, 1.0);
+                    vec2 uvN   = (clipN.xy / clipN.w) * 0.5 + 0.5;
+                    if (all(greaterThan(uvN, vec2(0.01))) && all(lessThan(uvN, vec2(0.99)))) {
+                        nextVis = SampleCsmCascade(c + 1, P, N, L, noise);
+                    }
+                }
+                vis = mix(nextVis, vis, blend);
+            }
+            return mix(1.0, vis, elevFade);
+        }
+    }
+    return 1.0;
+}
+
+float CascadedShadow(vec3 P, vec3 N, vec3 L, float viewDist, float noise) {
+    int unusedCascade;
+    return CascadedShadow(P, N, L, viewDist, noise, unusedCascade);
 }
 
 // =============================================================================

@@ -73,7 +73,8 @@ public:
                            bb.IsPublished(env::bb::IblBrdfLUT);
         sh.cloudShadowAvailable = bb.IsPublished(env::bb::CloudShadowMap) && sh.cloudShadowValid;
         sh.voxelAvailable       = bb.IsPublished(env::bb::VoxelGrid);  // VoxelIlluminationSystem (ADR-008)
-        sh.dataView             = (debugView_ >= 1 && debugView_ <= 6) || debugView_ == 9 || debugView_ == 10;
+        sh.dataView             = (debugView_ >= 1 && debugView_ <= 6) || debugView_ == 9 || debugView_ == 10 ||
+                                  debugView_ == 12;
 
         // Sortie HDR si la passe de tonemap (VolumetricGodRaysSystem -> scene.display) a tourné à la frame
         // précédente ; sinon (système désactivé) repli : exposition provisoire + ACES directement ici.
@@ -81,6 +82,9 @@ public:
         writeHdr_ = sh.tonemapFrame != ~std::uint64_t{0} && sh.tonemapFrame + 1 >= frame;
         if (sh.terrainShadowFrame == ~std::uint64_t{0} || sh.terrainShadowFrame + 1 < frame) {
             sh.terrainShadowValid = false;
+        }
+        if (sh.csmFrame == ~std::uint64_t{0} || sh.csmFrame + 1 < frame) {
+            sh.csmValid = false;
         }
 
         // Ombres du relief : la carte world.focus.heightNormal ne dit pas QUEL chunk elle couvre.
@@ -160,6 +164,7 @@ public:
         StatusLine("Ombre des nuages", sh.cloudShadowAvailable, "pas d'ombre");
         StatusLine("Chunk focus (ombres du relief)", sh.focusAvailable, "pas d'ombre du relief");
         StatusLine("Ombre macro du relief", sh.terrainShadowValid && sh.terrainShadowEnabled, "pas d'ombre lointaine");
+        StatusLine("CSM 2048x3 (relief + arbres)", sh.csmValid && sh.csmEnabled, "inactif");
         StatusLine("Grille VXGI (voxel.grid)", sh.voxelAvailable, "ni ombre lointaine ni GI");
         StatusLine("Tonemap (scene.display)", writeHdr_, "exposition + ACES provisoires ici, eau desactivee");
 
@@ -169,7 +174,7 @@ public:
         ImGui::SliderFloat("Intensite IBL", &sh.iblScale, 0.0f, 4.0f);
         ImGui::Checkbox("Occlusion speculaire", &sh.specularOcclusion);
         static const char* kViews[] = {"Lit", "Albedo", "Normal", "Roughness", "Metal", "AO", "Depth", "IBL only",
-                                       "Sun only", "Shadows", "VXAO", "VXGI (indirect)"};
+                                       "Sun only", "Shadows", "VXAO", "VXGI (indirect)", "CSM Cascades"};
         ImGui::Combo("Vue de debug", &debugView_, kViews, IM_ARRAYSIZE(kViews));
 
         ImGui::SeparatorText("VXGI (ADR-008)");

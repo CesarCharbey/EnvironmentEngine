@@ -239,13 +239,21 @@ void main() {
     float sunShadow  = 0.0, moonShadow = 0.0;
     // Cône lointain seulement si le relief proche n'occulte pas déjà l'astre.
     if (sunDir.y > -0.01) {
-        sunShadow = HeightfieldShadow(P + up * 0.15, sunDir, noise);
-        if (sunShadow > 0.0) sunShadow = min(sunShadow, WaterVoxelShadow(P, sunDir, noise));
+        if (uCsmAvailable && dot(sunDir, uCsmLightDir) > 0.99 && dist <= uLight.csmSplits.z * 1.1) {
+            sunShadow = CascadedShadow(P, up, sunDir, dist, noise);
+        } else {
+            sunShadow = HeightfieldShadow(P + up * 0.15, sunDir, noise);
+            if (sunShadow > 0.0) sunShadow = min(sunShadow, WaterVoxelShadow(P, sunDir, noise));
+        }
         if (sunShadow > 0.0) sunShadow = min(sunShadow, TerrainMacroShadow(P + up * 0.5, sunDir, 1.0));
     }
     if (moonDir.y > -0.01 && sunDir.y < 0.05) {
-        moonShadow = HeightfieldShadow(P + up * 0.15, moonDir, noise);
-        if (moonShadow > 0.0) moonShadow = min(moonShadow, WaterVoxelShadow(P, moonDir, noise));
+        if (uCsmAvailable && dot(moonDir, uCsmLightDir) > 0.99 && dist <= uLight.csmSplits.z * 1.1) {
+            moonShadow = CascadedShadow(P, up, moonDir, dist, noise);
+        } else {
+            moonShadow = HeightfieldShadow(P + up * 0.15, moonDir, noise);
+            if (moonShadow > 0.0) moonShadow = min(moonShadow, WaterVoxelShadow(P, moonDir, noise));
+        }
         if (moonShadow > 0.0) moonShadow = min(moonShadow, TerrainMacroShadow(P + up * 0.5, moonDir, 1.0));
     }
     vec3 sunE  = SunIlluminanceTOA()  * LightTransmittance(P.y, sunDir, SunAngularRadius())
