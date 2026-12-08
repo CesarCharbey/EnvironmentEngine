@@ -173,7 +173,8 @@ void main() {
     vec3  dndx         = dFdx(gNormalRaw);
     vec3  dndy         = dFdy(gNormalRaw);
     float kernelAlpha2 = min(2.0 * kSpecAaSigma2 * (dot(dndx, dndx) + dot(dndy, dndy)), kSpecAaKappa);
-    bool  isDataView = (uDebugView >= 1 && uDebugView <= 6) || uDebugView == 9 || uDebugView == 10;
+    bool  isDataView = (uDebugView >= 1 && uDebugView <= 6) || uDebugView == 9 || uDebugView == 10 ||
+                       uDebugView == 12 || uDebugView == 13;
     vec3  rayDir = envViewRayWorld(vUv);
     vec3  color;
 
@@ -218,7 +219,7 @@ void main() {
         bool  moonLit     = moonDir.y > -0.01 && dot(s.N, moonDir) > 0.0;
         float sunCloud    = sunLit  ? CloudShadow(P, sunDir)  : 0.0;
         float moonCloud   = moonLit ? CloudShadow(P, moonDir) : 0.0;
-        float shadowNoise = (sunLit || moonLit) ? InterleavedGradientNoise(vUv * uEnv.viewportSize.xy) : 0.5;
+        float shadowNoise = InterleavedGradientNoise(vUv * uEnv.viewportSize.xy);
         int   csmCascade  = -1;
         float sunShadow   = 0.0;
         if (sunLit && (sunCloud > 0.001 || uDebugView == 9 || uDebugView == 12)) {
@@ -266,7 +267,7 @@ void main() {
 
         // --- Ambiant ---
         vec3 ambD, ambS;
-        Ambient(s, P, V, ambD, ambS);
+        Ambient(s, P, V, shadowNoise, ambD, ambS);
         vec3 ambient = (ambD + ambS) * uIblScale;
 
         switch (uDebugView) {
@@ -288,6 +289,16 @@ void main() {
                              :                   vec3(0.75, 0.25, 0.75);
                 float visDbg = sunDir.y > -0.01 ? sunShadow : moonShadow;
                 color = casTint * mix(0.22, 1.0, visDbg);
+                break;
+            }
+            case 13: {
+                float l0W = FineVoxelEdgeWeight(P);
+                float l1W = VoxelGridUsable(P) ? CoarseVoxelEdgeWeight(P) : 0.0;
+                vec3  outCol = vec3(0.25, 0.25, 0.30);
+                vec3  l1Col  = vec3(0.92, 0.68, 0.22);
+                vec3  l0Col  = vec3(0.20, 0.88, 0.72);
+                vec3  zone   = mix(mix(outCol, l1Col, l1W), l0Col, l0W);
+                color = zone * gVxao;
                 break;
             }
             default: color = ApplyHeightFog(sunL + moonL + lightningL + ambient, P, rayDir, dist, sunShadow, moonShadow, shadowNoise); break;

@@ -1,23 +1,8 @@
 #version 460 core
 //  shaders/render/voxel_inject.comp                                    [DEV 2]
-//  Voxélisation VXGI (ADR-008) : matière + éclairage direct injectés dans la grille 3D courante.
-//  Dispatché une fois par chunk qui recouvre la grille (VoxelIlluminationSystem).
-//
-//  uPass 0 — terrain : un thread par COLONNE de voxels du chunk (32 × 32 colonnes de 8 m).
-//    * hauteur / normale moyennes de la colonne (boîte de 8 m) ;
-//    * voxels sous la surface pleins (opacité 1, voxel de surface partiel) : aucune fuite de lumière
-//      à travers une pente plus fine qu'un voxel ;
-//    * seule la "peau" (surface + flancs exposés des falaises) porte de la radiance, l'intérieur est noir ;
-//    * éclairage évalué UNE fois par colonne (et non par voxel) : soleil, lune et ciel, ombrés par des
-//      cônes tracés dans la grille de la frame PRÉCÉDENTE (pas de dépendance circulaire).
-//  uPass 1 — végétation, accumulation : un thread par instance ; arbres, buissons et rochers ajoutent
-//    leur épaisseur optique (-ln(1 - opacité)) au voxel, par archétype, en virgule fixe dans un tampon
-//    d'entiers (SSBO_Dev2Scratch). L'addition atomique saturée est commutative : le résultat ne dépend
-//    pas de l'ordre des threads. (Une composition "over" par imageLoad/imageStore perdait des plantes
-//    au hasard des courses entre threads : grille différente à chaque frame -> scintillement des ombres
-//    et du VXAO.) L'herbe est trop fine pour des voxels de 8 m.
-//  uPass 2 — végétation, résolution : un thread par voxel de la tranche Y du chunk ; chaque voxel touché
-//    est éclairé une fois et composé derrière le terrain, puis son entrée du tampon est remise à zéro.
+//  Voxélisation VXGI Clipmap 2 niveaux (L0 = 2 m canopée, L1 = 8 m macro) :
+//  terrain + volumes d'opacité profilés de végétation, ombrés par l'ombre macro du relief,
+//  l'ombre des nuages et le rebond multiple (2e rebond) de la grille précédente.
 #include "common/global_ubo.glsl"
 #include "render/atmo_common.glsl"
 #include "render/sky_lighting.glsl"
@@ -26,11 +11,12 @@
 
 layout(local_size_x = 64, local_size_y = 1, local_size_z = 1) in;
 
-// Grille courante (lecture-écriture : la passe végétation compose sur le terrain).
 layout(rgba16f, binding = IMG_AtmoLutOut) uniform image3D uGridOut;
 
-layout(binding = TEX_HeightNormal) uniform sampler2D uHeightNormal;
-layout(binding = TEX_BiomeHydro)   uniform sampler2D uBiomeHydro;
+layout(binding = TEX_HeightNormal)         uniform sampler2D uHeightNormal;
+layout(binding = TEX_BiomeHydro)           uniform sampler2D uBiomeHydro;
+layout(binding = TEX_CloudShadow)          uniform sampler2D uVoxelCloudShadow;
+layout(binding = TEX_TerrainMaterialArray) uniform sampler2D uVoxelTerrainShadow;
 
 layout(std430, binding = SSBO_FoliageInstances) readonly buffer FoliageInstanceBuffer {
     FoliageInstance instances[];
@@ -38,62 +24,120 @@ layout(std430, binding = SSBO_FoliageInstances) readonly buffer FoliageInstanceB
 layout(std430, binding = SSBO_FoliageIndirectCmds) readonly buffer FoliageCommandBuffer {
     DrawElementsIndirectCommand commands[];
 };
-
-// Épaisseur optique de la végétation par voxel de la grille : 3 champs de 10 bits (arbres, buissons,
-// rochers) en virgule fixe. Index = x + dimX * (y + dimY * z). Remis à zéro par la passe 2.
 layout(std430, binding = SSBO_Dev2Scratch) buffer FoliageAccumBuffer {
     uint foliageAccum[];
 };
 
-uniform int   uPass;              // 0 = terrain, 1 = végétation (accum), 2 = végétation (résol), 3 = dispatch indirect
-uniform vec3  uChunkOffset;       // coin du chunk relatif à l'origine de rendu (m)
-uniform uint  uInstanceCapacity;  // taille du SSBO d'instances du chunk
-uniform uint  uCommandCount;      // nombre de commandes indirectes (archétypes)
-uniform float uFoliageDensity;    // multiplicateur d'opacité de la végétation
-uniform ivec2 uFoliageYRange;     // tranche Y (voxels) traitée par les passes 1 ET 2 pour ce chunk
-uniform uint  uDispatchBase;      // passe 3 : offset uint dans SSBO_Dev2Scratch (stride 4 uints = 16 o)
+uniform int   uClipLevel;            // 0 = fin (2 m), 1 = macro (8 m)
+uniform int   uPass;                 // 0 = terrain, 1 = végétation (accum), 2 = végétation (résol), 3 = dispatch indirect
+uniform vec3  uChunkOffset;
+uniform uint  uInstanceCapacity;
+uniform uint  uCommandCount;
+uniform float uFoliageDensity;
+uniform ivec2 uFoliageYRange;
+uniform uint  uDispatchBase;
+uniform float uMultiBounceStrength;
 
-const float kMaxRadiance = 60000.0;  // borne du RGBA16F
+uniform vec2  uTerrainShadowOrigin;
+uniform float uTerrainShadowExtent;
+uniform float uTerrainShadowTexel;
+uniform vec3  uTerrainShadowLight;
+uniform int   uTerrainShadowValid;
+
+uniform vec2  uCloudShadowOrigin;
+uniform float uCloudLayerAltitude;
+uniform float uCloudShadowExtent;
+uniform vec3  uCloudShadowLight;
+uniform int   uCloudShadowValid;
+
+const float kMaxRadiance = 60000.0;
 
 const uint  kTauBits  = 10u;
 const uint  kTauMax   = (1u << kTauBits) - 1u;
-const float kTauScale = 64.0;  // 1 LSB = 1/64 d'épaisseur optique ; saturation à 16 (opacité 1 - 1e-7)
+const float kTauScale = 64.0;
 
-// Archétypes voxélisés : albédo, opacité d'UNE plante dans un voxel de 8 m (fraction de la section
-// couverte), hauteur (m, × échelle de l'instance), wrap (feuillage qui diffuse vers l'arrière).
 const vec3 kTreeAlbedo  = vec3(0.04, 0.11, 0.04);
 const vec3 kShrubAlbedo = vec3(0.08, 0.17, 0.05);
 const vec3 kRockAlbedo  = vec3(0.25, 0.24, 0.22);
 const float kPlantWrap  = 0.5;
 
-// Éclairement (lux) reçu en p, de normale n, ombré dans la grille précédente.
-// wrap > 0 : éclairage "enveloppant" (feuillage qui diffuse la lumière vers l'arrière).
+vec4  ActiveGridMin()   { return uClipLevel == 0 ? uVoxel.uFineGridMin : uVoxel.uGridMin; }
+float ActiveVoxelSize() { return ActiveGridMin().w; }
+
+float SampleInjectTerrainShadow(vec3 p, vec3 L) {
+    if (uTerrainShadowValid == 0 || L.y <= -0.02 || dot(L, uTerrainShadowLight) < 0.99) return 1.0;
+    vec2 uv = (p.xz - uTerrainShadowOrigin) / max(uTerrainShadowExtent, 1.0);
+    if (any(lessThanEqual(uv, vec2(0.0))) || any(greaterThanEqual(uv, vec2(1.0)))) return 1.0;
+    vec2 s = textureLod(uVoxelTerrainShadow, uv, 0.0).rg;
+    if (s.x < -1500.0) return 1.0;
+    float pen = max(uTerrainShadowTexel * 0.65, 3.0);
+    return smoothstep(s.x - pen, s.x + pen, p.y + 4.0);
+}
+
+float SampleInjectCloudShadow(vec3 p, vec3 L) {
+    float fallback = 1.0 - smoothstep(0.35, 0.98, uEnv.weatherExtra.x);
+    if (uCloudShadowValid == 0 || dot(L, uCloudShadowLight) < 0.99) return fallback;
+    vec3  Lm = normalize(vec3(uCloudShadowLight.x, max(uCloudShadowLight.y, 0.08), uCloudShadowLight.z));
+    vec2  xz = p.xz + Lm.xz * ((uCloudLayerAltitude - p.y) / Lm.y);
+    vec2  uv = (xz - uCloudShadowOrigin) / max(uCloudShadowExtent, 1.0) + 0.5;
+    if (any(lessThan(uv, vec2(0.0))) || any(greaterThan(uv, vec2(1.0)))) return fallback;
+    return textureLod(uVoxelCloudShadow, uv, 0.0).r;
+}
+
+// Éclairement (lux) reçu en p, de normale n, ombré par relief macro, nuages et clipmap précédent (2e rebond).
 vec3 InjectedIrradiance(vec3 p, vec3 n, float wrap) {
-    float voxel     = VoxelSize();
+    float voxel     = ActiveVoxelSize();
     bool  prevValid = uVoxel.uPrevGridMin.w > 0.5;
-    vec3  prevMin   = uVoxel.uPrevGridMin.xyz;
-    vec3  origin    = p + n * (0.75 * voxel);
+    float startD    = 0.75 * voxel;
+    vec3  origin    = p + n * startD;
     vec3  E         = vec3(0.0);
 
     vec3  sunDir = normalize(envSunDirection());
     float sunNdl = (dot(n, sunDir) + wrap) / (1.0 + wrap);
     if (sunDir.y > -0.02 && sunNdl > 0.0) {
-        float vis = prevValid ? VoxelConeVisibility(prevMin, origin, sunDir, 0.04, 0.75 * voxel, 2000.0, 24) : 1.0;
+        float vis = SampleInjectTerrainShadow(p, sunDir) * SampleInjectCloudShadow(p, sunDir);
+        if (prevValid && vis > 0.005) {
+            float coneOcc = VoxelConeRadianceClipmap(origin, sunDir, 0.04, startD, 2000.0, 22, voxel, true).a;
+            vis *= (1.0 - coneOcc);
+        }
         E += SunIlluminanceTOA() * LightTransmittance(p.y, sunDir, SunAngularRadius()) * sunNdl * vis;
     }
 
-    // La lune ne compte que lorsque le soleil est couché (sinon négligeable : économise un cône).
     vec3  moonDir = normalize(envMoonDirection());
     float moonNdl = (dot(n, moonDir) + wrap) / (1.0 + wrap);
     if (sunDir.y < 0.05 && moonDir.y > -0.02 && moonNdl > 0.0) {
-        float vis = prevValid ? VoxelConeVisibility(prevMin, origin, moonDir, 0.04, 0.75 * voxel, 2000.0, 24) : 1.0;
+        float vis = SampleInjectTerrainShadow(p, moonDir) * SampleInjectCloudShadow(p, moonDir);
+        if (prevValid && vis > 0.005) {
+            float coneOcc = VoxelConeRadianceClipmap(origin, moonDir, 0.04, startD, 2000.0, 22, voxel, true).a;
+            vis *= (1.0 - coneOcc);
+        }
         E += MoonIlluminanceTOA() * LightTransmittance(p.y, moonDir, MoonAngularRadius()) * moonNdl * vis;
     }
 
-    // Ciel : éclairement hémisphérique ≈ π × luminance moyenne, occulté par un cône large vers le haut.
-    vec3  skyDir = normalize(n + vec3(0.0, 1.0, 0.0));
-    float skyVis = prevValid ? VoxelConeVisibility(prevMin, origin, skyDir, 0.577, 0.5 * voxel, 256.0, 8) : 1.0;
-    E += PI * SkyAverage() * skyVis * (0.5 + 0.5 * n.y);
+    // Ciel hémisphérique + rebond diffus multi-cônes issu du clipmap précédent (sol et canopée environnants).
+    vec3  bounce = vec3(0.0);
+    float skyVis = 1.0;
+    if (prevValid) {
+        vec3 T = normalize(cross(abs(n.y) < 0.99 ? vec3(0.0, 1.0, 0.0) : vec3(1.0, 0.0, 0.0), n));
+        vec3 B = cross(n, T);
+        const float kSinTilt = 0.866;
+        const float kCosTilt = 0.5;
+        vec3 dirs[5] = vec3[5](
+            n,
+            n * kCosTilt + T * kSinTilt,
+            n * kCosTilt - T * kSinTilt,
+            n * kCosTilt + B * kSinTilt,
+            n * kCosTilt - B * kSinTilt
+        );
+        const float w[5] = float[5](1.0 / 3.0, 1.0 / 6.0, 1.0 / 6.0, 1.0 / 6.0, 1.0 / 6.0);
+        skyVis = 0.0;
+        for (int i = 0; i < 5; ++i) {
+            vec4 c = VoxelConeRadianceClipmap(origin, dirs[i], 0.577, startD, 180.0, 6, voxel, true);
+            bounce += w[i] * c.rgb;
+            skyVis += w[i] * (1.0 - c.a);
+        }
+    }
+    E += PI * (bounce * uMultiBounceStrength + skyVis * SkyAverage() * (0.5 + 0.5 * n.y));
     return E;
 }
 
@@ -101,18 +145,18 @@ vec3 InjectedIrradiance(vec3 p, vec3 n, float wrap) {
 // Passe 0 : terrain
 // -----------------------------------------------------------------------------
 void InjectTerrainColumn(uint column) {
-    float voxel   = VoxelSize();
-    int   columns = int(CHUNK_SIZE_METERS / voxel + 0.5);  // 32 colonnes par côté
+    vec4  gMin    = ActiveGridMin();
+    float voxel   = gMin.w;
+    int   columns = int(CHUNK_SIZE_METERS / voxel + 0.5);
     if (column >= uint(columns * columns)) return;
 
     ivec2 c        = ivec2(int(column) % columns, int(column) / columns);
-    vec2  local    = (vec2(c) + 0.5) * voxel;                   // centre de la colonne dans le chunk (m)
+    vec2  local    = (vec2(c) + 0.5) * voxel;
     vec3  colWorld = uChunkOffset + vec3(local.x, 0.0, local.y);
     ivec3 dim      = imageSize(uGridOut);
-    ivec2 g        = ivec2(floor((colWorld.xz - uVoxel.uGridMin.xz) / voxel));
+    ivec2 g        = ivec2(floor((colWorld.xz - gMin.xz) / voxel));
     if (any(lessThan(g, ivec2(0))) || any(greaterThanEqual(g, dim.xz))) return;
 
-    // Hauteur et normale moyennes de la colonne : 4 échantillons bilinéaires à ±voxel/4 ≈ boîte de 8 m.
     vec2  uv = local / CHUNK_SIZE_METERS;
     float q  = 0.25 * voxel / CHUNK_SIZE_METERS;
     vec4  hn = 0.25 * (textureLod(uHeightNormal, uv + vec2(-q, -q), 0.0) + textureLod(uHeightNormal, uv + vec2(q, -q), 0.0)
@@ -120,7 +164,6 @@ void InjectTerrainColumn(uint column) {
     float h  = hn.r;
     vec3  N  = normalize(hn.gba);
 
-    // Plus basse surface voisine : les voxels au-dessus sont des flancs exposés (falaises) -> peau.
     float s = voxel / CHUNK_SIZE_METERS;
     float hMinNeighbor = min(min(textureLod(uHeightNormal, uv + vec2(s, 0.0), 0.0).r,
                                  textureLod(uHeightNormal, uv - vec2(s, 0.0), 0.0).r),
@@ -128,12 +171,11 @@ void InjectTerrainColumn(uint column) {
                                  textureLod(uHeightNormal, uv - vec2(0.0, s), 0.0).r));
     hMinNeighbor = min(hMinNeighbor, h);
 
-    float gridY0 = uVoxel.uGridMin.y;
+    float gridY0 = gMin.y;
     int   yTop   = min(int(floor((h - gridY0) / voxel)), dim.y - 1);
-    if (yTop < 0) return;  // terrain entièrement sous la grille
+    if (yTop < 0) return;
     int   ySkin  = int(floor((hMinNeighbor - gridY0) / voxel)) - 1;
 
-    // Matériau identique à la G-pass (humidité et neige comprises).
     TerrainMaterial m = EvaluateTerrainMaterial(uBiomeHydro, uv, N, h);
     vec3  albedo = m.albedo;
     vec3  surf   = vec3(colWorld.x, h, colWorld.z);
@@ -148,24 +190,24 @@ void InjectTerrainColumn(uint column) {
 }
 
 // -----------------------------------------------------------------------------
-// Passes 1 et 2 : végétation
+// Passes 1 et 2 : végétation (volumes d'opacité analytiques par archétype)
 // -----------------------------------------------------------------------------
 uint VoxelIndex(ivec3 v, ivec3 dim) { return uint(v.x + dim.x * (v.y + dim.y * v.z)); }
 
-// Premier voxel (XZ) du chunk dans la grille : coin du chunk et grille sont alignés sur 8 m.
-ivec2 ChunkFirstColumn() { return ivec2(round((uChunkOffset.xz - uVoxel.uGridMin.xz) / VoxelSize())); }
+ivec2 ChunkFirstColumn() {
+    vec4 gMin = ActiveGridMin();
+    return ivec2(round((uChunkOffset.xz - gMin.xz) / gMin.w));
+}
 
-// Ajout saturé dans un champ de 10 bits. min(a + b, max) est commutatif et associatif pour des valeurs
-// positives : la valeur finale est la même quel que soit l'ordre des threads (déterministe).
 void AccumulateTau(uint index, uint field, float tau) {
     uint delta = uint(tau * kTauScale + 0.5);
     if (delta == 0u) return;
     uint shift = field * kTauBits;
     uint mask  = kTauMax << shift;
     uint old   = foliageAccum[index];
-    for (int i = 0; i < 256; ++i) {  // borne de sûreté : un essai suffit presque toujours
+    for (int i = 0; i < 256; ++i) {
         uint cur = (old & mask) >> shift;
-        if (cur == kTauMax) return;  // déjà saturé (opaque)
+        if (cur == kTauMax) return;
         uint desired = (old & ~mask) | (min(cur + delta, kTauMax) << shift);
         uint seen    = atomicCompSwap(foliageAccum[index], old, desired);
         if (seen == old) return;
@@ -190,35 +232,77 @@ void AccumulateFoliageInstance(uint id) {
     int archetype = int(inst.params.y + 0.5);
     if (archetype == FOLIAGE_GRASS) return;
 
-    uint  field = 0u;  float height = 7.0, opacity = 0.20;                           // arbre
-    if (archetype == FOLIAGE_SHRUB) { field = 1u; height = 1.2; opacity = 0.06; }
-    if (archetype == FOLIAGE_ROCK)  { field = 2u; height = 0.9; opacity = 0.12; }
-    height  *= inst.positionScale.w;
-    opacity  = clamp(opacity * uFoliageDensity, 0.0, 0.999);
-    if (opacity <= 0.0) return;
+    uint  field  = 0u;
+    float height = 7.0;
+    float baseOp = (uClipLevel == 0) ? 0.78 : 0.34;
+    if (archetype == FOLIAGE_SHRUB) {
+        field  = 1u;
+        height = 1.2;
+        baseOp = (uClipLevel == 0) ? 0.48 : 0.10;
+    }
+    if (archetype == FOLIAGE_ROCK) {
+        field  = 2u;
+        height = 0.9;
+        baseOp = (uClipLevel == 0) ? 0.70 : 0.18;
+    }
 
-    // Colonne bornée au chunk : la passe 2 de CE chunk résout exactement ses 32 × 32 colonnes (une entrée
-    // jamais résolue resterait dans le tampon d'une frame à l'autre).
-    float voxel   = VoxelSize();
-    int   columns = int(CHUNK_SIZE_METERS / voxel + 0.5);
-    ivec3 dim     = imageSize(uGridOut);
-    ivec2 local   = clamp(ivec2(floor(inst.positionScale.xz / voxel)), ivec2(0), ivec2(columns - 1));
-    ivec2 g       = ChunkFirstColumn() + local;
+    float scale = inst.positionScale.w;
+    height *= scale;
+
+    vec4  gMin     = ActiveGridMin();
+    float voxel    = gMin.w;
+    int   columns  = int(CHUNK_SIZE_METERS / voxel + 0.5);
+    ivec3 dim      = imageSize(uGridOut);
+    ivec2 firstCol = ChunkFirstColumn();
+    ivec2 local    = clamp(ivec2(floor(inst.positionScale.xz / voxel)), ivec2(0), ivec2(columns - 1));
+    ivec2 g        = firstCol + local;
     if (any(lessThan(g, ivec2(0))) || any(greaterThanEqual(g, dim.xz))) return;
 
+    ivec2 minCol = max(firstCol, ivec2(0));
+    ivec2 maxCol = min(firstCol + ivec2(columns - 1), dim.xz - 1);
+
     float baseY  = uChunkOffset.y + inst.positionScale.y;
-    float gridY0 = uVoxel.uGridMin.y;
+    float gridY0 = gMin.y;
     int   y0     = max(int(floor((baseY - gridY0) / voxel)), uFoliageYRange.x);
     int   y1     = min(int(floor((baseY + height - gridY0) / voxel)), uFoliageYRange.y);
+
     for (int y = y0; y <= y1; ++y) {
         float vy0     = gridY0 + float(y) * voxel;
         float overlap = clamp(min(baseY + height, vy0 + voxel) - max(baseY, vy0), 0.0, voxel) / voxel;
-        AccumulateTau(VoxelIndex(ivec3(g.x, y, g.y), dim), field, -log(1.0 - opacity * overlap));
+        float hFrac   = clamp((vy0 + 0.5 * voxel - baseY) / max(height, 0.1), 0.0, 1.0);
+
+        float profileOp = baseOp;
+        float crownSpread = 0.0;
+        if (archetype == FOLIAGE_TREE && uClipLevel == 0) {
+            // Profil volumique analytique : tronc étroit en bas, houppier dense conique en haut.
+            float crownW = smoothstep(0.18, 0.42, hFrac) * (1.0 - 0.55 * smoothstep(0.70, 1.0, hFrac));
+            profileOp    = mix(0.28, baseOp, crownW);
+            if (scale > 1.05 && crownW > 0.25) {
+                crownSpread = crownW * clamp(scale - 0.9, 0.0, 1.0) * 0.28;
+            }
+        }
+
+        float op = clamp(profileOp * uFoliageDensity * overlap, 0.0, 0.999);
+        if (op > 0.0) {
+            AccumulateTau(VoxelIndex(ivec3(g.x, y, g.y), dim), field, -log(1.0 - op));
+        }
+        if (crownSpread > 0.0) {
+            float opN = clamp(crownSpread * uFoliageDensity * overlap, 0.0, 0.999);
+            float tauN = -log(1.0 - opN);
+            const ivec2 kNbr[4] = ivec2[4](ivec2(1, 0), ivec2(-1, 0), ivec2(0, 1), ivec2(0, -1));
+            for (int k = 0; k < 4; ++k) {
+                ivec2 gn = g + kNbr[k];
+                if (all(greaterThanEqual(gn, minCol)) && all(lessThanEqual(gn, maxCol))) {
+                    AccumulateTau(VoxelIndex(ivec3(gn.x, y, gn.y), dim), field, tauN);
+                }
+            }
+        }
     }
 }
 
 void ResolveFoliageVoxel(uint id) {
-    float voxel   = VoxelSize();
+    vec4  gMin    = ActiveGridMin();
+    float voxel   = gMin.w;
     int   columns = int(CHUNK_SIZE_METERS / voxel + 0.5);
     int   perY    = columns * columns;
     int   y       = uFoliageYRange.x + int(id) / perY;
@@ -233,7 +317,7 @@ void ResolveFoliageVoxel(uint id) {
     uint  idx  = VoxelIndex(v, dim);
     uint  bits = foliageAccum[idx];
     if (bits == 0u) return;
-    foliageAccum[idx] = 0u;  // le tampon redevient nul pour la frame suivante
+    foliageAccum[idx] = 0u;
 
     vec3  tau    = vec3(bits & kTauMax, (bits >> kTauBits) & kTauMax, (bits >> (2u * kTauBits)) & kTauMax) / kTauScale;
     float tauSum = tau.x + tau.y + tau.z;
@@ -241,14 +325,12 @@ void ResolveFoliageVoxel(uint id) {
     vec3  albedo = (tau.x * kTreeAlbedo + tau.y * kShrubAlbedo + tau.z * kRockAlbedo) / tauSum;
     float wrap   = kPlantWrap * (tau.x + tau.y) / tauSum;
 
-    // Éclairage une fois par voxel de végétation (et non par plante).
-    vec2 center   = uVoxel.uGridMin.xz + (vec2(g) + 0.5) * voxel;
-    vec3 p        = vec3(center.x, uVoxel.uGridMin.y + (float(y) + 0.5) * voxel, center.y);
+    vec2 center   = gMin.xz + (vec2(g) + 0.5) * voxel;
+    vec3 p        = vec3(center.x, gMin.y + (float(y) + 0.5) * voxel, center.y);
     albedo        = mix(albedo, kDustAlbedo, 0.4 * DustCoverage(1.0));
-    albedo        = mix(albedo, kSnowAlbedo, 0.5 * SnowCoverage(p.y, 1.0));  // neige sur les houppiers (G-pass : faces du haut)
+    albedo        = mix(albedo, kSnowAlbedo, 0.5 * SnowCoverage(p.y, 1.0));
     vec3 radiance = min(albedo / PI * InjectedIrradiance(p, vec3(0.0, 1.0, 0.0), wrap), vec3(kMaxRadiance));
 
-    // Composition "over" pré-multipliée derrière le terrain déjà écrit (un seul thread par voxel).
     vec4 cur = imageLoad(uGridOut, v);
     imageStore(uGridOut, v, vec4(cur.rgb + radiance * o * (1.0 - cur.a), cur.a + o * (1.0 - cur.a)));
 }

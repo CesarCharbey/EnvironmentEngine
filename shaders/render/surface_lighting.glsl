@@ -419,12 +419,16 @@ float VoxelShadow(vec3 P, vec3 N, vec3 L) { return VoxelShadow(P, N, L, 0.5); }
 vec3  gVxgiRadiance = vec3(0.0);
 float gVxao         = 1.0;
 
-bool VoxelDiffuse(vec3 P, vec3 N, out vec3 radiance, out float visibility) {
+bool VoxelDiffuse(vec3 P, vec3 N, float noise, out vec3 radiance, out float visibility) {
     radiance   = vec3(0.0);
     visibility = 1.0;
     if (!uVoxelGI || !VoxelGridUsable(P)) return false;
 
-    vec3 T = normalize(cross(abs(N.y) < 0.99 ? vec3(0.0, 1.0, 0.0) : vec3(1.0, 0.0, 0.0), N));
+    vec3 T0 = normalize(cross(abs(N.y) < 0.99 ? vec3(0.0, 1.0, 0.0) : vec3(1.0, 0.0, 0.0), N));
+    vec3 B0 = cross(N, T0);
+    float ang = noise * 6.2831853;
+    float ca = cos(ang), sa = sin(ang);
+    vec3 T = ca * T0 + sa * B0;
     vec3 B = cross(N, T);
     const float kTanHalf = 0.577;
     const float kSinTilt = 0.866, kCosTilt = 0.5;  // 60°
@@ -432,11 +436,16 @@ bool VoxelDiffuse(vec3 P, vec3 N, out vec3 radiance, out float visibility) {
                                N * kCosTilt + B * kSinTilt, N * kCosTilt - B * kSinTilt);
     const float w[5] = float[5](1.0 / 3.0, 1.0 / 6.0, 1.0 / 6.0, 1.0 / 6.0, 1.0 / 6.0);  // ∝ cos, somme = 1
 
-    float voxel  = VoxelSize();
-    vec3  origin = P + N * voxel;  // hors du voxel de surface (sinon auto-occlusion)
+    float l0W       = FineVoxelEdgeWeight(P);
+    float v0        = FineVoxelSize() > 0.0 ? FineVoxelSize() : VoxelSize();
+    float v1        = VoxelSize();
+    vec3  origin    = P + N * mix(v1, 1.05 * v0, l0W);
+    float startDist = mix(0.5 * v1, 0.65 * v0, l0W);
+    float minDiam   = mix(v1, v0, l0W);
+    int   maxSteps  = l0W > 0.01 ? 12 : 8;
     visibility = 0.0;
     for (int i = 0; i < 5; ++i) {
-        vec4 c = VoxelConeRadiance(uVoxel.uGridMin.xyz, origin, dirs[i], kTanHalf, 0.5 * voxel, 256.0, 8);
+        vec4 c = VoxelConeRadianceClipmap(origin, dirs[i], kTanHalf, startDist, 256.0, maxSteps, minDiam, false);
         // Part du cône qui voit le ciel : l'IBL (nuages compris, cf. ibl_capture.comp) quand elle existe ;
         // l'irradiance dans l'axe du cône (convention E/π) approche la radiance moyenne d'un cône de 60°.
         vec3 sky = uIblAvailable ? texture(uIblIrradiance, dirs[i]).rgb : SkyLuminanceAbove(dirs[i]);
@@ -446,17 +455,21 @@ bool VoxelDiffuse(vec3 P, vec3 N, out vec3 radiance, out float visibility) {
     return true;
 }
 
+bool VoxelDiffuse(vec3 P, vec3 N, out vec3 radiance, out float visibility) {
+    return VoxelDiffuse(P, N, 0.5, radiance, visibility);
+}
+
 // Éclairage ambiant : radiance diffuse (E/π) et radiance spéculaire déjà pondérée par la BRDF.
-void Ambient(Surface s, vec3 P, vec3 V, out vec3 diffuse, out vec3 specular) {
+void Ambient(Surface s, vec3 P, vec3 V, float noise, out vec3 diffuse, out vec3 specular) {
     float NoV = max(dot(s.N, V), 1e-4);
     vec3  R   = reflect(-V, s.N);
 
-    // VXGI disponible : il remplace le diffus (IBL ou repli sky-view) et occulte le spéculaire.
+    // VXGI disponible : il fond en douceur vers l'IBL (ou repli sky-view) aux bords du clipmap L1.
     vec3  vxRadiance;
     float vxVisibility;
-    bool  hasVoxelGI = VoxelDiffuse(P, s.N, vxRadiance, vxVisibility);
-    gVxgiRadiance = vxRadiance;
-    gVxao         = vxVisibility;
+    bool  hasVoxelGI = VoxelDiffuse(P, s.N, noise, vxRadiance, vxVisibility);
+    float l1W        = hasVoxelGI ? CoarseVoxelEdgeWeight(P) : 0.0;
+    float farVis     = mix(1.0, vxVisibility, l1W);
 
     if (uIblAvailable) {
         // Split-sum (Karis 2013)
@@ -464,15 +477,11 @@ void Ambient(Surface s, vec3 P, vec3 V, out vec3 diffuse, out vec3 specular) {
         float maxLod = float(textureQueryLevels(uIblPrefiltered) - 1);
         vec3 prefiltered = textureLod(uIblPrefiltered, R, s.roughness * maxLod).rgb;
         vec2 brdf = texture(uIblBrdfLut, vec2(NoV, s.roughness)).rg;
-        diffuse  = (hasVoxelGI ? vxRadiance : irradiance) * s.diffuseColor;
-        specular = prefiltered * (s.f0 * brdf.x + brdf.y) * (hasVoxelGI ? vxVisibility : 1.0);
-    } else if (hasVoxelGI) {
-        // VXGI : rebond coloré des voxels + ciel non occulté ; le spéculaire (ciel réfléchi) est occulté
-        // par la visibilité du ciel (VXAO), faute de cône de réflexion dédié.
-        vec3 specL = mix(SkyLuminanceAbove(R) * vxVisibility, vxRadiance, s.alpha);
-        vec2 ab = EnvBrdfApprox(NoV, s.roughness);
-        diffuse  = vxRadiance * s.diffuseColor;
-        specular = specL * (s.f0 * ab.x + ab.y);
+        vec3 farRad = mix(irradiance, vxRadiance, l1W);
+        gVxgiRadiance = farRad;
+        gVxao         = farVis;
+        diffuse  = farRad * s.diffuseColor;
+        specular = prefiltered * (s.f0 * brdf.x + brdf.y) * farVis;
     } else {
         // Repli physique sur la sky-view (mêmes unités cd/m² que le ciel affiché).
         // Ambiant hémisphérique doux : ciel (moyenne + direction de la normale) au-dessus, rebond du sol
@@ -490,10 +499,15 @@ void Ambient(Surface s, vec3 P, vec3 V, out vec3 diffuse, out vec3 specular) {
         vec3  groundL = AtmoValid() ? uAtmo.uGroundAlbedoAndTurb.xyz * groundE / PI : vec3(0.0);
         vec3  diffuseRadiance = skyL * skyVis + groundL * (1.0 - skyVis);
 
-        // Spéculaire : ciel dans la direction réfléchie, flouté vers le diffus quand la rugosité monte.
-        vec3 specL = mix(SkyLuminanceAbove(R), diffuseRadiance, s.alpha);
+        vec3 farRad = mix(diffuseRadiance, vxRadiance, l1W);
+        gVxgiRadiance = farRad;
+        gVxao         = farVis;
+
+        // Spéculaire : ciel dans la direction réfléchie occulté progressivement par farVis dans L1,
+        // flouté vers le diffus quand la rugosité monte.
+        vec3 specL = mix(SkyLuminanceAbove(R) * farVis, farRad, s.alpha);
         vec2 ab = EnvBrdfApprox(NoV, s.roughness);
-        diffuse  = diffuseRadiance * s.diffuseColor;
+        diffuse  = farRad * s.diffuseColor;
         specular = specL * (s.f0 * ab.x + ab.y);
     }
 
@@ -505,6 +519,10 @@ void Ambient(Surface s, vec3 P, vec3 V, out vec3 diffuse, out vec3 specular) {
     } else {
         specular *= s.ao;
     }
+}
+
+void Ambient(Surface s, vec3 P, vec3 V, out vec3 diffuse, out vec3 specular) {
+    Ambient(s, P, V, 0.5, diffuse, specular);
 }
 
 // Luminance diffusée par le brouillard lui-même (milieu optiquement épais, albédo de diffusion ≈ 1) :

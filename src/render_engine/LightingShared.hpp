@@ -120,6 +120,8 @@ struct LightingShared {
     bool      iblAvailable         = false;
     bool      cloudShadowAvailable = false;
     bool      voxelAvailable       = false;
+    bool      voxelFineAvailable   = false;
+    GLuint    voxelGridFineTex     = 0;
     bool      focusAvailable       = false;
     glm::vec3 focusChunkOrigin{0.0f};
     bool      dataView             = false;  ///< vue de debug « données brutes » : pas d'exposition
@@ -190,10 +192,14 @@ inline void BindSurfaceLightingResources(const core::RenderBlackboard& bb) {
     bb.BindTexture(env::bb::CloudShadowMap,         tex::CloudShadow);
     // Lecture seule de la carte de hauteur du chunk focus (slot Dev 1 existant) : ombres du relief.
     bb.BindTexture(env::bb::WorldFocusHeightNormal, tex::HeightNormal);
-    // VXGI : grille publiée ce frame ; son placement est dans UBO_VoxelParams (lié par le producteur).
+    // VXGI : grilles publiées (L1 = 8 m via blackboard, L0 fin = 2 m sur slot Dev 2 libre).
     bb.BindTexture(env::bb::VoxelGrid,              tex::VoxelGrid);
-    // Ombre macro du relief (TerrainShadowSystem) sur slot Dev 2 libre :
     const LightingShared& sh = SharedLighting();
+    const GLuint fineVoxTex = (sh.voxelFineAvailable && sh.voxelGridFineTex != 0)
+                                ? sh.voxelGridFineTex
+                                : bb.FallbackTexture(bb::Fallback::Black3D).id;
+    glBindTextureUnit(tex::CloudDetailNoise, fineVoxTex);
+    // Ombre macro du relief (TerrainShadowSystem) sur slot Dev 2 libre :
     const GLuint tsTex = (sh.terrainShadowEnabled && sh.terrainShadowValid && sh.terrainShadowTex != 0)
                            ? sh.terrainShadowTex
                            : bb.FallbackTexture(bb::Fallback::Black).id;
