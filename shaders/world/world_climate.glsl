@@ -90,9 +90,14 @@ ClimateData evalClimate(vec2 worldPos) {
     float alpineBlob = smoothstep(0.58, 0.92, c.tectonic);
     c.alpineMask     = inlandMask * max(alpineBlob, beltMask * 0.75);
 
-    // Bassins de marais : uniquement en basses terres côtières très humides (proches de oceanLevel)
-    float lowBasin = smoothstep(0.30, 0.35, c.continentalness) * (1.0 - smoothstep(0.40, 0.46, c.continentalness));
-    c.swamp = lowBasin * smoothstep(0.64, 0.80, c.moisture) * (1.0 - max(c.plateauMask, c.alpineMask));
+    // Bassins de marais : uniquement sur vraies plaines côtières basses (jamais sur plateaux hauts ni falaises)
+    float nearCoast = 1.0 - smoothstep(0.12, 0.34, edgeNorm);
+    float aboveSea  = smoothstep(0.30, 0.36, c.continentalness);
+    float flatCoast = 1.0 - smoothstep(0.38, 0.52, innerCont);
+    float lowReg    = clamp(perlin(climatePos / (uContinentScale * 0.42) + vec2(11.4, 27.8)) * 1.25 + 0.5, 0.0, 1.0);
+    float lowRelief = 1.0 - smoothstep(0.35, 0.58, lowReg);
+    float noMtn     = 1.0 - smoothstep(0.0, 0.18, max(c.plateauMask, c.alpineMask));
+    c.swamp         = nearCoast * aboveSea * flatCoast * lowRelief * noMtn * smoothstep(0.50, 0.76, c.moisture);
 
     // Répartition climatique des biomes végétaux
     float desertMask = smoothstep(0.42, 0.24, c.moisture) * smoothstep(0.42, 0.62, c.temp);

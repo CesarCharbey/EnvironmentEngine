@@ -36,7 +36,7 @@ float evalFinalHeight(vec2 worldPos, out ClimateData outC, out float outRiverSDF
                   + evalAlpineRelief(warpedPos, outC.alpineMask);
 
     float h = applyDrainageValleyAndRiver(worldPos, hMacro, hDetail, outC, outRiverSDF, outHoleMask);
-    h = applySwampBasin(worldPos, h, outC);
+    h = applySwampBasin(worldPos, h, outC, outRiverSDF);
     return h;
 }
 
@@ -73,7 +73,9 @@ void main() {
 
     float slope          = 1.0 - normal.y;
     int   biome          = (holeMask > 0.5) ? -1 : pickDominantBiome(c, h, slope);
-    float marshSDF       = clamp((0.42 - c.swamp) * 60.0, -RIVER_SDF_FAR, RIVER_SDF_FAR);
+    float swampZoneSdf   = (0.38 - c.swamp) * 60.0;
+    float waterEdgeSdf   = (h - (uSwampLevel + 0.05)) * 8.0;
+    float marshSDF       = clamp(max(swampZoneSdf, waterEdgeSdf), -RIVER_SDF_FAR, RIVER_SDF_FAR);
     float surfaceWetness = evalSurfaceWetness(c, riverSDF, slope);
 
     imageStore(uBiomeHydroOut, texelCoord, vec4(float(biome), riverSDF, marshSDF, surfaceWetness));

@@ -236,9 +236,15 @@ ClimateSample EvalClimateCpu(glm::vec2 worldPos, const WorldGenParams& p) {
     c.alpineMask           = inlandMask * std::max(alpineBlob, beltMask * 0.75f);
     c.mountainStrength     = std::max(c.alpineMask, c.plateauMask * 0.9f);
 
-    const float lowBasin = glm::smoothstep(0.30f, 0.35f, c.continentalness)
-                         * (1.0f - glm::smoothstep(0.40f, 0.46f, c.continentalness));
-    c.swamp = lowBasin * glm::smoothstep(0.64f, 0.80f, c.moisture) * (1.0f - std::max(c.plateauMask, c.alpineMask));
+    const float nearCoast  = 1.0f - glm::smoothstep(0.12f, 0.34f, edgeNorm);
+    const float aboveSea   = glm::smoothstep(0.30f, 0.36f, c.continentalness);
+    const float flatCoast  = 1.0f - glm::smoothstep(0.38f, 0.52f, innerCont);
+    const float lowReg     = glm::clamp(
+        PerlinCpu(climatePos / (p.continentScale * 0.42f) + glm::vec2(11.4f, 27.8f), p.seed) * 1.25f + 0.5f, 0.0f, 1.0f);
+    const float lowRelief  = 1.0f - glm::smoothstep(0.35f, 0.58f, lowReg);
+    const float noMtn      = 1.0f - glm::smoothstep(0.0f, 0.18f, std::max(c.plateauMask, c.alpineMask));
+    c.swamp                = nearCoast * aboveSea * flatCoast * lowRelief * noMtn
+                           * glm::smoothstep(0.50f, 0.76f, c.moisture);
 
     c.desert = glm::smoothstep(0.42f, 0.24f, c.moisture) * glm::smoothstep(0.42f, 0.62f, c.temp);
     c.jungle = glm::smoothstep(0.62f, 0.78f, c.moisture) * glm::smoothstep(0.52f, 0.72f, c.temp);
@@ -285,11 +291,15 @@ float EvalMacroBaseHeightCpu(glm::vec2 worldPos, const WorldGenParams& p, Climat
     const float valleyDepth = (1.0f - glm::smoothstep(0.0f, 0.18f, valleyRaw))
                             * glm::smoothstep(0.18f, 0.55f, plateauShape) * 150.0f;
 
+    const float swampPlain = glm::smoothstep(0.02f, 0.45f, c.swamp);
     float hBaseLand = p.oceanLevel + 4.0f + plateauShape * 660.0f - valleyDepth
-                    + (1.0f - c.beachAllow) * glm::smoothstep(0.30f, 0.36f, c.continentalness) * 35.0f;
+                    + (1.0f - c.beachAllow) * glm::smoothstep(0.30f, 0.36f, c.continentalness) * 35.0f * (1.0f - swampPlain);
     const float inlandFloor =
         p.oceanLevel + 2.0f + glm::smoothstep(0.34f, 0.55f, c.continentalness) * (p.beachMaxHeight + 18.0f);
     hBaseLand = std::max(hBaseLand, inlandFloor);
+
+    const float hMarshBase = std::max(p.swampLevel + 0.15f, p.oceanLevel + 0.8f);
+    hBaseLand              = glm::mix(hBaseLand, hMarshBase, swampPlain);
 
     float h = glm::mix(hOcean, hBaseLand, landMask);
 
@@ -345,21 +355,29 @@ float EvalTerrainHeightCpu(glm::vec2 worldPos, const WorldGenParams& p, ClimateS
             const float n = glm::clamp(FbmSmoothCpu(worldPos / (p.mountainScale * 0.48f), 4, p) * 1.45f + 0.5f, 0.0f, 1.0f);
             relief += (c.forest + c.jungle) * (n * 95.0f);
         }
+        const float swampDamp  = 1.0f - glm::smoothstep(0.0f, 0.48f, c.swamp);
+        const float coastShelf = glm::smoothstep(0.30f, 0.36f, c.continentalness)
+                               * (1.0f - glm::smoothstep(0.45f, 0.65f, c.continentalness));
+        const float calmPlain  = glm::mix(1.0f, 0.28f,
+                                          coastShelf * glm::smoothstep(0.42f, 0.72f, c.moisture)
+                                              * (1.0f - std::max(c.plateauMask, c.alpineMask)));
         const float detailMask = landFactor * glm::mix(0.25f, 1.0f, glm::smoothstep(0.32f, 0.42f, c.continentalness))
-                               * (1.0f - 0.85f * c.swamp);
+                               * swampDamp * calmPlain;
         const glm::vec2 dPos = worldPos
                              + glm::vec2(FbmSmoothCpu(worldPos / 420.0f, 2, p),
                                          FbmSmoothCpu(worldPos / 420.0f + glm::vec2(9.1f, 4.3f), 2, p)) * 35.0f;
         const float meso = FbmSmoothCpu(dPos / 360.0f + glm::vec2(12.7f, 3.1f), 2, p)
                          * glm::mix(14.0f, 24.0f, std::max(c.forest + c.jungle, c.plateauMask));
-        h += (relief + meso * detailMask) * landFactor;
+        h += (relief * swampDamp * calmPlain + meso * detailMask) * landFactor;
     }
 
     const bool      needWarp  = c.plateauMask > 0.001f || c.alpineMask > 0.001f || c.continentalness > 0.38f;
     const glm::vec2 warpedPos = needWarp ? WarpCoordsCpu(worldPos, p) : worldPos;
 
     // 3. Monts isolés
-    const float hillInland = glm::smoothstep(0.38f, 0.50f, c.continentalness) * (1.0f - std::max(c.plateauMask, c.alpineMask));
+    const float hillInland = glm::smoothstep(0.38f, 0.50f, c.continentalness)
+                           * (1.0f - std::max(c.plateauMask, c.alpineMask))
+                           * (1.0f - glm::smoothstep(0.02f, 0.35f, c.swamp));
     if (hillInland > 0.001f) {
         const float spotNoise = PerlinCpu(warpedPos / (p.mountainScale * 1.05f) + glm::vec2(83.2f, 14.6f), p.seed);
         const float hillMask  = glm::smoothstep(0.26f, 0.72f, spotNoise);
@@ -411,11 +429,21 @@ float EvalTerrainHeightCpu(glm::vec2 worldPos, const WorldGenParams& p, ClimateS
         h += std::max(0.0f, tier2Detail + tier3);
     }
 
-    // 6. Cuvette de marais
+    // 6. Mosaïque de bayou (îlots émergés & chenaux peu profonds)
     if (c.swamp > 0.001f) {
-        const float basinBlend = glm::smoothstep(0.25f, 0.60f, c.swamp);
-        const float hSwamp     = std::max(p.swampLevel - 0.6f, p.oceanLevel + 0.3f);
-        h = glm::mix(h, hSwamp, basinBlend);
+        const float     basinBlend = glm::smoothstep(0.18f, 0.58f, c.swamp);
+        const float     waterBase  = std::max(p.swampLevel, p.oceanLevel + 0.5f);
+        const glm::vec2 chWarp     = worldPos
+                                   + glm::vec2(PerlinCpu(worldPos / 110.0f, p.seed),
+                                               PerlinCpu(worldPos / 110.0f + glm::vec2(5.2f, 8.7f), p.seed)) * 26.0f;
+        const float chN         = std::abs(PerlinCpu(chWarp / 85.0f + glm::vec2(3.4f, 11.2f), p.seed));
+        const float channel     = 1.0f - glm::smoothstep(0.0f, 0.22f, chN);
+        const float macroIsland = PerlinCpu(worldPos / 72.0f + glm::vec2(17.1f, 4.3f), p.seed) * 0.65f
+                                + PerlinCpu(worldPos / 26.0f + glm::vec2(8.4f, 21.7f), p.seed) * 0.35f;
+        const float microBump   = PerlinCpu(worldPos / 11.0f + glm::vec2(2.7f, 13.9f), p.seed) * 0.16f;
+        const float islandH     = std::max(waterBase + 0.38f + macroIsland * 1.15f + microBump - channel * 1.15f,
+                                           p.oceanLevel + 0.25f);
+        h = glm::mix(h, islandH, basinBlend);
     }
     return h;
 }

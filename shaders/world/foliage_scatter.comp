@@ -1,0 +1,272 @@
+#version 460 core
+// =============================================================================
+//  shaders/world/foliage_scatter.comp                                   [DEV 1]
+//  Placement GPU de la végétation par chunk (ADR-001) :
+//    * Grille stratifiée 128 x 128 cellules (2 m) sur [0, CHUNK_SIZE_METERS]^2
+//    * Lecture heightNormalTex (h, N) + biomeHydroTex (biome, riverSDF, marshSDF, wet)
+//    * Rejets : Hole Mask (biome < 0), océan, lit/berges de rivière, chenaux de marais,
+//      pentes fortes, limite altitudinale (treeline)
+//    * Sortie strictement partitionnée par archétype [0..3] (Grass, Shrub, Tree, Rock)
+//      compatible avec DeferredGPassSystem et VXGI (voxel_inject.comp).
+// =============================================================================
+#include "common/global_ubo.glsl"
+
+layout(local_size_x = 16, local_size_y = 16, local_size_z = 1) in;
+
+layout(std140, binding = UBO_FoliageParams) uniform FoliageParamsBlock {
+    vec4  densityMatrix[8];  // 8 biomes x 4 archetypes (x=Grass, y=Shrub, z=Tree, w=Rock)
+    vec4  placement0;        // x=globalDensity, y=cos(slopeMax), z=riverBankMargin, w=minScale
+    vec4  placement1;        // x=maxScale, y=cos(rockSlopeMax), z=oceanLevel, w=swampLevel
+    vec4  placement2;        // x=highMountainHeight, y=grassDensityScale, z=chunkLodFactor, w=0
+    ivec4 chunkInfo;         // xy=chunkCoord, z=seed, w=0
+    uvec4 partBase;          // index de debut dans SSBO_FoliageInstances par archetype
+    uvec4 partCap;           // capacite max par archetype
+} uFoliage;
+
+layout(binding = TEX_HeightNormal) uniform sampler2D uHeightNormal;
+layout(binding = TEX_BiomeHydro)   uniform sampler2D uBiomeHydro;
+
+layout(std430, binding = SSBO_FoliageInstances) writeonly buffer FoliageInstanceOut {
+    FoliageInstance instances[];
+};
+
+layout(std430, binding = SSBO_FoliageIndirectCmds) buffer FoliageCmdsOut {
+    DrawElementsIndirectCommand commands[];
+};
+
+layout(std430, binding = SSBO_FoliageCounters) buffer FoliageCountersOut {
+    uint attemptCounters[4];  // remis a zero avant chaque chunk
+    uint totalCounters[4];    // statistiques cumulees de la session / blackboard
+};
+
+// -----------------------------------------------------------------------------
+// Hashes déterministes & bruit continu en coordonnées monde
+// -----------------------------------------------------------------------------
+uint HashU32(uint x) {
+    x ^= x >> 16u;
+    x *= 0x7feb352du;
+    x ^= x >> 15u;
+    x *= 0x846ca68bu;
+    x ^= x >> 16u;
+    return x;
+}
+
+uint CellSeedHash(ivec2 worldCell, int seed, uint salt) {
+    uint h = uint(seed) * 0x9e3779b9u ^ (salt * 0x85ebca6bu);
+    h ^= uint(worldCell.x) * 0x27d4eb2du;
+    h  = HashU32(h);
+    h ^= uint(worldCell.y) * 0x165667b1u;
+    return HashU32(h);
+}
+
+float HashToFloat01(uint h) {
+    return float(h & 0x00FFFFFFu) * (1.0 / 16777216.0);
+}
+
+float ValueNoise2D(vec2 p, int seed) {
+    vec2 i = floor(p);
+    vec2 f = fract(p);
+    vec2 u = f * f * (3.0 - 2.0 * f);
+
+    ivec2 ci = ivec2(i);
+    float a = HashToFloat01(CellSeedHash(ci + ivec2(0, 0), seed, 701u));
+    float b = HashToFloat01(CellSeedHash(ci + ivec2(1, 0), seed, 701u));
+    float c = HashToFloat01(CellSeedHash(ci + ivec2(0, 1), seed, 701u));
+    float d = HashToFloat01(CellSeedHash(ci + ivec2(1, 1), seed, 701u));
+    return mix(mix(a, b, u.x), mix(c, d, u.x), u.y);
+}
+
+float GroveFbm(vec2 worldXZ, int seed) {
+    float n1 = ValueNoise2D(worldXZ * 0.011, seed);
+    float n2 = ValueNoise2D(worldXZ * 0.029 + vec2(37.2, -19.4), seed + 17);
+    return n1 * 0.68 + n2 * 0.32;
+}
+
+float BiomeDensity(int biome, int archetype) {
+    vec4 row = uFoliage.densityMatrix[clamp(biome, 0, 7)];
+    if (archetype == FOLIAGE_GRASS) return row.x;
+    if (archetype == FOLIAGE_SHRUB) return row.y;
+    if (archetype == FOLIAGE_TREE)  return row.z;
+    return row.w;
+}
+
+void TrySpawn(int archetype, ivec2 cellIdx, vec2 cellOriginLocal, float cellSize, uint salt, float probBase) {
+    int   seed      = uFoliage.chunkInfo.z;
+    // Coordonnées de cellule continues à travers les frontières de chunks (éviter toute couture)
+    int   cellsPerAxis = max(1, int(round(CHUNK_SIZE_METERS / cellSize)));
+    ivec2 worldCell    = uFoliage.chunkInfo.xy * cellsPerAxis + cellIdx;
+
+    uint h0 = CellSeedHash(worldCell, seed, salt);
+    uint h1 = HashU32(h0 ^ 0x9e3779b9u);
+    uint h2 = HashU32(h1 ^ 0x517cc1b7u);
+    uint h3 = HashU32(h2 ^ 0x2c1b3c6du);
+
+    vec2 jitter = vec2(HashToFloat01(h0), HashToFloat01(h1));
+    float margin = 0.14 * cellSize;
+    vec2 localXZ = cellOriginLocal + mix(vec2(margin), vec2(cellSize - margin), jitter);
+    localXZ = clamp(localXZ, vec2(0.45), vec2(CHUNK_SIZE_METERS - 0.45));
+
+    vec2 uv = localXZ / CHUNK_SIZE_METERS;
+    vec4 hn = texture(uHeightNormal, uv);
+    float h = hn.r;
+    vec3 N  = normalize(hn.gba);
+
+    vec4 bh       = texture(uBiomeHydro, uv);
+    float biomeF  = bh.r;
+    float riverSDF = bh.g;
+    float marshSDF = bh.b;
+    float wetness  = bh.a;
+
+    // 1. Hole Mask (portails de cavernes) : aucune végétation
+    if (biomeF < -0.5) return;
+    int biome = clamp(int(round(biomeF)), 0, 7);
+
+    float globalDens  = uFoliage.placement0.x;
+    float landSlope   = uFoliage.placement0.y;
+    float bankMargin  = uFoliage.placement0.z;
+    float minScale    = uFoliage.placement0.w;
+    float maxScale    = uFoliage.placement1.x;
+    float rockSlope   = uFoliage.placement1.y;
+    float oceanLevel  = uFoliage.placement1.z;
+    float swampLevel  = uFoliage.placement1.w;
+    float highMtnH    = max(uFoliage.placement2.x, 100.0);
+    float grassScale  = uFoliage.placement2.y;
+
+    if (archetype == FOLIAGE_GRASS && grassScale <= 0.001) return;
+
+    // 2. Océan & eau profonde
+    if (archetype == FOLIAGE_ROCK) {
+        if (h < oceanLevel - 0.25) return;
+    } else {
+        if (h < oceanLevel + 0.22) return;
+    }
+
+    // 3. Rivières et berges
+    if (archetype == FOLIAGE_TREE || archetype == FOLIAGE_SHRUB) {
+        if (riverSDF < bankMargin) return;
+    } else if (archetype == FOLIAGE_GRASS) {
+        if (riverSDF < max(0.35, bankMargin * 0.35)) return;
+    } else {
+        if (riverSDF < -0.35) return;  // rochers autorisés juste sur les berges / gués
+    }
+
+    // 4. Marais / bayou : chenaux en eau interdits, îlots émergés végétalisés
+    if (archetype != FOLIAGE_ROCK) {
+        if (marshSDF < 0.25) return;
+        if (biome == BIOME_SWAMP && h < swampLevel + 0.10) return;
+    }
+
+    // 5. Pente maximale
+    if (archetype == FOLIAGE_ROCK) {
+        if (N.y < rockSlope) return;
+    } else {
+        if (N.y < landSlope) return;
+    }
+
+    // 6. Densité biome + modulation spatiale continue + treeline alpine
+    float bDens = BiomeDensity(biome, archetype);
+    if (bDens <= 0.0001 || globalDens <= 0.0001) return;
+
+    vec2  worldXZ   = vec2(uFoliage.chunkInfo.xy) * CHUNK_SIZE_METERS + localXZ;
+    float grove     = GroveFbm(worldXZ, seed);
+    float altNorm   = clamp((h - oceanLevel) / highMtnH, 0.0, 2.0);
+    float altFactor = 1.0;
+    if (archetype == FOLIAGE_TREE)  altFactor = 1.0 - smoothstep(0.46, 0.64, altNorm);
+    if (archetype == FOLIAGE_SHRUB) altFactor = 1.0 - smoothstep(0.58, 0.75, altNorm);
+    if (archetype == FOLIAGE_GRASS) altFactor = 1.0 - smoothstep(0.62, 0.78, altNorm);
+    if (altFactor <= 0.005) return;
+
+    float clusterMod = 1.0;
+    if (archetype == FOLIAGE_TREE)  clusterMod = mix(0.28, 1.38, smoothstep(0.22, 0.78, grove));
+    if (archetype == FOLIAGE_SHRUB) clusterMod = mix(0.38, 1.32, smoothstep(0.20, 0.80, grove));
+    if (archetype == FOLIAGE_GRASS) clusterMod = mix(0.35, 1.40, smoothstep(0.18, 0.82, grove)) * grassScale;
+    if (archetype == FOLIAGE_ROCK)  clusterMod = mix(0.55, 1.45, clamp((1.0 - N.y) * 2.2, 0.0, 1.0));
+
+    // Effet ripisylve doux : un peu plus d'arbres/buissons juste au-delà de la berge
+    if (riverSDF > bankMargin && riverSDF < bankMargin + 14.0 && archetype != FOLIAGE_ROCK) {
+        clusterMod *= 1.18;
+    }
+
+    float prob = clamp(bDens * (globalDens / 6.0) * probBase * clusterMod * altFactor, 0.0, 0.94);
+    float rSpawn = HashToFloat01(h2);
+    if (rSpawn >= prob) return;
+
+    // 7. Paramètres d'instance : échelle, yaw, variante biomique, aléa
+    float rScale = HashToFloat01(h3);
+    uint  h4     = HashU32(h3 ^ 0x6c8e9cf5u);
+    float rYaw   = HashToFloat01(h4);
+    float rRand  = HashToFloat01(HashU32(h4 ^ 0xa5a5a5a5u));
+
+    float scale = mix(minScale, maxScale, rScale);
+    if (archetype == FOLIAGE_TREE) {
+        float mtnShrink = mix(1.0, 0.62, smoothstep(0.30, 0.56, altNorm));
+        if (biome == BIOME_JUNGLE) scale *= 1.18;
+        else if (biome == BIOME_SWAMP) scale *= 0.94;
+        scale *= mtnShrink;
+    } else if (archetype == FOLIAGE_GRASS) {
+        if (biome == BIOME_DESERT || biome == BIOME_BEACH) scale *= 0.78;
+        else if (biome == BIOME_SWAMP || biome == BIOME_JUNGLE) scale *= 1.20;
+    }
+
+    float variant = 0.0;
+    if (archetype == FOLIAGE_TREE) {
+        // 0 = conifere alpin/boreal, 1 = feuillu tempere, 2 = arbre jungle, 3 = cyprès/saule marais
+        if (biome == BIOME_HIGH_MOUNTAIN || altNorm > 0.30) {
+            variant = 0.0;
+        } else if (biome == BIOME_SWAMP) {
+            variant = 3.0;
+        } else if (biome == BIOME_JUNGLE) {
+            variant = (rRand < 0.72) ? 2.0 : 1.0;
+        } else if (biome == BIOME_FOREST) {
+            variant = (rRand < 0.42) ? 0.0 : 1.0;
+        } else {
+            variant = 1.0;
+        }
+    } else if (archetype == FOLIAGE_GRASS) {
+        // 0 = herbe prairie/foret, 1 = touffe seche sable/desert/montagne, 2 = roseau/herbe humide
+        if (biome == BIOME_SWAMP || (wetness > 0.68 && riverSDF < 18.0)) variant = 2.0;
+        else if (biome == BIOME_BEACH || biome == BIOME_DESERT || biome == BIOME_HIGH_MOUNTAIN) variant = 1.0;
+        else variant = 0.0;
+    } else if (archetype == FOLIAGE_SHRUB) {
+        if (biome == BIOME_BEACH || biome == BIOME_DESERT) variant = 1.0;
+        else if (biome == BIOME_SWAMP || biome == BIOME_JUNGLE) variant = 2.0;
+        else variant = 0.0;
+    } else {
+        variant = floor(rRand * 3.0);
+    }
+
+    // 8. Ajout atomique borné par partition
+    uint slot = atomicAdd(attemptCounters[archetype], 1u);
+    if (slot < uFoliage.partCap[archetype]) {
+        FoliageInstance inst;
+        inst.positionScale = vec4(localXZ.x, h, localXZ.y, scale);
+        inst.params        = vec4(rYaw * 6.2831853, float(archetype), variant, rRand);
+        instances[uFoliage.partBase[archetype] + slot] = inst;
+        atomicAdd(commands[archetype].instanceCount, 1u);
+        atomicAdd(totalCounters[archetype], 1u);
+    }
+}
+
+void main() {
+    ivec2 cell = ivec2(gl_GlobalInvocationID.xy);
+    if (cell.x >= 128 || cell.y >= 128) return;
+
+    // 1. Herbe : grille 2 m (128 x 128)
+    TrySpawn(FOLIAGE_GRASS, cell, vec2(cell) * 2.0, 2.0, 11u, 0.72);
+
+    // 2. Buissons : super-cellule 4 m (64 x 64)
+    if ((cell.x & 1) == 0 && (cell.y & 1) == 0) {
+        TrySpawn(FOLIAGE_SHRUB, cell >> 1, vec2(cell) * 2.0, 4.0, 23u, 0.28);
+    }
+
+    // 3. Arbres : super-cellule 8 m (32 x 32)
+    if ((cell.x & 3) == 0 && (cell.y & 3) == 0) {
+        TrySpawn(FOLIAGE_TREE, cell >> 2, vec2(cell) * 2.0, 8.0, 37u, 0.64);
+    }
+
+    // 4. Rochers : super-cellule 8 m décalée de (2, 2) par rapport aux arbres
+    if ((cell.x & 3) == 2 && (cell.y & 3) == 2) {
+        ivec2 rockOriginCell = cell - ivec2(2, 2);
+        TrySpawn(FOLIAGE_ROCK, cell >> 2, vec2(rockOriginCell) * 2.0, 8.0, 53u, 0.24);
+    }
+}

@@ -27,8 +27,8 @@ void ChunkEdgeCuller::Build(const std::vector<MacroEdge>& edges, const WorldGenP
 
     for (std::uint32_t i = 0; i < edges.size(); ++i) {
         const MacroEdge& e   = edges[i];
-        // Pour un lac (w1 < 0), w0 est le rayon du lobe ; pour une rivière, max(w0, w1) est la demi-largeur.
-        const float      pad = (e.w1 < 0.0f ? e.w0 : std::max(e.w0, e.w1)) + margin;
+        // Pour un lac (w1 < 0), w0 est le rayon du lobe (+35 % pour bruit de rive) ; pour une rivière, max(w0, w1).
+        const float      pad = (e.w1 < 0.0f ? e.w0 * 1.35f : std::max(e.w0, e.w1)) + margin;
         Box&             b   = boxes_[i];
         b.mn = glm::min(e.p0, e.p1) - glm::vec2(pad);
         b.mx = glm::max(e.p0, e.p1) + glm::vec2(pad);

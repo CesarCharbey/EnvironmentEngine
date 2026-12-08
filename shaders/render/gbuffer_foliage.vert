@@ -1,90 +1,177 @@
 #version 460 core
-//  shaders/render/gbuffer_foliage.vert                                 [DEV 2]
-//  Végétation instanciée (glMultiDrawElementsIndirect, une commande par archétype).
-//  Aucun vertex buffer : l'element buffer du VAO est l'identité (0, 1, 2, ...), donc gl_VertexID est
-//  l'index du sommet. Forme procédurale de 36 sommets (DrawElementsIndirectCommand::count = 36, comme
-//  le mock) : boîte [-0.5, 0.5]³ effilée vers le haut, dimensionnée par archétype.
-//  Instance : instances[gl_BaseInstance + gl_InstanceID] (ADR-001).
+// =============================================================================
+//  shaders/render/gbuffer_foliage.vert                                [DEV 2]
+//  Végétation 3D instanciée (meshes procéduraux ou assets .obj) avec animation
+//  hiérarchique du vent :
+//    1. Vagues de rafales voyageant sur la carte (windDirSpeed + windGust)
+//    2. Flexion cohérente des troncs / tiges (conservation approchée de longueur)
+//    3. Balancement des branches et bruissement haute fréquence des feuilles
+//    4. Vecteurs de mouvement exacts (t vs t - dt) pour la passe TAA / motion.
+// =============================================================================
 #include "common/global_ubo.glsl"
+
+layout(location = 0) in vec3 aPos;
+layout(location = 1) in vec3 aNormal;
+layout(location = 2) in vec2 aUv;
+layout(location = 3) in vec4 aColorWind;    // rgb = couleur lineaire, a = windWeight [0..1]
+layout(location = 4) in vec2 aFoliageMeta;  // x = leafMask [0 bois/roche, 1 feuillage], y = AO
 
 layout(std430, binding = SSBO_FoliageInstances) readonly buffer FoliageInstanceBuffer {
     FoliageInstance instances[];
 };
 
-uniform vec3  uChunkOffset;   // coin du chunk relatif à l'origine de rendu (m)
-uniform float uWindStrength;  // multiplicateur global de l'ondulation
+uniform vec3  uChunkOffset;          // coin du chunk relatif à l'origine de rendu (m)
+uniform float uWindStrength;         // multiplicateur global du vent
+uniform vec4  uArchetypeHeights;     // hauteurs de référence des 4 meshes
+uniform uvec4 uArchetypeFromAsset;   // 1 si .obj custom chargé, 0 sinon
 
 out VS_OUT {
-    vec3 normal;
-    float worldY;          // altitude (m) : neige
-    vec2 worldXZ;          // position horizontale (m) : humidité spatialisée
-    vec4 clipCurr;
-    vec4 clipPrev;
+    vec3       normal;
+    vec2       uv;
+    vec3       vertexColor;
+    float      ao;
+    float      leafMask;
+    float      worldY;
+    vec2       worldXZ;
+    vec4       clipCurr;
+    vec4       clipPrev;
     flat int   archetype;
-    flat float variation;  // aléa de l'instance [0, 1)
+    flat int   variant;
+    flat float variation;
 } vsOut;
 
-// Faces de la boîte : normale n, axes u, v avec u × v = n (sommets CCW vus de l'extérieur).
-const vec3 kN[6] = vec3[6](vec3( 1, 0, 0), vec3(-1, 0, 0), vec3(0, 1, 0), vec3(0, -1, 0), vec3(0, 0, 1), vec3(0, 0, -1));
-const vec3 kU[6] = vec3[6](vec3( 0, 0,-1), vec3( 0, 0, 1), vec3(1, 0, 0), vec3(1,  0, 0), vec3(1, 0, 0), vec3(-1, 0, 0));
-const vec3 kV[6] = vec3[6](vec3( 0, 1, 0), vec3( 0, 1, 0), vec3(0, 0,-1), vec3(0,  0, 1), vec3(0, 1, 0), vec3( 0, 1, 0));
-const int  kCorner[6]  = int[6](0, 1, 2, 0, 2, 3);
-const vec2 kCornerUV[4] = vec2[4](vec2(-1, -1), vec2(1, -1), vec2(1, 1), vec2(-1, 1));
+void EvaluateWind(vec3 localPos, vec2 stableXZ, vec3 localNormal, int archetype, float scale,
+                  float instRand, float windWeight, float leafMask, float t,
+                  out vec3 outDisp, out vec3 outNormalTilt) {
+    outDisp       = vec3(0.0);
+    outNormalTilt = vec3(0.0);
+    if (windWeight <= 0.0001 || archetype == FOLIAGE_ROCK || uWindStrength <= 0.0001) return;
+
+    float speed = envWindSpeed();
+    if (speed <= 0.001) return;
+
+    vec2 windRaw = envWindDirection();
+    float dirLen = length(windRaw);
+    vec2 windDir = (dirLen > 1e-4) ? (windRaw / dirLen) : vec2(1.0, 0.0);
+    vec2 windPerp = vec2(-windDir.y, windDir.x);
+
+    float turb      = clamp(uEnv.windDirSpeed.w, 0.0, 1.5);
+    float gustFreq  = max(uEnv.windGust.x, 0.05);
+    float gustAmp   = clamp(uEnv.windGust.y, 0.0, 2.0);
+    float effWind   = speed * uWindStrength;
+
+    // 1. Vague de rafale se déplaçant dans la direction du vent sur tout le paysage
+    float wavePhase = dot(stableXZ, windDir) * 0.042 - t * (1.15 + speed * 0.28)
+                    + sin(dot(stableXZ, windPerp) * 0.031) * 1.4;
+    float waveMacro = 0.68 + 0.32 * sin(wavePhase);
+    float gustPulse = 1.0 + gustAmp * (0.5 + 0.5 * sin(wavePhase * 0.47 + t * 6.2831853 * gustFreq * 0.35));
+
+    // Rigidité par archétype
+    float primaryAmp  = 0.055;  // herbe : très souple
+    float branchAmp   = 0.015;
+    float flutterAmp  = 0.025;
+    float oscFreq     = 2.6;
+    if (archetype == FOLIAGE_SHRUB) {
+        primaryAmp = 0.032; branchAmp = 0.018; flutterAmp = 0.028; oscFreq = 2.1;
+    } else if (archetype == FOLIAGE_TREE) {
+        primaryAmp = 0.016; branchAmp = 0.024; flutterAmp = 0.042; oscFreq = 1.05;
+    }
+
+    float instPhase = instRand * 6.2831853 + dot(stableXZ, vec2(0.07, 0.11));
+
+    // 2. Flexion principale (tronc / tige) : poussée dans le sens du vent + balancement latéral
+    float trunkOsc  = 0.72 + 0.38 * sin(t * (oscFreq + speed * 0.12) + instPhase);
+    float latOsc    = 0.22 * sin(t * (oscFreq * 1.43) + instPhase * 1.7 + 1.1);
+    float heightRef = max(uArchetypeHeights[clamp(archetype, 0, 3)] * scale, 0.4);
+    float bendMag   = effWind * primaryAmp * heightRef * windWeight * waveMacro * gustPulse * trunkOsc;
+    vec2  bendXZ    = windDir * bendMag + windPerp * (effWind * primaryAmp * 0.45 * heightRef * windWeight * latOsc);
+
+    // 3. Balancement des branches (phase spatialisée sur les sommets du houppier)
+    float branchPhase = dot(localPos.xz, vec2(1.7, 2.3)) + instPhase * 1.3;
+    float branchWave  = sin(t * (2.3 + turb * 1.6 + speed * 0.16) + branchPhase);
+    float branchMag   = effWind * branchAmp * leafMask * windWeight * (0.6 + 0.6 * gustPulse) * branchWave;
+    vec3  branchDisp  = vec3(windDir.x * 0.7 + windPerp.x * 0.5, 0.35, windDir.y * 0.7 + windPerp.y * 0.5) * branchMag;
+
+    // 4. Bruissement haute fréquence des pointes / feuilles
+    float leafPhase   = dot(localPos, vec3(7.1, 5.3, 6.7)) + instPhase * 2.9;
+    float leafWave    = sin(t * (5.8 + turb * 4.2 + speed * 0.30) + leafPhase);
+    float leafMag     = effWind * flutterAmp * (0.30 + 0.85 * turb) * leafMask * windWeight * gustPulse * leafWave;
+    vec3  flutterDisp = (localNormal * 0.65 + vec3(windPerp.x, 0.35, windPerp.y) * 0.35) * leafMag;
+
+    // Abaissement vertical pour conserver approximativement la longueur de la tige / du tronc
+    float arcDrop = -0.45 * dot(bendXZ, bendXZ) / max(localPos.y, 0.35);
+
+    outDisp = vec3(bendXZ.x, arcDrop, bendXZ.y) + branchDisp + flutterDisp;
+    outNormalTilt = vec3(windDir.x, 0.0, windDir.y) * (clamp(bendMag / heightRef, 0.0, 0.45) * 0.45)
+                  + vec3(windPerp.x, 0.15, windPerp.y) * (leafMag * 0.4);
+}
 
 void main() {
     FoliageInstance inst = instances[gl_BaseInstance + gl_InstanceID];
-    int   archetype = int(inst.params.y + 0.5);
+    int   archetype = clamp(int(inst.params.y + 0.5), 0, 3);
+    int   variant   = int(inst.params.z + 0.5);
+    float instRand  = inst.params.w;
     float scale     = inst.positionScale.w;
 
-    // --- Sommet de la boîte unitaire ---
-    int  vid  = gl_VertexID % 36;
-    int  face = vid / 6;
-    vec2 cs   = kCornerUV[kCorner[vid % 6]];
-    vec3 p    = 0.5 * kN[face] + 0.5 * (kU[face] * cs.x + kV[face] * cs.y);
-    vec3 n    = kN[face];
+    vec3 local = aPos;
+    vec3 n     = normalize(aNormal);
 
-    // --- Forme par archétype : dimensions (m) et effilement du sommet ---
-    vec3  extent = vec3(0.35, 0.6, 0.35);  // herbe
-    float taper  = 0.15;
-    float stiffness = 0.08;                // ondulation par m/s de vent et par m de hauteur
-    if (archetype == FOLIAGE_SHRUB) { extent = vec3(1.4, 1.2, 1.4); taper = 0.55; stiffness = 0.03;  }
-    if (archetype == FOLIAGE_TREE)  { extent = vec3(2.2, 7.0, 2.2); taper = 0.10; stiffness = 0.012; }  // conifère
-    if (archetype == FOLIAGE_ROCK)  { extent = vec3(2.2, 0.9, 1.6); taper = 0.70; stiffness = 0.0;   }
-
-    float h01 = p.y + 0.5;                  // 0 au sol, 1 au sommet
-    p.xz *= mix(1.0, taper, h01);
-    if (abs(n.y) < 0.5) {                   // les flancs d'une forme effilée regardent un peu vers le haut
-        n.y = (1.0 - taper) * 0.5 * max(extent.x, extent.z) / extent.y;
-        n = normalize(n);
+    // Subtile morphologie par variante sur l'arbre procédural (laisse intacts les .obj custom)
+    if (archetype == FOLIAGE_TREE && uArchetypeFromAsset[2] == 0u) {
+        if (variant == 0) {         // conifère alpin/boréal : plus élancé
+            local.xz *= 0.80;
+            local.y  *= 1.12;
+        } else if (variant == 1) {  // feuillu tempéré : houppier plus large
+            float canopyMul = mix(1.0, 1.24, smoothstep(2.0, 5.5, local.y));
+            local.xz *= canopyMul;
+            local.y  *= 0.96;
+        } else if (variant == 2) {  // jungle : géant large et haut
+            local.xz *= 1.24;
+            local.y  *= 1.22;
+        } else {                    // marais / bayou : port étalé bas
+            local.xz *= 1.22;
+            local.y  *= 0.88;
+        }
+    } else if (archetype == FOLIAGE_ROCK && uArchetypeFromAsset[3] == 0u) {
+        float flatScale = (variant == 1) ? 0.72 : (variant == 2 ? 1.25 : 1.0);
+        local.xz *= mix(0.85, 1.18, instRand);
+        local.y  *= flatScale;
     }
 
-    vec3 local = p * extent * scale;
-    local.y += 0.5 * extent.y * scale;      // pose la forme sur le sol
+    local *= scale;
 
-    // --- Orientation (yaw) ---
-    float c = cos(inst.params.x), s = sin(inst.params.x);
-    local = vec3(c * local.x - s * local.z, local.y, s * local.x + c * local.z);
-    n     = vec3(c * n.x - s * n.z, n.y, s * n.x + c * n.z);
+    // Rotation yaw par instance
+    float cy = cos(inst.params.x);
+    float sy = sin(inst.params.x);
+    local = vec3(cy * local.x - sy * local.z, local.y, sy * local.x + cy * local.z);
+    n     = normalize(vec3(cy * n.x - sy * n.z, n.y, sy * n.x + cy * n.z));
 
-    vec3 basePos = uChunkOffset + inst.positionScale.xyz;
-    vec3 pos     = basePos + local;
+    vec3 basePos  = uChunkOffset + inst.positionScale.xyz;
+    vec2 stableXZ = mod(basePos.xz + vec2(uEnv.originChunk.xy) * CHUNK_SIZE_METERS, 4096.0);
 
-    // --- Vent : flexion proportionnelle à h01² (pied fixe), oscillation déphasée par instance ---
-    float phase = inst.params.w * 6.2831853 + dot(basePos.xz, vec2(0.05, 0.07));
-    float gust  = 1.0 + uEnv.windGust.y * sin(envTime() * 6.2831853 * uEnv.windGust.x + phase * 0.5);
-    float sway  = 0.65 + 0.35 * sin(envTime() * (1.3 + uEnv.windDirSpeed.w * 2.0) + phase);
-    float bend  = envWindSpeed() * stiffness * uWindStrength * extent.y * scale * h01 * h01 * sway * gust;
-    vec2  windDir = envWindDirection();
-    pos.xz += windDir * bend;
-    // Correction (approchée) du temps précédent : on réutilise le même décalage, la vitesse NDC
-    // ne capture donc que le mouvement de caméra pour la végétation.
+    float windWeight = aColorWind.a;
+    float leafMask   = aFoliageMeta.x;
+    float tCurr      = envTime();
+    float tPrev      = tCurr - clamp(envDeltaTime(), 0.0, 0.1);
 
-    vsOut.normal    = n;
-    vsOut.worldY    = pos.y;
-    vsOut.worldXZ   = pos.xz;
-    vsOut.archetype = archetype;
-    vsOut.variation = inst.params.w;
-    vsOut.clipCurr  = uEnv.viewProj * vec4(pos, 1.0);
-    vsOut.clipPrev  = uEnv.prevViewProj * vec4(pos, 1.0);
-    gl_Position     = vsOut.clipCurr;
+    vec3 dispCurr, tiltCurr, dispPrev, tiltPrev;
+    EvaluateWind(local, stableXZ, n, archetype, scale, instRand, windWeight, leafMask, tCurr, dispCurr, tiltCurr);
+    EvaluateWind(local, stableXZ, n, archetype, scale, instRand, windWeight, leafMask, tPrev, dispPrev, tiltPrev);
+
+    vec3 posCurr = basePos + local + dispCurr;
+    vec3 posPrev = basePos + local + dispPrev;
+
+    vsOut.normal      = normalize(n + tiltCurr);
+    vsOut.uv          = aUv;
+    vsOut.vertexColor = aColorWind.rgb;
+    vsOut.ao          = aFoliageMeta.y;
+    vsOut.leafMask    = leafMask;
+    vsOut.worldY      = posCurr.y;
+    vsOut.worldXZ     = posCurr.xz;
+    vsOut.archetype   = archetype;
+    vsOut.variant     = variant;
+    vsOut.variation   = instRand;
+    vsOut.clipCurr    = uEnv.viewProj * vec4(posCurr, 1.0);
+    vsOut.clipPrev    = uEnv.prevViewProj * vec4(posPrev, 1.0);
+    gl_Position       = vsOut.clipCurr;
 }

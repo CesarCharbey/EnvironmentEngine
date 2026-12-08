@@ -38,14 +38,19 @@ float evalContinentalBase(vec2 worldPos, ClimateData c) {
     float valleyCut   = 1.0 - smoothstep(0.0, 0.18, valleyRaw);
     float valleyDepth = valleyCut * smoothstep(0.18, 0.55, plateauShape) * 150.0;
 
-    float hBaseLand = uOceanLevel + 4.0
-                    + plateauShape * 660.0
-                    - valleyDepth
-                    + (1.0 - c.beachAllow) * smoothstep(0.30, 0.36, c.continentalness) * 35.0;
+    float swampPlain = smoothstep(0.02, 0.45, c.swamp);
+    float hBaseLand  = uOceanLevel + 4.0
+                     + plateauShape * 660.0
+                     - valleyDepth
+                     + (1.0 - c.beachAllow) * smoothstep(0.30, 0.36, c.continentalness) * 35.0 * (1.0 - swampPlain);
 
     // À l'intérieur du continent (hors côtes/plages), le socle ne peut jamais redescendre jusqu'à 0 m
     float inlandFloor = uOceanLevel + 2.0 + smoothstep(0.34, 0.55, c.continentalness) * (uBeachMaxHeight + 18.0);
     hBaseLand = max(hBaseLand, inlandFloor);
+
+    // Aplanissement doux des plaines côtières marécageuses (synchronisé CPU/GPU avec EvalMacroBaseHeightCpu)
+    float hMarshBase = max(uSwampLevel + 0.15, uOceanLevel + 0.8);
+    hBaseLand        = mix(hBaseLand, hMarshBase, swampPlain);
     return mix(hOcean, hBaseLand, landMask);
 }
 
@@ -73,20 +78,25 @@ float evalSurfaceDetails(vec2 worldPos, ClimateData c) {
         relief += (c.forest + c.jungle) * (n * 95.0);
     }
 
-    // Ondulations douces uniquement (plus de micro-bosses raides qui déclenchent la roche dans l'herbe)
+    // Ondulations douces uniquement (amorties progressivement sur les basses plaines marécageuses côtières)
+    float swampDamp  = 1.0 - smoothstep(0.0, 0.48, c.swamp);
+    float coastShelf = smoothstep(0.30, 0.36, c.continentalness) * (1.0 - smoothstep(0.45, 0.65, c.continentalness));
+    float calmPlain  = mix(1.0, 0.28, coastShelf * smoothstep(0.42, 0.72, c.moisture) * (1.0 - max(c.plateauMask, c.alpineMask)));
     float coastCalm  = smoothstep(0.32, 0.42, c.continentalness);
-    float detailMask = landFactor * mix(0.25, 1.0, coastCalm) * (1.0 - 0.85 * c.swamp);
+    float detailMask = landFactor * mix(0.25, 1.0, coastCalm) * swampDamp * calmPlain;
     vec2  dPos       = worldPos + vec2(fbmSmooth(worldPos / 420.0, 2), fbmSmooth(worldPos / 420.0 + vec2(9.1, 4.3), 2)) * 35.0;
 
     float mesoHills = fbmSmooth(dPos / 360.0 + vec2(12.7, 3.1), 2) * mix(14.0, 24.0, max(c.forest + c.jungle, c.plateauMask));
 
-    return (relief + mesoHills * detailMask) * landFactor;
+    return (relief * swampDamp * calmPlain + mesoHills * detailMask) * landFactor;
 
 }
 
 // 3. Monts isolés sur le socle continental (hors massifs de plateaux / alpes)
 float evalIsolatedHills(vec2 warpedPos, ClimateData c) {
-    float inlandFactor = smoothstep(0.38, 0.50, c.continentalness) * (1.0 - max(c.plateauMask, c.alpineMask));
+    float inlandFactor = smoothstep(0.38, 0.50, c.continentalness)
+                       * (1.0 - max(c.plateauMask, c.alpineMask))
+                       * (1.0 - smoothstep(0.02, 0.35, c.swamp));
     if (inlandFactor <= 0.001) return 0.0;
 
     float spotNoise = perlin(warpedPos / (uMountainScale * 1.05) + vec2(83.2, 14.6));

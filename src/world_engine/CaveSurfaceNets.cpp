@@ -96,33 +96,37 @@ void EvalCarvedColumn(glm::vec2 wp, const std::vector<const MacroEdge*>& localEd
     float           bestAlt    = 0.0f;
     float           bestWidth  = 0.0f;
     float           bestTunnel = 0.0f;
+    float           bestIsLake = 0.0f;
     float           altNum     = 0.0f;
     float           tunNum     = 0.0f;
     float           altDen     = 0.0f;
 
     for (const MacroEdge* e : localEdges) {
-        if (e->w1 < 0.0f) {  // lobe de lac éventuel
-            const float d = glm::length(meanderPos - e->p0) - e->w0;
-            if (d < minSdf) {
-                minSdf     = d;
-                bestAlt    = e->h0;
-                bestWidth  = e->w0;
-                bestTunnel = 0.0f;
-            }
-            continue;
+        const bool      isLakeEdge = (e->w1 < 0.0f);
+        const glm::vec2 pa         = (isLakeEdge ? wp : meanderPos) - e->p0;
+        const glm::vec2 ba         = e->p1 - e->p0;
+        const float     ba2        = glm::dot(ba, ba);
+        const float     t          = (ba2 > 1e-4f) ? glm::clamp(glm::dot(pa, ba) / ba2, 0.0f, 1.0f) : 0.0f;
+        float           w, d, alt, tun;
+        if (isLakeEdge) {
+            const float shoreNoise = PerlinCpu(wp / 32.0f + glm::vec2(9.3f, 4.7f), p.seed) * 0.22f * e->w0
+                                   + PerlinCpu(wp / 14.0f + glm::vec2(2.1f, 13.4f), p.seed) * 0.07f * e->w0;
+            w   = std::max(e->w0 + shoreNoise, 4.0f);
+            d   = glm::length(pa - ba * t) - w;
+            alt = e->h0;
+            tun = 0.0f;
+        } else {
+            w   = glm::mix(e->w0, e->w1, t);
+            d   = glm::length(pa - ba * t) - w;
+            alt = glm::mix(e->h0, e->h1, t);
+            tun = glm::mix(e->tunnel0, e->tunnel1, t);
         }
-        const glm::vec2 pa  = meanderPos - e->p0;
-        const glm::vec2 ba  = e->p1 - e->p0;
-        const float     t   = glm::clamp(glm::dot(pa, ba) / std::max(glm::dot(ba, ba), 1e-4f), 0.0f, 1.0f);
-        const float     w   = glm::mix(e->w0, e->w1, t);
-        const float     d   = glm::length(pa - ba * t) - w;
-        const float     alt = glm::mix(e->h0, e->h1, t);
-        const float     tun = glm::mix(e->tunnel0, e->tunnel1, t);
         if (d < minSdf) {
             minSdf     = d;
             bestAlt    = alt;
             bestWidth  = w;
             bestTunnel = tun;
+            bestIsLake = isLakeEdge ? 1.0f : 0.0f;
         }
         const float distPos = std::max(d, 0.0f);
         if (distPos < 280.0f) {
@@ -136,38 +140,54 @@ void EvalCarvedColumn(glm::vec2 wp, const std::vector<const MacroEdge*>& localEd
     const float smoothTun   = (altDen > 1e-6f) ? (tunNum / altDen) : bestTunnel;
     const float finalTunnel = glm::mix(bestTunnel, smoothTun, SmoothStep(4.5f, 28.0f, minSdf));
 
-    const float smoothAlt = (altDen > 1e-6f) ? (altNum / altDen) : bestAlt;
-    const float riverAlt  = std::max(glm::mix(bestAlt, smoothAlt, SmoothStep(4.5f, 28.0f, minSdf)), p.oceanLevel - 2.5f);
-    const float intensity = SmoothStep(p.oceanLevel - 3.5f, p.oceanLevel - 0.5f, hMacro)
-                          * SmoothStep(0.0f, 1.0f, bestWidth)
-                          * (1.0f - SmoothStep(0.35f, 0.55f, c.swamp));
-    const float carveKeep = 1.0f - SmoothStep(0.08f, 0.68f, finalTunnel);
-    const float carveInt  = intensity * carveKeep;
-    const float maxPush   = p.riverWidthMax * 0.5f + p.bankWidth + 20.0f;
-    const float sdf       = glm::clamp(minSdf + (1.0f - intensity) * maxPush, -500.0f, 500.0f);
+    const float smoothAlt      = (altDen > 1e-6f) ? (altNum / altDen) : bestAlt;
+    const float riverAlt       = std::max(glm::mix(bestAlt, smoothAlt, SmoothStep(4.5f, 28.0f, minSdf)), p.oceanLevel - 2.5f);
+    const float sourceFade     = (bestIsLake > 0.5f) ? 1.0f : SmoothStep(0.0f, 2.2f, bestWidth);
+    const float headScale      = (bestIsLake > 0.5f) ? 1.0f : glm::mix(0.28f, 1.0f, SmoothStep(0.0f, 2.8f, bestWidth));
+    const float intensity      = SmoothStep(p.oceanLevel - 3.5f, p.oceanLevel - 0.5f, hMacro) * sourceFade;
+    const float swampCarveDamp = 1.0f - 0.55f * SmoothStep(0.30f, 0.65f, c.swamp);
+    const float carveKeep      = 1.0f - SmoothStep(0.08f, 0.68f, finalTunnel);
+    const float valleyInt      = intensity * carveKeep * swampCarveDamp;
+    const float carveInt       = intensity * carveKeep;
+    const float maxPush        = p.riverWidthMax * 0.5f + p.bankWidth + 20.0f;
+    const float sdf            = glm::clamp(minSdf + (1.0f - intensity) * maxPush, -500.0f, 500.0f);
 
     const float widthNorm     = glm::clamp((bestWidth - 1.2f) / std::max(p.riverWidthMax * 0.5f - 1.2f, 1.0f), 0.0f, 1.0f);
-    const float bankFlat      = std::max(p.bankWidth * 0.75f, 4.5f);
+    const float bankFlat      = (bestIsLake > 0.5f) ? std::max(p.bankWidth, 6.0f) : std::max(p.bankWidth * 0.75f, 4.5f);
     const float macroOver     = std::max(0.0f, hMacro - (riverAlt + 0.35f));
     const float wallJitter    = 1.0f + PerlinCpu(wp / 75.0f + glm::vec2(4.2f, 11.7f), p.seed) * 0.14f * outMtnFactor;
     const float detailValleyW = glm::clamp(
         glm::mix(glm::mix(44.0f, 92.0f, widthNorm), glm::mix(52.0f, 180.0f, widthNorm), outMtnFactor) * wallJitter,
-        40.0f, 210.0f);
-    const float macroValleyW  = glm::clamp(std::max(detailValleyW, 44.0f + macroOver * 2.2f), detailValleyW, 255.0f);
+        40.0f, 210.0f) * headScale;
+    const float macroValleyW  = glm::clamp(std::max(detailValleyW, (44.0f + macroOver * 2.2f) * headScale), detailValleyW, 255.0f);
 
     const float dBank    = std::max(sdf - bankFlat, 0.0f);
     float       dMask    = SmoothStep(0.0f, detailValleyW, dBank);
     dMask                = glm::mix(dMask, dMask * dMask, 0.35f + 0.40f * widthNorm);
     const float mMask    = SmoothStep(0.0f, macroValleyW, dBank);
-    const float effDMask = glm::mix(1.0f, dMask, carveInt);
-    const float effMMask = glm::mix(1.0f, mMask, carveInt);
+    const float effDMask = glm::mix(1.0f, dMask, valleyInt);
+    const float effMMask = glm::mix(1.0f, mMask, valleyInt);
 
     float h = glm::mix(riverAlt + 0.35f, hMacro, effMMask) + hDetail * effDMask;
-    h -= std::max(p.riverDepth * 0.85f, 2.4f) * (1.0f - SmoothStep(-1.5f, 0.5f, sdf)) * carveInt;
+    const float lakeExtra      = (bestIsLake > 0.5f) ? glm::clamp(-sdf * 0.14f, 0.0f, 3.2f) : 0.0f;
+    const float effectiveDepth = std::max(p.riverDepth * 0.85f, 2.4f) + lakeExtra;
+    h -= effectiveDepth * (1.0f - SmoothStep(-1.5f, 0.5f, sdf)) * carveInt;
     if (c.swamp > 0.001f) {
-        const float basinBlend = SmoothStep(0.25f, 0.60f, c.swamp);
-        const float hSwamp     = std::max(p.swampLevel - 0.6f, p.oceanLevel + 0.3f) + PerlinCpu(wp / 55.0f, p.seed) * 0.25f;
-        h                      = glm::mix(h, hSwamp, basinBlend);
+        const float     basinBlend = SmoothStep(0.18f, 0.58f, c.swamp);
+        const float     waterBase  = std::max(p.swampLevel, p.oceanLevel + 0.5f);
+        const glm::vec2 chWarp     = wp
+                                   + glm::vec2(PerlinCpu(wp / 110.0f, p.seed),
+                                               PerlinCpu(wp / 110.0f + glm::vec2(5.2f, 8.7f), p.seed)) * 26.0f;
+        const float chN         = std::abs(PerlinCpu(chWarp / 85.0f + glm::vec2(3.4f, 11.2f), p.seed));
+        const float channel     = 1.0f - SmoothStep(0.0f, 0.22f, chN);
+        const float macroIsland = PerlinCpu(wp / 72.0f + glm::vec2(17.1f, 4.3f), p.seed) * 0.65f
+                                + PerlinCpu(wp / 26.0f + glm::vec2(8.4f, 21.7f), p.seed) * 0.35f;
+        const float microBump   = PerlinCpu(wp / 11.0f + glm::vec2(2.7f, 13.9f), p.seed) * 0.16f;
+        const float islandH     = std::max(waterBase + 0.38f + macroIsland * 1.15f + microBump - channel * 1.15f,
+                                           p.oceanLevel + 0.25f);
+        const float riverKeep   = 1.0f - SmoothStep(-1.5f, 3.0f, sdf);
+        const float bayouTarget = glm::mix(islandH, std::min(h, waterBase - 1.5f), riverKeep);
+        h                       = glm::mix(h, bayouTarget, basinBlend);
     }
     outCarved = h;
 }
@@ -475,13 +495,20 @@ void BuildTunnelWaterRibbon(glm::vec2 chunkOrigin, const std::vector<const CaveS
 // =============================================================================
 std::vector<CaveSegment> TagTunnelEdgesAndBuildCaves(std::vector<MacroEdge>& edges, const WorldGenParams& p) {
     std::vector<CaveSegment> result;
-    for (MacroEdge& e : edges) {
-        e.tunnel0 = 0.0f;
-        e.tunnel1 = 0.0f;
-        e.vaultH0 = 0.0f;
-        e.vaultH1 = 0.0f;
-    }
     if (edges.empty()) return result;
+
+    std::vector<std::uint8_t> isKarstChamber(edges.size(), 0);
+    for (std::size_t i = 0; i < edges.size(); ++i) {
+        MacroEdge& e = edges[i];
+        if (e.vaultH0 < -0.5f && e.w1 >= 0.0f) {
+            isKarstChamber[i] = 1;
+        } else {
+            e.tunnel0 = 0.0f;
+            e.tunnel1 = 0.0f;
+            e.vaultH0 = 0.0f;
+            e.vaultH1 = 0.0f;
+        }
+    }
 
     std::vector<std::uint8_t>              eligible(edges.size(), 0);
     std::unordered_map<std::uint64_t, int> degree;
@@ -489,7 +516,7 @@ std::vector<CaveSegment> TagTunnelEdgesAndBuildCaves(std::vector<MacroEdge>& edg
 
     for (std::size_t i = 0; i < edges.size(); ++i) {
         const MacroEdge& e = edges[i];
-        if (e.w1 < 0.0f) continue;  // ignorer éventuels nœuds lac
+        if (isKarstChamber[i] || e.w1 < 0.0f) continue;  // ignorer chambres karstiques & lobes de lac
         const glm::vec2 mid = 0.5f * (e.p0 + e.p1);
         const float     rH  = 0.5f * (e.h0 + e.h1);
         if (rH <= p.oceanLevel + 15.0f) continue;
@@ -574,6 +601,35 @@ std::vector<CaveSegment> TagTunnelEdgesAndBuildCaves(std::vector<MacroEdge>& edg
         s.portal1     = pt1;
         s.portalDist0 = std::min(nodeDist[k0[i]], 1000.0f);
         s.portalDist1 = std::min(nodeDist[k1[i]], 1000.0f);
+        result.push_back(s);
+    }
+
+    // Résurgences karstiques (culs-de-sac souterrains à un seul segment fermés côté massif)
+    for (std::size_t i = 0; i < edges.size(); ++i) {
+        if (!isKarstChamber[i]) continue;
+        MacroEdge&  e      = edges[i];
+        const float segLen = glm::length(e.p1 - e.p0);
+        const float vh0    = glm::clamp(10.0f + e.w0 * 0.65f, 11.0f, 18.0f);
+        const float vh1    = glm::clamp(11.0f + e.w1 * 0.65f, 12.0f, 20.0f);
+
+        e.tunnel0 = 1.0f;
+        e.tunnel1 = 0.0f;
+        e.vaultH0 = vh0;
+        e.vaultH1 = vh1;
+
+        CaveSegment s;
+        s.p0          = e.p0;
+        s.p1          = e.p1;
+        s.h0          = e.h0;
+        s.h1          = e.h1;
+        s.w0          = e.w0;
+        s.w1          = e.w1;
+        s.vaultH0     = vh0;
+        s.vaultH1     = vh1;
+        s.portal0     = 1.0f;
+        s.portal1     = 0.0f;
+        s.portalDist0 = segLen;
+        s.portalDist1 = 0.0f;
         result.push_back(s);
     }
     return result;
