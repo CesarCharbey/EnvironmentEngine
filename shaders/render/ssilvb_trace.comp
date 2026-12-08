@@ -1,0 +1,189 @@
+#version 460 core
+//  shaders/render/ssilvb_trace.comp                                    [DEV 2]
+//  SSILVB champ proche demi-résolution (Visibility Bitmask 32 bits + bounce HDR frame N-1).
+//  Inspiré de Therrien & Levesque (2023) / GTAO :
+//    * Par slice écran, intègre l'horizon occulté dans un bitmask 32 bits pondéré par cosinus.
+//    * À chaque bit nouvellement couvert, collecte la radiance HDR de la frame précédente
+//      reprojetée via gbuffer.velocity.
+#include "common/global_ubo.glsl"
+
+layout(local_size_x = 8, local_size_y = 8) in;
+
+layout(binding = TEX_GBufferNormal)      uniform sampler2D uGNormal;
+layout(binding = TEX_GBufferVelocity)    uniform sampler2D uGVelocity;
+layout(binding = TEX_CloudDetailNoise)   uniform sampler2D uHizDepth;
+layout(binding = TEX_FoliageAlbedoAtlas) uniform sampler2D uPrevLitHdr;
+
+layout(binding = IMG_AtmoLutOut, rgba16f) uniform writeonly image2D uOutRaw;
+layout(binding = IMG_IblOut,     r32f)    uniform writeonly image2D uOutDepthHalf;
+
+uniform ivec2 uFullSize;
+uniform ivec2 uHalfSize;
+uniform int   uSliceCount;
+uniform int   uStepCount;
+uniform int   uHizMaxMip;
+uniform float uRadius;
+uniform float uThickness;
+uniform float uMaxBounceLuma;
+uniform int   uPrevLitValid;
+uniform uint  uFrameIndex;
+
+const float kPi     = 3.14159265359;
+const float kHalfPi = 1.57079632679;
+
+vec3 ViewPos(vec2 uv, float z) {
+    vec2 ndc = uv * 2.0 - 1.0;
+    return vec3(ndc.x * uEnv.cameraParams.z * uEnv.cameraParams.w * z,
+                ndc.y * uEnv.cameraParams.z * z,
+                -z);
+}
+
+float WrapAngle(float a) {
+    a = mod(a + kPi, 2.0 * kPi);
+    if (a < 0.0) a += 2.0 * kPi;
+    return a - kPi;
+}
+
+float Ign(vec2 p) {
+    return fract(52.9829189 * fract(dot(p, vec2(0.06711056, 0.00583715))));
+}
+
+void main() {
+    ivec2 hp = ivec2(gl_GlobalInvocationID.xy);
+    if (any(greaterThanEqual(hp, uHalfSize))) return;
+
+    ivec2 fp       = min(hp * 2, uFullSize - 1);
+    vec2  uv       = (vec2(fp) + 0.5) / vec2(uFullSize);
+    float linDepth = texelFetch(uHizDepth, fp, 0).r;
+    if (linDepth <= 0.0) {
+        imageStore(uOutRaw, hp, vec4(0.0, 0.0, 0.0, 1.0));
+        imageStore(uOutDepthHalf, hp, vec4(0.0));
+        return;
+    }
+
+    vec3 nWorld = texelFetch(uGNormal, fp, 0).xyz;
+    if (dot(nWorld, nWorld) < 1e-6) {
+        imageStore(uOutRaw, hp, vec4(0.0, 0.0, 0.0, 1.0));
+        imageStore(uOutDepthHalf, hp, vec4(linDepth));
+        return;
+    }
+
+    vec3 P_v = ViewPos(uv, linDepth);
+    vec3 V_v = normalize(-P_v);
+    vec3 N_v = normalize(mat3(uEnv.view) * nWorld);
+    P_v += N_v * (0.03 + 0.006 * linDepth);  // biais anti auto-occlusion et coutures LOD
+
+    const float kHorizonBias = 0.085;
+    const float kInvSinLimit = 1.0 / sin(kHalfPi - kHorizonBias);
+
+    float projScale = 0.5 * float(uFullSize.y) / max(uEnv.cameraParams.z, 1e-4);
+    float maxPx     = float(min(uFullSize.x, uFullSize.y)) * 0.35;
+    float radiusPx  = clamp((uRadius * projScale) / max(linDepth, 0.25), 3.0, maxPx);
+
+    // Gigue spatio-temporelle (R2 / IGN) sur 64 frames.
+    vec2  frameShift = vec2(float(uFrameIndex & 63u)) * vec2(0.754877666, 0.569840291) * 32.0;
+    float noisePhi   = Ign(vec2(hp) + frameShift);
+    float noiseStep  = Ign(vec2(hp.yx) * 1.37 + frameShift * 1.13);
+
+    vec3  sumBounce = vec3(0.0);
+    float sumVis    = 0.0;
+    float sumW      = 0.0;
+
+    int slices = max(uSliceCount, 1);
+    int steps  = max(uStepCount, 1);
+    for (int s = 0; s < slices; ++s) {
+        float phi        = (float(s) + noisePhi) * (kPi / float(slices));
+        vec2  omega      = vec2(cos(phi), sin(phi));
+        vec3  sliceDirV  = vec3(omega, 0.0);
+        vec3  axisRaw    = cross(sliceDirV, V_v);
+        if (dot(axisRaw, axisRaw) < 1e-8) continue;
+        vec3  axisV      = normalize(axisRaw);
+        vec3  T_v        = normalize(sliceDirV - dot(sliceDirV, V_v) * V_v);
+        vec3  projN      = N_v - axisV * dot(N_v, axisV);
+        float projNLen   = length(projN);
+        if (projNLen < 1e-4) continue;
+
+        vec3  unitProjN  = projN / projNLen;
+        float nAngle     = atan(dot(unitProjN, T_v), dot(unitProjN, V_v));
+
+        uint bitmask     = 0u;
+        vec3 sliceBounce = vec3(0.0);
+
+        for (int dirSign = -1; dirSign <= 1; dirSign += 2) {
+            float side = float(dirSign);
+            for (int step = 0; step < steps; ++step) {
+                float t      = pow((float(step) + noiseStep) / float(steps), 1.6);
+                float stepPx = max(1.0, t * radiusPx);
+                vec2  sUv    = uv + side * omega * (stepPx / vec2(uFullSize));
+                if (any(lessThan(sUv, vec2(0.001))) || any(greaterThan(sUv, vec2(0.999)))) continue;
+
+                float mip = clamp(floor(log2(max(stepPx * 0.25, 1.0))), 0.0, float(uHizMaxMip));
+                float zQ  = textureLod(uHizDepth, sUv, mip).r;
+                if (zQ <= 0.0) continue;
+
+                vec3  Q_v      = ViewPos(sUv, zQ);
+                vec3  delta    = Q_v - P_v;
+                float dist     = length(delta);
+                if (dist < 1e-4 || dist >= uRadius) continue;
+
+                vec3  dirFront = delta / dist;
+                float effThick = uThickness * (1.0 + 0.03 * linDepth);
+                vec3  deltaB   = delta - V_v * effThick;
+                if (dot(deltaB, deltaB) < 1e-8) continue;
+                vec3  dirBack  = normalize(deltaB);
+
+                float aF = atan(dot(dirFront, T_v), dot(dirFront, V_v));
+                float aB = atan(dot(dirBack, T_v), dot(dirBack, V_v));
+                float dF = WrapAngle(aF - nAngle);
+                float dB = WrapAngle(aB - nAngle);
+                if (dF * dB < 0.0 && abs(dF - dB) > kPi) continue;
+
+                float u0      = clamp(0.5 + 0.5 * sin(clamp(dF, -kHalfPi + kHorizonBias, kHalfPi - kHorizonBias)) * kInvSinLimit, 0.0, 1.0);
+                float u1      = clamp(0.5 + 0.5 * sin(clamp(dB, -kHalfPi + kHorizonBias, kHalfPi - kHorizonBias)) * kInvSinLimit, 0.0, 1.0);
+                float falloff = 1.0 - smoothstep(0.55 * uRadius, uRadius, dist);
+                float uLo0    = min(u0, u1);
+                float uHi0    = max(u0, u1);
+                float uMid    = 0.5 * (uLo0 + uHi0);
+                float uHalf   = 0.5 * (uHi0 - uLo0) * falloff;
+                float uLo     = uMid - uHalf;
+                float uHi     = uMid + uHalf;
+                float span    = uHi - uLo;
+                if (span <= 1e-4) continue;
+
+                uint firstBit = uint(clamp(round(uLo * 32.0), 0.0, 31.0));
+                uint lastBit  = uint(clamp(round(uHi * 32.0), 0.0, 32.0));
+                if (lastBit <= firstBit) continue;
+                uint countBit   = lastBit - firstBit;
+                uint sampleMask = (countBit >= 32u) ? 0xFFFFFFFFu : (((1u << countBit) - 1u) << firstBit);
+                uint newly      = sampleMask & ~bitmask;
+                if (newly != 0u && uPrevLitValid != 0) {
+                    vec2 vel    = textureLod(uGVelocity, sUv, 0.0).rg;
+                    vec2 prevUv = sUv - 0.5 * vel;
+                    if (all(greaterThan(prevUv, vec2(0.002))) && all(lessThan(prevUv, vec2(0.998)))) {
+                        vec3 nQRaw = textureLod(uGNormal, sUv, 0.0).xyz;
+                        if (dot(nQRaw, nQRaw) > 1e-6) {
+                            vec3  nQ     = normalize(mat3(uEnv.view) * nQRaw);
+                            float facing = mix(0.25, 1.0, smoothstep(-0.2, 0.3, dot(nQ, -dirFront)));
+                            float bMip   = clamp(mip + 1.0, 1.0, 4.0);
+                            vec3  rad    = max(textureLod(uPrevLitHdr, prevUv, bMip).rgb, vec3(0.0));
+                            float luma   = dot(rad, vec3(0.2126, 0.7152, 0.0722));
+                            if (luma > uMaxBounceLuma) rad *= uMaxBounceLuma / luma;
+                            sliceBounce += rad * (float(bitCount(newly)) / 32.0) * facing * falloff;
+                        }
+                    }
+                }
+                bitmask |= sampleMask;
+            }
+        }
+
+        sumVis    += projNLen * (1.0 - float(bitCount(bitmask)) / 32.0);
+        sumBounce += projNLen * sliceBounce;
+        sumW      += projNLen;
+    }
+
+    vec4 outVal = sumW > 1e-4
+                ? vec4(sumBounce / sumW, clamp(sumVis / sumW, 0.0, 1.0))
+                : vec4(0.0, 0.0, 0.0, 1.0);
+    imageStore(uOutRaw, hp, outVal);
+    imageStore(uOutDepthHalf, hp, vec4(linDepth));
+}

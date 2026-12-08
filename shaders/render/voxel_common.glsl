@@ -78,7 +78,7 @@ vec4 SampleVoxelClipmap(vec3 p, float diam, float minLodL1, bool usePrev) {
         }
     }
 
-    if (fValid && diam < 9.0) {
+    if (fValid && diam < 14.0) {
         vec3 uvw0 = FineVoxelUvw(p, fMin);
         if (VoxelUvwInside(uvw0)) {
             float v0    = FineVoxelSize();
@@ -87,7 +87,7 @@ vec4 SampleVoxelClipmap(vec3 p, float diam, float minLodL1, bool usePrev) {
             vec2  edgeXZ = min(uvw0.xz, 1.0 - uvw0.xz);
             float edgeW  = smoothstep(0.0, 0.22, min(edgeXZ.x, edgeXZ.y))
                          * smoothstep(0.0, 0.05, min(uvw0.y, 1.0 - uvw0.y));
-            float diamW = 1.0 - smoothstep(4.5, 9.0, diam);
+            float diamW = 1.0 - smoothstep(8.0, 14.0, diam);
             float wFine = edgeW * diamW;
             return cIn ? mix(cVal, fVal, wFine) : fVal * wFine;
         }

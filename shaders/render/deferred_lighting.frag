@@ -24,11 +24,13 @@ layout(location = 0) out vec4 oColor;
 layout(binding = TEX_GBufferAlbedo)     uniform sampler2D   uGAlbedo;    // SRGB8_ALPHA8 : rgb albédo, a AO
 layout(binding = TEX_GBufferNormal)     uniform sampler2D   uGNormal;    // RGBA16F : xyz normale monde
 layout(binding = TEX_GBufferMaterial)   uniform sampler2D   uGMaterial;  // RGBA8 : r rugosité, g métal, b humidité, a id
+layout(binding = IMG_AtmoLutOut, rgba16f) uniform writeonly image2D uLitCopyOut;
 
 uniform bool  uApplyFallbackExposure;  // repli : pas de passe de tonemap active -> scene.color encodée ici
 uniform int   uDebugView;              // 0 Lit, 1 Albedo, 2 Normal, 3 Roughness, 4 Metal, 5 AO, 6 Depth, 7 IBL only,
                                        // 8 Sun only, 9 Shadows, 10 VXAO, 11 VXGI (indirect)
 uniform float uStarIntensity;          // multiplicateur des étoiles procédurales
+uniform int   uWriteLitCopy;           // 1 en vue debug SSILVB pour maintenir prevLitHdr_ à jour
 
 // =============================================================================
 // Disques des astres
@@ -174,11 +176,12 @@ void main() {
     vec3  dndy         = dFdy(gNormalRaw);
     float kernelAlpha2 = min(2.0 * kSpecAaSigma2 * (dot(dndx, dndx) + dot(dndy, dndy)), kSpecAaKappa);
     bool  isDataView = (uDebugView >= 1 && uDebugView <= 6) || uDebugView == 9 || uDebugView == 10 ||
-                       uDebugView == 12 || uDebugView == 13;
+                       uDebugView == 12 || uDebugView == 13 || uDebugView == 14;
     vec3  rayDir = envViewRayWorld(vUv);
     vec3  color;
 
     if (envIsSky(depth)) {
+        if (uWriteLitCopy != 0) imageStore(uLitCopyOut, ivec2(gl_FragCoord.xy), vec4(0.0));
         color = isDataView ? vec3(0.0) : (uDebugView == 0 ? ShadeSky(rayDir) : SkyLuminance(rayDir));
     } else {
         // --- Lecture du G-Buffer ---
@@ -267,8 +270,13 @@ void main() {
 
         // --- Ambiant ---
         vec3 ambD, ambS;
-        Ambient(s, P, V, shadowNoise, ambD, ambS);
+        Ambient(s, P, V, vUv, shadowNoise, ambD, ambS);
         vec3 ambient = (ambD + ambS) * uIblScale;
+
+        vec3 litScene = ApplyHeightFog(sunL + moonL + lightningL + ambient, P, rayDir, dist, sunShadow, moonShadow, shadowNoise);
+        if (uWriteLitCopy != 0) {
+            imageStore(uLitCopyOut, ivec2(gl_FragCoord.xy), vec4(max(min(litScene, vec3(kHalfMax)), vec3(0.0)), 1.0));
+        }
 
         switch (uDebugView) {
             case 1:  color = gA.rgb; break;
@@ -301,7 +309,10 @@ void main() {
                 color = zone * gVxao;
                 break;
             }
-            default: color = ApplyHeightFog(sunL + moonL + lightningL + ambient, P, rayDir, dist, sunShadow, moonShadow, shadowNoise); break;
+            case 14: color = vec3(gSsao); break;       // SSILVB : visibilité champ proche
+            case 15: color = gSsBounce; break;         // SSILVB : rebond indirect HDR N-1
+            case 16: color = gTotalGiRadiance; break;  // GI combiné : SS bounce + ssVis * VXGI/IBL
+            default: color = litScene; break;
         }
     }
 

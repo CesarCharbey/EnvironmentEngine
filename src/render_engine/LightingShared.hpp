@@ -148,6 +148,20 @@ struct LightingShared {
     glm::vec3                   csmLightDir{0.0f, 1.0f, 0.0f};
     std::uint64_t               csmFrame = ~std::uint64_t{0};
 
+    // --- GI champ proche SSILVB (ScreenSpaceGISystem : Hi-Z + bitmask + bounce N-1) ---
+    bool          ssgiEnabled         = true;
+    bool          ssgiValid           = false;
+    GLuint        ssgiTex             = 0;
+    std::uint64_t ssgiFrame           = ~std::uint64_t{0};
+    float         ssgiAoStrength      = 1.0f;
+    float         ssgiBounceIntensity = 1.0f;
+    float         ssgiMaxDist         = 180.0f;
+    GLuint        ssgiPrevLitTex      = 0;
+    int           ssgiPrevLitWidth    = 0;
+    int           ssgiPrevLitHeight   = 0;
+    bool          ssgiPrevLitValid    = false;
+    std::uint64_t ssgiPrevLitFrame    = ~std::uint64_t{0};
+
     // --- Synchronisation éclairage HDR <-> tonemap (index de frame) ---
     /// Dernière frame où la passe de tonemap a tourné (son Render).
     std::uint64_t tonemapFrame = ~std::uint64_t{0};
@@ -208,6 +222,11 @@ inline void BindSurfaceLightingResources(const core::RenderBlackboard& bb) {
     if (sh.csmShadowTex != 0) {
         glBindTextureUnit(tex::BlueNoise, sh.csmShadowTex);
     }
+    // SSILVB champ proche (ScreenSpaceGISystem) sur slot Dev 2 libre :
+    const GLuint ssgiTex = (sh.ssgiEnabled && sh.ssgiValid && sh.ssgiTex != 0)
+                             ? sh.ssgiTex
+                             : bb.FallbackTexture(bb::Fallback::Black).id;
+    glBindTextureUnit(tex::FoliageAlbedoAtlas, ssgiTex);
 }
 
 /// Miroir std140 de SurfaceLightingBlock (shaders/render/surface_lighting.glsl), UBO_PostParams.
@@ -228,8 +247,9 @@ struct alignas(16) SurfaceLightingUbo {
     glm::vec4  csmSplits{0.0f};      ///< xyz=splits (m), w=valid ? 1.0f : 0.0f
     glm::vec4  csmTexelSizes{0.0f};  ///< xyz=texel size (m) per cascade, w=softness
     glm::vec4  csmLightDir{0.0f};    ///< xyz=lightDir, w=enabled ? 1.0f : 0.0f
+    glm::vec4  ssgiParams{0.0f};     ///< x=available, y=aoStrength, z=bounceScale, w=maxDist
 };
-static_assert(sizeof(SurfaceLightingUbo) == 27 * 16, "SurfaceLightingUbo: layout std140");
+static_assert(sizeof(SurfaceLightingUbo) == 28 * 16, "SurfaceLightingUbo: layout std140");
 
 /// Construit l'UBO d'éclairage de surface pour la frame courante.
 inline SurfaceLightingUbo BuildSurfaceLightingUbo(glm::ivec2 renderOriginChunk) {
@@ -240,7 +260,8 @@ inline SurfaceLightingUbo BuildSurfaceLightingUbo(glm::ivec2 renderOriginChunk) 
         glm::vec2(s.terrainShadowOriginChunk - renderOriginChunk) * kChunkSizeMeters;
     const bool tsValid = s.terrainShadowEnabled && s.terrainShadowValid && s.terrainShadowTex != 0 &&
                          s.terrainShadowExtent > 0.0f;
-    const bool csmOk = s.csmEnabled && s.csmValid && s.csmShadowTex != 0;
+    const bool csmOk  = s.csmEnabled && s.csmValid && s.csmShadowTex != 0;
+    const bool ssgiOk = s.ssgiEnabled && s.ssgiValid && s.ssgiTex != 0;
 
     SurfaceLightingUbo u;
     u.flags0 = {s.gbufferAvailable ? 1 : 0, s.iblAvailable ? 1 : 0, s.cloudShadowAvailable ? 1 : 0,
@@ -263,6 +284,7 @@ inline SurfaceLightingUbo BuildSurfaceLightingUbo(glm::ivec2 renderOriginChunk) 
     u.csmSplits     = glm::vec4(s.csmSplits, csmOk ? 1.0f : 0.0f);
     u.csmTexelSizes = glm::vec4(s.csmTexelSizes, s.csmSoftness);
     u.csmLightDir   = glm::vec4(s.csmLightDir, s.csmEnabled ? 1.0f : 0.0f);
+    u.ssgiParams    = glm::vec4(ssgiOk ? 1.0f : 0.0f, s.ssgiAoStrength, s.ssgiBounceIntensity, s.ssgiMaxDist);
     return u;
 }
 

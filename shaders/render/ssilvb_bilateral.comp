@@ -1,0 +1,60 @@
+#version 460 core
+//  shaders/render/ssilvb_bilateral.comp                                [DEV 2]
+//  Upsample et débruitage bilatéral conjoint (profondeur linéaire + normale) plein écran 3x3.
+#include "common/global_ubo.glsl"
+
+layout(local_size_x = 8, local_size_y = 8) in;
+
+layout(binding = TEX_GBufferNormal)      uniform sampler2D uGNormal;
+layout(binding = TEX_CloudDetailNoise)   uniform sampler2D uHizDepth;
+layout(binding = TEX_FoliageAlbedoAtlas) uniform sampler2D uHistoryHalf;
+layout(binding = TEX_TerrainMaterialArray) uniform sampler2D uCurrDepthHalf;
+
+layout(binding = IMG_AtmoLutOut, rgba16f) uniform writeonly image2D uOutFinal;
+
+uniform ivec2 uFullSize;
+uniform ivec2 uHalfSize;
+
+void main() {
+    ivec2 p = ivec2(gl_GlobalInvocationID.xy);
+    if (any(greaterThanEqual(p, uFullSize))) return;
+
+    float zCenter = texelFetch(uHizDepth, p, 0).r;
+    if (zCenter <= 0.0) {
+        imageStore(uOutFinal, p, vec4(0.0, 0.0, 0.0, 1.0));
+        return;
+    }
+
+    vec3  nRaw    = texelFetch(uGNormal, p, 0).xyz;
+    vec3  nCenter = dot(nRaw, nRaw) > 1e-6 ? normalize(nRaw) : vec3(0.0, 1.0, 0.0);
+    ivec2 baseHp  = clamp(p / 2, ivec2(0), uHalfSize - 1);
+
+    vec4  sum  = vec4(0.0);
+    float sumW = 0.0;
+    for (int dy = -1; dy <= 1; ++dy) {
+        for (int dx = -1; dx <= 1; ++dx) {
+            ivec2 qHp = clamp(baseHp + ivec2(dx, dy), ivec2(0), uHalfSize - 1);
+            float qZ  = texelFetch(uCurrDepthHalf, qHp, 0).r;
+            if (qZ <= 0.0) continue;
+
+            ivec2 qFp   = min(qHp * 2, uFullSize - 1);
+            vec3  qNRaw = texelFetch(uGNormal, qFp, 0).xyz;
+            vec3  qN    = dot(qNRaw, qNRaw) > 1e-6 ? normalize(qNRaw) : nCenter;
+
+            float relDz = abs(qZ - zCenter) / max(zCenter, 0.25);
+            float wZ    = exp(-relDz * relDz * 64.0);
+            float wN    = pow(max(dot(nCenter, qN), 0.0), 8.0);
+            float wS    = exp(-float(dx * dx + dy * dy) * 0.35);
+            float w     = wZ * wN * wS;
+            if (w > 1e-6) {
+                sum  += texelFetch(uHistoryHalf, qHp, 0) * w;
+                sumW += w;
+            }
+        }
+    }
+
+    vec4 outVal = sumW > 1e-4 ? (sum / sumW) : texelFetch(uHistoryHalf, baseHp, 0);
+    outVal.rgb  = max(outVal.rgb, vec3(0.0));
+    outVal.a    = clamp(outVal.a, 0.0, 1.0);
+    imageStore(uOutFinal, p, outVal);
+}

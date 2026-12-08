@@ -19,6 +19,7 @@ layout(binding = TEX_CloudShadow)          uniform sampler2D   uCloudShadow;    
 layout(binding = TEX_HeightNormal)         uniform sampler2D   uFocusHeight;     // world.focus.heightNormal (R = hauteur)
 layout(binding = TEX_TerrainMaterialArray) uniform sampler2D   uTerrainShadowMap; // ombre macro relief (R=shadowY, G=occDist)
 layout(binding = TEX_BlueNoise)            uniform sampler2DArrayShadow uCsmShadowMap; // CSM 2048x2048x3
+layout(binding = TEX_FoliageAlbedoAtlas)   uniform sampler2D   uSsgiTex;          // SSILVB champ proche (rgb=bounce, a=vis)
 
 layout(std140, binding = UBO_PostParams) uniform SurfaceLightingBlock {
     ivec4 flags0;
@@ -37,6 +38,7 @@ layout(std140, binding = UBO_PostParams) uniform SurfaceLightingBlock {
     vec4  csmSplits;
     vec4  csmTexelSizes;
     vec4  csmLightDir;
+    vec4  ssgiParams;
 } uLight;
 
 #define uGBufferAvailable     (uLight.flags0.x != 0)
@@ -75,6 +77,10 @@ layout(std140, binding = UBO_PostParams) uniform SurfaceLightingBlock {
 #define uCsmAvailable           (uLight.csmSplits.w > 0.5 && uLight.csmLightDir.w > 0.5)
 #define uCsmSoftness            (uLight.csmTexelSizes.w)
 #define uCsmLightDir            (uLight.csmLightDir.xyz)
+#define uSsgiAvailable          (uLight.ssgiParams.x > 0.5)
+#define uSsgiAoStrength         (uLight.ssgiParams.y)
+#define uSsgiBounceScale        (uLight.ssgiParams.z)
+#define uSsgiMaxDist            (uLight.ssgiParams.w)
 
 const float kHalfMax = 65000.0;  // borne du RGBA16F de scene.color
 
@@ -416,8 +422,11 @@ float VoxelShadow(vec3 P, vec3 N, vec3 L) { return VoxelShadow(P, N, L, 0.5); }
 // VXAO + rebond diffus : 5 cônes (normale + 4 inclinés de 60°, ouverture 60° -> tan 30° = 0.577),
 // pondérés par le cosinus. Chaque cône ramène la lumière des voxels rencontrés ; la part non occultée
 // voit le ciel. Résultat : radiance diffuse entrante moyenne (E/π) et visibilité du ciel (VXAO).
-vec3  gVxgiRadiance = vec3(0.0);
-float gVxao         = 1.0;
+vec3  gVxgiRadiance    = vec3(0.0);
+float gVxao            = 1.0;
+float gSsao            = 1.0;
+vec3  gSsBounce        = vec3(0.0);
+vec3  gTotalGiRadiance = vec3(0.0);
 
 bool VoxelDiffuse(vec3 P, vec3 N, float noise, out vec3 radiance, out float visibility) {
     radiance   = vec3(0.0);
@@ -430,17 +439,17 @@ bool VoxelDiffuse(vec3 P, vec3 N, float noise, out vec3 radiance, out float visi
     float ca = cos(ang), sa = sin(ang);
     vec3 T = ca * T0 + sa * B0;
     vec3 B = cross(N, T);
-    const float kTanHalf = 0.577;
-    const float kSinTilt = 0.866, kCosTilt = 0.5;  // 60°
+    const float kTanHalf = 0.48;
+    const float kSinTilt = 0.7660, kCosTilt = 0.6428;  // 50° : garde positive (+14°) au-dessus d'un sol plat
     vec3  dirs[5]    = vec3[5](N, N * kCosTilt + T * kSinTilt, N * kCosTilt - T * kSinTilt,
                                N * kCosTilt + B * kSinTilt, N * kCosTilt - B * kSinTilt);
-    const float w[5] = float[5](1.0 / 3.0, 1.0 / 6.0, 1.0 / 6.0, 1.0 / 6.0, 1.0 / 6.0);  // ∝ cos, somme = 1
+    const float w[5] = float[5](0.28, 0.18, 0.18, 0.18, 0.18);  // ∝ cos, somme = 1
 
     float l0W       = FineVoxelEdgeWeight(P);
     float v0        = FineVoxelSize() > 0.0 ? FineVoxelSize() : VoxelSize();
     float v1        = VoxelSize();
-    vec3  origin    = P + N * mix(v1, 1.05 * v0, l0W);
-    float startDist = mix(0.5 * v1, 0.65 * v0, l0W);
+    vec3  origin    = P + N * mix(v1, 1.5 * v0, l0W);
+    float startDist = mix(0.5 * v1, 0.75 * v0, l0W);
     float minDiam   = mix(v1, v0, l0W);
     int   maxSteps  = l0W > 0.01 ? 12 : 8;
     visibility = 0.0;
@@ -459,8 +468,8 @@ bool VoxelDiffuse(vec3 P, vec3 N, out vec3 radiance, out float visibility) {
     return VoxelDiffuse(P, N, 0.5, radiance, visibility);
 }
 
-// Éclairage ambiant : radiance diffuse (E/π) et radiance spéculaire déjà pondérée par la BRDF.
-void Ambient(Surface s, vec3 P, vec3 V, float noise, out vec3 diffuse, out vec3 specular) {
+// Éclairage ambiant : composition champ proche SSILVB (bounce + visibilité) et champ lointain VXGI / IBL.
+void Ambient(Surface s, vec3 P, vec3 V, vec2 uv, float noise, out vec3 diffuse, out vec3 specular) {
     float NoV = max(dot(s.N, V), 1e-4);
     vec3  R   = reflect(-V, s.N);
 
@@ -471,17 +480,32 @@ void Ambient(Surface s, vec3 P, vec3 V, float noise, out vec3 diffuse, out vec3 
     float l1W        = hasVoxelGI ? CoarseVoxelEdgeWeight(P) : 0.0;
     float farVis     = mix(1.0, vxVisibility, l1W);
 
+    vec3  ssBounce = vec3(0.0);
+    float ssVis    = 1.0;
+    if (uSsgiAvailable && uv.x >= 0.0) {
+        vec4  ss       = textureLod(uSsgiTex, uv, 0.0);
+        float distCam  = length(envCameraPosition() - P);
+        float distFade = 1.0 - smoothstep(uSsgiMaxDist * 0.55, uSsgiMaxDist, distCam);
+        ssVis          = clamp(mix(1.0, pow(clamp(ss.a, 0.0, 1.0), uSsgiAoStrength), distFade), 0.0, 1.0);
+        ssBounce       = max(ss.rgb, vec3(0.0)) * (uSsgiBounceScale * distFade);
+    }
+
     if (uIblAvailable) {
         // Split-sum (Karis 2013)
         vec3 irradiance = texture(uIblIrradiance, s.N).rgb;
         float maxLod = float(textureQueryLevels(uIblPrefiltered) - 1);
         vec3 prefiltered = textureLod(uIblPrefiltered, R, s.roughness * maxLod).rgb;
         vec2 brdf = texture(uIblBrdfLut, vec2(NoV, s.roughness)).rg;
-        vec3 farRad = mix(irradiance, vxRadiance, l1W);
-        gVxgiRadiance = farRad;
-        gVxao         = farVis;
-        diffuse  = farRad * s.diffuseColor;
-        specular = prefiltered * (s.f0 * brdf.x + brdf.y) * farVis;
+        vec3  farRad   = mix(irradiance, vxRadiance, l1W);
+        vec3  totalRad = ssBounce + ssVis * farRad;
+        float totalVis = ssVis * farVis;
+        gVxgiRadiance    = farRad;
+        gVxao            = farVis;
+        gSsao            = ssVis;
+        gSsBounce        = ssBounce;
+        gTotalGiRadiance = totalRad;
+        diffuse  = totalRad * s.diffuseColor;
+        specular = prefiltered * (s.f0 * brdf.x + brdf.y) * totalVis;
     } else {
         // Repli physique sur la sky-view (mêmes unités cd/m² que le ciel affiché).
         // Ambiant hémisphérique doux : ciel (moyenne + direction de la normale) au-dessus, rebond du sol
@@ -499,15 +523,19 @@ void Ambient(Surface s, vec3 P, vec3 V, float noise, out vec3 diffuse, out vec3 
         vec3  groundL = AtmoValid() ? uAtmo.uGroundAlbedoAndTurb.xyz * groundE / PI : vec3(0.0);
         vec3  diffuseRadiance = skyL * skyVis + groundL * (1.0 - skyVis);
 
-        vec3 farRad = mix(diffuseRadiance, vxRadiance, l1W);
-        gVxgiRadiance = farRad;
-        gVxao         = farVis;
+        vec3  farRad   = mix(diffuseRadiance, vxRadiance, l1W);
+        vec3  totalRad = ssBounce + ssVis * farRad;
+        float totalVis = ssVis * farVis;
+        gVxgiRadiance    = farRad;
+        gVxao            = farVis;
+        gSsao            = ssVis;
+        gSsBounce        = ssBounce;
+        gTotalGiRadiance = totalRad;
 
-        // Spéculaire : ciel dans la direction réfléchie occulté progressivement par farVis dans L1,
-        // flouté vers le diffus quand la rugosité monte.
-        vec3 specL = mix(SkyLuminanceAbove(R) * farVis, farRad, s.alpha);
+        // Spéculaire : ciel dans la direction réfléchie occulté progressivement par totalVis, flouté vers le diffus.
+        vec3 specL = mix(SkyLuminanceAbove(R) * totalVis, totalRad, s.alpha);
         vec2 ab = EnvBrdfApprox(NoV, s.roughness);
-        diffuse  = farRad * s.diffuseColor;
+        diffuse  = totalRad * s.diffuseColor;
         specular = specL * (s.f0 * ab.x + ab.y);
     }
 
@@ -521,8 +549,12 @@ void Ambient(Surface s, vec3 P, vec3 V, float noise, out vec3 diffuse, out vec3 
     }
 }
 
+void Ambient(Surface s, vec3 P, vec3 V, float noise, out vec3 diffuse, out vec3 specular) {
+    Ambient(s, P, V, vec2(-1.0), noise, diffuse, specular);
+}
+
 void Ambient(Surface s, vec3 P, vec3 V, out vec3 diffuse, out vec3 specular) {
-    Ambient(s, P, V, 0.5, diffuse, specular);
+    Ambient(s, P, V, vec2(-1.0), 0.5, diffuse, specular);
 }
 
 // Luminance diffusée par le brouillard lui-même (milieu optiquement épais, albédo de diffusion ≈ 1) :

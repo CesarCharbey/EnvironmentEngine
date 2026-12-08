@@ -74,7 +74,7 @@ public:
         sh.cloudShadowAvailable = bb.IsPublished(env::bb::CloudShadowMap) && sh.cloudShadowValid;
         sh.voxelAvailable       = bb.IsPublished(env::bb::VoxelGrid);  // VoxelIlluminationSystem (ADR-008)
         sh.dataView             = (debugView_ >= 1 && debugView_ <= 6) || debugView_ == 9 || debugView_ == 10 ||
-                                  debugView_ == 12 || debugView_ == 13;
+                                  debugView_ == 12 || debugView_ == 13 || debugView_ == 14;
 
         // Sortie HDR si la passe de tonemap (VolumetricGodRaysSystem -> scene.display) a tourné à la frame
         // précédente ; sinon (système désactivé) repli : exposition provisoire + ACES directement ici.
@@ -85,6 +85,9 @@ public:
         }
         if (sh.csmFrame == ~std::uint64_t{0} || sh.csmFrame + 1 < frame) {
             sh.csmValid = false;
+        }
+        if (sh.ssgiFrame == ~std::uint64_t{0} || sh.ssgiFrame + 1 < frame) {
+            sh.ssgiValid = false;
         }
 
         // Ombres du relief : la carte world.focus.heightNormal ne dit pas QUEL chunk elle couvre.
@@ -122,11 +125,18 @@ public:
         const gpu::ShaderProgram& p = *program_;
         surfaceLightingUbo_.UploadObject(BuildSurfaceLightingUbo(ctx.renderOriginChunk));
         surfaceLightingUbo_.BindBase(GL_UNIFORM_BUFFER, env::bind::ubo::PostParams);
+        const bool writeLitCopy =
+            writeHdr_ && (debugView_ == 14 || debugView_ == 15 || debugView_ == 16) && sh.ssgiPrevLitTex != 0;
+        if (writeLitCopy) {
+            glBindImageTexture(env::bind::image::AtmoLutOut, sh.ssgiPrevLitTex, 0, GL_FALSE, 0, GL_WRITE_ONLY,
+                               GL_RGBA16F);
+        }
         p.Set("uAtmoAvailable", sh.atmoAvailable);
         SetExposureUniforms(p);
         p.Set("uApplyFallbackExposure", !writeHdr_);
         p.Set("uDebugView",             debugView_);
         p.Set("uStarIntensity",         starIntensity_);
+        p.Set("uWriteLitCopy",          writeLitCopy ? 1 : 0);
         if (writeHdr_) sh.hdrFrame = ctx.time.frameIndex;
 
         glDepthMask(GL_FALSE);
@@ -141,6 +151,24 @@ public:
         p.Use();
         emptyVao_.Bind();
         glDrawArrays(GL_TRIANGLES, 0, 3);
+
+        if (writeLitCopy) {
+            glMemoryBarrier(GL_SHADER_IMAGE_ACCESS_BARRIER_BIT | GL_TEXTURE_FETCH_BARRIER_BIT);
+            glGenerateTextureMipmap(sh.ssgiPrevLitTex);
+            sh.ssgiPrevLitValid = true;
+            sh.ssgiPrevLitFrame = ctx.time.frameIndex;
+            glBindImageTexture(env::bind::image::AtmoLutOut, 0, 0, GL_FALSE, 0, GL_READ_ONLY, GL_RGBA16F);
+        } else if (writeHdr_ && debugView_ == 0 && sh.ssgiPrevLitTex != 0 && bb.IsPublished(env::bb::SceneColor)) {
+            const core::TextureRef sc = bb.GetTexture(env::bb::SceneColor);
+            if (sc.size.x == sh.ssgiPrevLitWidth && sc.size.y == sh.ssgiPrevLitHeight) {
+                glCopyImageSubData(sc.id, GL_TEXTURE_2D, 0, 0, 0, 0,
+                                   sh.ssgiPrevLitTex, GL_TEXTURE_2D, 0, 0, 0, 0,
+                                   sh.ssgiPrevLitWidth, sh.ssgiPrevLitHeight, 1);
+                glGenerateTextureMipmap(sh.ssgiPrevLitTex);
+                sh.ssgiPrevLitValid = true;
+                sh.ssgiPrevLitFrame = ctx.time.frameIndex;
+            }
+        }
 
         // Restauration (le core remet aussi l'état à zéro avant chaque système).
         glBindVertexArray(0);
@@ -167,6 +195,7 @@ public:
         StatusLine("CSM 2048x3 (relief + arbres)", sh.csmValid && sh.csmEnabled, "inactif");
         StatusLine("Grille VXGI L1 (8 m)", sh.voxelAvailable, "ni ombre lointaine ni GI");
         StatusLine("Clipmap VXGI L0 (2 m)", sh.voxelAvailable && sh.voxelFineAvailable, "L1 seul");
+        StatusLine("SSILVB (champ proche)", sh.ssgiValid && sh.ssgiEnabled, "inactif");
         StatusLine("Tonemap (scene.display)", writeHdr_, "exposition + ACES provisoires ici, eau desactivee");
 
         ImGui::SeparatorText("Eclairage");
@@ -176,7 +205,8 @@ public:
         ImGui::Checkbox("Occlusion speculaire", &sh.specularOcclusion);
         static const char* kViews[] = {"Lit", "Albedo", "Normal", "Roughness", "Metal", "AO", "Depth", "IBL only",
                                        "Sun only", "Shadows", "VXAO", "VXGI (indirect)", "CSM Cascades",
-                                       "Clipmap L0/L1"};
+                                       "Clipmap L0/L1", "SSILVB (AO)", "SSILVB (Bounce)",
+                                       "GI Combine (SS+VXGI)"};
         ImGui::Combo("Vue de debug", &debugView_, kViews, IM_ARRAYSIZE(kViews));
 
         ImGui::SeparatorText("VXGI (ADR-008)");

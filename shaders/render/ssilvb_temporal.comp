@@ -1,0 +1,65 @@
+#version 460 core
+//  shaders/render/ssilvb_temporal.comp                                 [DEV 2]
+//  Reprojection temporelle demi-résolution du SSILVB (bounce HDR + visibilité).
+//  Rejette les désocclusions en profondeur et applique un clamp voisinage 3x3 (anti-ghosting).
+#include "common/global_ubo.glsl"
+
+layout(local_size_x = 8, local_size_y = 8) in;
+
+layout(binding = TEX_GBufferVelocity)    uniform sampler2D uGVelocity;
+layout(binding = TEX_CloudDetailNoise)   uniform sampler2D uRawHalf;
+layout(binding = TEX_FoliageAlbedoAtlas) uniform sampler2D uPrevHistory;
+layout(binding = TEX_TerrainMaterialArray) uniform sampler2D uCurrDepthHalf;
+layout(binding = TEX_BlueNoise)          uniform sampler2D uPrevDepthHalf;
+
+layout(binding = IMG_AtmoLutOut, rgba16f) uniform writeonly image2D uOutHistory;
+
+uniform ivec2 uFullSize;
+uniform ivec2 uHalfSize;
+uniform int   uHistoryValid;
+uniform float uTemporalAlpha;
+
+void main() {
+    ivec2 hp = ivec2(gl_GlobalInvocationID.xy);
+    if (any(greaterThanEqual(hp, uHalfSize))) return;
+
+    vec4  currRaw = texelFetch(uRawHalf, hp, 0);
+    float currZ   = texelFetch(uCurrDepthHalf, hp, 0).r;
+    if (currZ <= 0.0 || uHistoryValid == 0) {
+        imageStore(uOutHistory, hp, currZ <= 0.0 ? vec4(0.0, 0.0, 0.0, 1.0) : currRaw);
+        return;
+    }
+
+    ivec2 fp     = min(hp * 2, uFullSize - 1);
+    vec2  uv     = (vec2(fp) + 0.5) / vec2(uFullSize);
+    vec2  vel    = texelFetch(uGVelocity, fp, 0).rg;
+    vec2  prevUv = uv - 0.5 * vel;
+    if (any(lessThan(prevUv, vec2(0.001))) || any(greaterThan(prevUv, vec2(0.999)))) {
+        imageStore(uOutHistory, hp, currRaw);
+        return;
+    }
+
+    float prevZ = textureLod(uPrevDepthHalf, prevUv, 0.0).r;
+    if (prevZ <= 0.0 || abs(currZ - prevZ) > max(0.08 * currZ, 0.15)) {
+        imageStore(uOutHistory, hp, currRaw);
+        return;
+    }
+
+    vec4 nMin = currRaw;
+    vec4 nMax = currRaw;
+    for (int dy = -1; dy <= 1; ++dy) {
+        for (int dx = -1; dx <= 1; ++dx) {
+            if (dx == 0 && dy == 0) continue;
+            ivec2 np = clamp(hp + ivec2(dx, dy), ivec2(0), uHalfSize - 1);
+            float nZ = texelFetch(uCurrDepthHalf, np, 0).r;
+            if (nZ > 0.0 && abs(nZ - currZ) <= max(0.15 * currZ, 0.25)) {
+                vec4 nVal = texelFetch(uRawHalf, np, 0);
+                nMin = min(nMin, nVal);
+                nMax = max(nMax, nVal);
+            }
+        }
+    }
+
+    vec4 prevHist = clamp(textureLod(uPrevHistory, prevUv, 0.0), nMin, nMax);
+    imageStore(uOutHistory, hp, mix(prevHist, currRaw, clamp(uTemporalAlpha, 0.01, 1.0)));
+}

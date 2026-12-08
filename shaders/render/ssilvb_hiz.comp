@@ -1,0 +1,51 @@
+#version 460 core
+//  shaders/render/ssilvb_hiz.comp                                      [DEV 2]
+//  Pyramide Hi-Z linéaire (R32F, min-depth des texels non-ciel) pour le champ proche SSILVB.
+//    * uPass == 0 : linéarise TEX_GBufferDepth (Reverse-Z : 0 = ciel) vers mip 0.
+//    * uPass == 1 : downsample 2x2 en prenant le min strictement positif (préserve troncs et détails fins).
+#include "common/global_ubo.glsl"
+
+layout(local_size_x = 8, local_size_y = 8) in;
+
+layout(binding = TEX_GBufferDepth)     uniform sampler2D uGDepth;
+layout(binding = TEX_CloudDetailNoise) uniform sampler2D uSrcHiz;
+layout(binding = IMG_AtmoLutOut, r32f) uniform writeonly image2D uOutDepth;
+
+uniform int   uPass;
+uniform int   uSrcLevel;
+uniform ivec2 uDstSize;
+uniform ivec2 uSrcSize;
+
+void main() {
+    ivec2 p = ivec2(gl_GlobalInvocationID.xy);
+    if (any(greaterThanEqual(p, uDstSize))) return;
+
+    if (uPass == 0) {
+        float d = texelFetch(uGDepth, p, 0).r;
+        float z = envIsSky(d) ? 0.0 : envLinearDepth(d);
+        imageStore(uOutDepth, p, vec4(z, 0.0, 0.0, 0.0));
+        return;
+    }
+
+    float minD       = 1e30;
+    float maxD       = 0.0;
+    float sumD       = 0.0;
+    int   validCount = 0;
+    for (int dy = 0; dy < 2; ++dy) {
+        for (int dx = 0; dx < 2; ++dx) {
+            ivec2 sp = clamp(p * 2 + ivec2(dx, dy), ivec2(0), uSrcSize - 1);
+            float v  = texelFetch(uSrcHiz, sp, uSrcLevel).r;
+            if (v > 0.0) {
+                minD = min(minD, v);
+                maxD = max(maxD, v);
+                sumD += v;
+                ++validCount;
+            }
+        }
+    }
+    float outD = 0.0;
+    if (validCount > 0) {
+        outD = (maxD <= minD * 1.35) ? (sumD / float(validCount)) : minD;
+    }
+    imageStore(uOutDepth, p, vec4(outD, 0.0, 0.0, 0.0));
+}
