@@ -14,7 +14,7 @@
 #include "common/global_ubo.glsl"
 #include "render/cloud_density.glsl"
 
-#define CLOUD_SHADOW_MIN_LY 0.08
+#define CLOUD_SHADOW_MIN_LY 0.22
 
 layout(local_size_x = 8, local_size_y = 8, local_size_z = 1) in;
 
@@ -49,6 +49,11 @@ void main() {
     }
     float T = exp(-od * uShadowStrength);
     T = 1.0 - (1.0 - T) * uShadowOpacity;
+
+    // Soleil / lune rasant : l'ombre localisée s'adoucit progressivement vers un ombrage ambiant diffus.
+    float elevAtten  = smoothstep(0.02, 0.24, uLightDir.y);
+    float lowSunBase = mix(1.0, 0.30, smoothstep(0.50, 0.95, uEnv.weatherExtra.x));
+    T = mix(lowSunBase, T, elevAtten);
 
     // Fondu vers 1 aux bords de la carte : pas de coupure nette au-delà de l'emprise.
     vec2  edge = min(uv, 1.0 - uv);

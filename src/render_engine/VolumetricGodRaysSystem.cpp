@@ -328,15 +328,25 @@ public:
             ls.originChunk     = ctx.renderOriginChunk;
         }
 
-        // --- Ombre des nuages : carte centrée sur la caméra, calée sur un texel (coordonnées absolues) ---
+        // --- Ombre des nuages : centrée sur la projection au-dessus du sol sous la caméra, calée sur un texel ---
         {
-            const double st = static_cast<double>(cloudShadowExtent_) / kShadowSize;
-            const double sx = std::floor(camX / st + 0.5) * st, sz = std::floor(camZ / st + 0.5) * st;
-            shadowOriginRel_ = glm::vec2(static_cast<float>(sx - originX), static_cast<float>(sz - originZ));
             const glm::vec3 sun  = glm::normalize(glm::vec3(ctx.environment.sunDirIlluminance));
             const glm::vec3 moon = glm::normalize(glm::vec3(ctx.environment.moonDirPhase));
             shadowLightUp_ = sun.y > -0.02f || moon.y > 0.0f;
             shadowLight_   = sun.y > -0.02f ? sun : moon;  // même choix d'astre que le raymarching
+
+            constexpr float kCloudShadowMinLy = 0.22f;
+            const glm::vec3 lm =
+                glm::normalize(glm::vec3(shadowLight_.x, std::max(shadowLight_.y, kCloudShadowMinLy), shadowLight_.z));
+            const double projDist =
+                std::max(static_cast<double>(cloudBottom_) - static_cast<double>(ctx.environment.waterTime.x), 0.0) /
+                static_cast<double>(lm.y);
+            const double targetX = camX + static_cast<double>(lm.x) * projDist;
+            const double targetZ = camZ + static_cast<double>(lm.z) * projDist;
+            const double st      = static_cast<double>(cloudShadowExtent_) / kShadowSize;
+            const double sx      = std::floor(targetX / st + 0.5) * st;
+            const double sz      = std::floor(targetZ / st + 0.5) * st;
+            shadowOriginRel_     = glm::vec2(static_cast<float>(sx - originX), static_cast<float>(sz - originZ));
         }
 
         // --- Cible des nuages (résolution réduite), allouée / redimensionnée ici comme le G-Buffer ---
@@ -1206,7 +1216,7 @@ private:
     glm::vec3           shadowLight_{0.0f, 1.0f, 0.0f};
     bool                shadowLightUp_       = false;
     bool                cloudShadowsEnabled_ = true;
-    float               cloudShadowExtent_   = 14000.0f;
+    float               cloudShadowExtent_   = 24000.0f;
     float               cloudShadowStrength_ = 1.0f;
     float               cloudShadowOpacity_  = 1.0f;
     bool                weatherMapDirty_     = true;

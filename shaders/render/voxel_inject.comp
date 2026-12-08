@@ -77,7 +77,7 @@ float SampleInjectTerrainShadow(vec3 p, vec3 L) {
 float SampleInjectCloudShadow(vec3 p, vec3 L) {
     float fallback = 1.0 - smoothstep(0.35, 0.98, uEnv.weatherExtra.x);
     if (uCloudShadowValid == 0 || dot(L, uCloudShadowLight) < 0.99) return fallback;
-    vec3  Lm = normalize(vec3(uCloudShadowLight.x, max(uCloudShadowLight.y, 0.08), uCloudShadowLight.z));
+    vec3  Lm = normalize(vec3(uCloudShadowLight.x, max(uCloudShadowLight.y, 0.22), uCloudShadowLight.z));
     vec2  xz = p.xz + Lm.xz * ((uCloudLayerAltitude - p.y) / Lm.y);
     vec2  uv = (xz - uCloudShadowOrigin) / max(uCloudShadowExtent, 1.0) + 0.5;
     if (any(lessThan(uv, vec2(0.0))) || any(greaterThan(uv, vec2(1.0)))) return fallback;

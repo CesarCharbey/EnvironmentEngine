@@ -199,14 +199,15 @@ float CloudShadowSample(vec3 P, vec3 L, bool pcf) {
     // Transmittance de repli hors carte : 1.0 par temps clair, 0.0 (ombre totale) à couverture 1.0.
     float fallback = 1.0 - smoothstep(0.35, 0.98, uEnv.weatherExtra.x);
     if (dot(L, uCloudShadowLight) < 0.99) return fallback;
-    vec3  Lm = normalize(vec3(uCloudShadowLight.x, max(uCloudShadowLight.y, 0.08), uCloudShadowLight.z));
+    vec3  Lm = normalize(vec3(uCloudShadowLight.x, max(uCloudShadowLight.y, 0.22), uCloudShadowLight.z));
     vec2  xz = P.xz + Lm.xz * ((uCloudLayerAltitude - P.y) / Lm.y);
     vec2  uv = (xz - uCloudShadowOrigin) / uCloudShadowExtent + 0.5;
     if (any(lessThan(uv, vec2(0.0))) || any(greaterThan(uv, vec2(1.0)))) return fallback;
     float edge = smoothstep(0.35, 0.5, max(abs(uv.x - 0.5), abs(uv.y - 0.5)));
     float s;
     if (pcf) {
-        vec2 tex = 1.25 / vec2(textureSize(uCloudShadow, 0));
+        float pcfScale = mix(3.5, 1.25, smoothstep(0.05, 0.35, uCloudShadowLight.y));
+        vec2  tex      = pcfScale / vec2(textureSize(uCloudShadow, 0));
         s = 0.25 * (textureLod(uCloudShadow, uv + vec2( 0.9,  0.4) * tex, 0.0).r
                   + textureLod(uCloudShadow, uv + vec2(-0.9, -0.4) * tex, 0.0).r
                   + textureLod(uCloudShadow, uv + vec2(-0.4,  0.9) * tex, 0.0).r
@@ -214,7 +215,7 @@ float CloudShadowSample(vec3 P, vec3 L, bool pcf) {
     } else {
         s = textureLod(uCloudShadow, uv, 0.0).r;
     }
-    return min(s, mix(1.0, fallback, edge));
+    return mix(s, fallback, edge);
 }
 
 float CloudShadow(vec3 P, vec3 L) { return CloudShadowSample(P, L, true); }

@@ -303,11 +303,15 @@ private:
         cloudUbo_.BindBase(GL_UNIFORM_BUFFER, env::bind::ubo::VolumetricParams);
         p.Set("uCloudSteps", cloudSteps_);
         p.Set("uCloudLightSteps", cloudLightSteps_);
-        // Ombre moyenne au sol : centre de la carte d'ombre = caméra (à un texel près), recalé si besoin.
+        // Ombre moyenne au sol : projection depuis la caméra vers la base nuageuse, recalée sur l'origine courante.
         const glm::vec2 shift = glm::vec2(sh.cloudShadowOriginChunk - ctx.renderOriginChunk) * kChunkSizeMeters;
         const glm::vec2 cam(ctx.environment.cameraPosition.x, ctx.environment.cameraPosition.z);
+        const glm::vec3 lm = glm::normalize(
+            glm::vec3(sh.cloudShadowLight.x, std::max(sh.cloudShadowLight.y, 0.22f), sh.cloudShadowLight.z));
+        const float     projDist = std::max(sh.cloudLayerAltitude - ctx.environment.waterTime.x, 0.0f) / lm.y;
+        const glm::vec2 centerProj = cam + glm::vec2(lm.x, lm.z) * projDist;
         p.Set("uCloudShadowValid", sh.cloudShadowValid);
-        p.Set("uCloudShadowCenter", (cam - (sh.cloudShadowOrigin + shift)) / std::max(sh.cloudShadowExtent, 1.0f) + 0.5f);
+        p.Set("uCloudShadowCenter", (centerProj - (sh.cloudShadowOrigin + shift)) / std::max(sh.cloudShadowExtent, 1.0f) + 0.5f);
     }
 
     void RunStep(EngineContext& ctx) {
