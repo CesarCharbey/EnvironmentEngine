@@ -122,6 +122,20 @@ void main() {
     else if (pType == 1)         kind = 1;
     else                         kind = (isFar && ((id / 10u) % 6u == 0u)) ? 3 : 2;
 
+    float camUnder = CameraUndergroundFactor();
+    if (uFocusAvailable && splashTimer <= 0.0) {
+        vec2 pUv     = (P.xz - uFocusChunkOrigin.xz) / CHUNK_SIZE_METERS;
+        bool inFocus = all(greaterThanEqual(pUv, vec2(0.0))) && all(lessThanEqual(pUv, vec2(1.0)));
+        if (inFocus || camUnder > 0.5) {
+            float roofY  = textureLod(uFocusHeight, clamp(pUv, vec2(0.002), vec2(0.998)), 0.0).r;
+            float margin = (camUnder > 0.5 && (kind == 3 || kind == 5)) ? 3.0 : -0.10;
+            if (P.y < roofY + margin) {
+                gl_Position = vec4(2.0, 2.0, 0.0, 1.0);
+                return;
+            }
+        }
+    }
+
     vec3  toP        = P - cam;
     float dist       = max(length(toP), 0.1);
     vec3  viewDir    = toP / dist;

@@ -628,6 +628,16 @@ float FogLightVisibility(vec3 rayDir, float startDist, float dist, vec3 L, float
     return wsum > 0.0 ? acc / wsum : 1.0;
 }
 
+// 1.0 quand la caméra est sous la surface du terrain (à l'intérieur d'une caverne), 0.0 à l'extérieur.
+float CameraUndergroundFactor() {
+    if (!uFocusAvailable) return 0.0;
+    vec3 cam = envCameraPosition();
+    vec2 uv  = (cam.xz - uFocusChunkOrigin.xz) / CHUNK_SIZE_METERS;
+    if (any(lessThan(uv, vec2(0.0))) || any(greaterThan(uv, vec2(1.0)))) return 0.0;
+    float terrainY = textureLod(uFocusHeight, uv, 0.0).r;
+    return smoothstep(0.4, 2.2, terrainY - cam.y);
+}
+
 // Brouillard de hauteur : densité σ(y) = σ0 exp(-k y), intégrée analytiquement le long du rayon.
 // sunShadow / moonShadow : visibilité de l'astre AU POINT VISÉ (0 si la face lui tourne le dos).
 vec3 ApplyHeightFog(vec3 color, vec3 P, vec3 rayDir, float dist, float sunShadow, float moonShadow, float noise) {
@@ -671,16 +681,20 @@ vec3 ApplyHeightFog(vec3 color, vec3 P, vec3 rayDir, float dist, float sunShadow
         vis = FogLightVisibility(rayDir, fogStart, dist, mainL, noise);
     vec3 otherTerm = sunUp ? moonTerm : sunTerm;
 
-    // Atténuation macro et locale par la couverture nuageuse sur le brouillard sec lointain (hors précipitations) :
-    // évite qu'une vallée ou montagne sous ombre nuageuse ne soit délavée par une brume trop lumineuse.
+    // Atténuation par intégration le long du rayon de la couverture nuageuse sur le brouillard lointain :
+    // évite de projeter une seconde silhouette d'ombre fantôme en mi-distance sur l'ambiant de brume.
     if (uCloudShadowAvailable) {
         float overcast   = smoothstep(0.35, 0.95, uEnv.weatherExtra.x);
-        float cloudMid   = CloudShadowSample(mix(envCameraPosition(), P, 0.6), mainL, false);
-        float cloudEnd   = CloudShadowSample(P, mainL, false);
-        float localVis   = 0.5 * (cloudMid + cloudEnd);
         float dryFogFrac = 1.0 - smoothstep(0.0, 0.0012, WeatherFogSigma());
-        vis     *= (1.0 - overcast * 0.95) * mix(1.0, localVis, 0.85);
-        ambient *= mix(1.0, mix(0.68, 1.0, cloudMid) * (1.0 - 0.25 * overcast), dryFogFrac);
+        float rayCloud   = 0.0;
+        vec3  camPos     = envCameraPosition();
+        for (int i = 0; i < 4; ++i) {
+            float t = mix(fogStart, dist, (float(i) + noise) * 0.25);
+            rayCloud += CloudShadowSample(camPos + rayDir * t, mainL, false);
+        }
+        rayCloud *= 0.25;
+        vis     *= (1.0 - overcast * 0.95) * mix(1.0, rayCloud, 0.85);
+        ambient *= mix(1.0, 1.0 - 0.25 * overcast, dryFogFrac);
     }
     return color * (1.0 - fog) + (ambient + lightningFog + otherTerm) * fog + mainTerm * vis * mainWeight;
 }

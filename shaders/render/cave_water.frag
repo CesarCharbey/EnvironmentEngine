@@ -208,8 +208,9 @@ void main() {
     float shore = smoothstep(0.0, 0.45, thickR);
     vec3  color = under * (1.0 - specEnvW * shore) + (env * specEnvW + specDirect) * shore;
 
-    vec3 fogged = ApplyHeightFog(color, P, rayDir, dist, sunShadow, moonShadow, noise);
-    color       = mix(fogged, color, smoothstep(0.08, 0.45, caveShade));
+    vec3  fogged    = ApplyHeightFog(color, P, rayDir, dist, sunShadow, moonShadow, noise);
+    float caveNoFog = smoothstep(0.08, 0.45, caveShade) * CameraUndergroundFactor();
+    color           = mix(fogged, color, caveNoFog);
 
     oColor = vec4(min(color, vec3(kHalfMax)), portalAlpha);
 }

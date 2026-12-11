@@ -301,9 +301,10 @@ void main() {
         vec3  caveAmbient    = (s.diffuseColor * caveDiffuseRad + caveSpec) * gCaveShade;
         vec3  ambient        = (ambD + ambS) * uIblScale * mix(1.0, 0.08, gCaveShade) + caveAmbient * uIblScale;
 
-        vec3 lit      = sunL + moonL + lightningL + ambient;
-        vec3 fogged   = ApplyHeightFog(lit, P, rayDir, dist, sunShadow, moonShadow, shadowNoise);
-        vec3 litScene = mix(fogged, lit, smoothstep(0.08, 0.45, gCaveShade));
+        vec3  lit       = sunL + moonL + lightningL + ambient;
+        vec3  fogged    = ApplyHeightFog(lit, P, rayDir, dist, sunShadow, moonShadow, shadowNoise);
+        float caveNoFog = smoothstep(0.08, 0.45, gCaveShade) * CameraUndergroundFactor();
+        vec3  litScene  = mix(fogged, lit, caveNoFog);
         if (uWriteLitCopy != 0) {
             imageStore(uLitCopyOut, ivec2(gl_FragCoord.xy), vec4(max(min(litScene, vec3(kHalfMax)), vec3(0.0)), 1.0));
         }
