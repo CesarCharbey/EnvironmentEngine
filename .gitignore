@@ -56,10 +56,9 @@ envengine_layout.ini
 *.sln.docstates
 
 # =============================================================================
-# Assets lourds locaux (textures PBR brutes / empaquetees)
+# Assets sources bruts (seules les textures empaquetees sont suivies par Git)
 # =============================================================================
 assets/terrain/raw/
-assets/terrain/packed/
 *.blend
 *.exr
 
