@@ -48,6 +48,9 @@ public:
     bool Reload();
     void Destroy() noexcept;
 
+    void SetMaxResolution(int maxRes) noexcept { maxResolution_ = maxRes > 256 ? maxRes : 256; }
+    int  MaxResolution() const noexcept { return maxResolution_; }
+
     void Bind(GLuint texUnit) const;
 
     bool               IsLoaded() const noexcept { return hasLoadedTextures_; }
@@ -62,6 +65,7 @@ private:
 
     std::filesystem::path packedDir_;
     GLuint                arrayTexId_        = 0;
+    int                   maxResolution_     = 1024;
     int                   width_             = 0;
     int                   height_            = 0;
     int                   loadedMaterials_   = 0;

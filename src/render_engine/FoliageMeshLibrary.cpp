@@ -315,7 +315,7 @@ FoliageMeshData BuildGrassMesh() {
     FoliageMeshData mesh;
     mesh.sourceLabel = "Procedural (Grass)";
     const int blades = 7;
-    const int segs   = 3;
+    const int segs   = 2;
 
     for (int b = 0; b < blades; ++b) {
         const float angle   = kTwoPi * static_cast<float>(b) / static_cast<float>(blades) +
@@ -329,66 +329,57 @@ FoliageMeshData BuildGrassMesh() {
         const glm::vec3 dirSide(-dirOut.z, 0.0f, dirOut.x);
         const glm::vec3 root = dirOut * rOff;
 
-        // Deux passes par brin (recto / verso) pour un rendu propre même avec GL_CULL_FACE actif
-        for (int side = 0; side < 2; ++side) {
-            const float         nSign   = (side == 0) ? 1.0f : -1.0f;
-            const std::uint32_t baseIdx = static_cast<std::uint32_t>(mesh.vertices.size());
+        // Une seule face par brin : gbuffer_foliage retourne la normale via !gl_FrontFacing (GL_CULL_FACE desactive).
+        const std::uint32_t baseIdx = static_cast<std::uint32_t>(mesh.vertices.size());
 
-            for (int row = 0; row <= segs; ++row) {
-                const float t     = static_cast<float>(row) / static_cast<float>(segs);
-                const float w     = baseW * (1.0f - t);
-                const float bendR = leanOut * (t * t);
-                const float y     = bladeH * (t - 0.16f * t * t);
-                const glm::vec3 center = root + dirOut * bendR + glm::vec3(0.0f, y, 0.0f);
-                const glm::vec3 n = glm::normalize(glm::vec3(dirOut.x * (0.25f + 0.45f * t), 0.85f,
-                                                             dirOut.z * (0.25f + 0.45f * t)) * nSign);
+        for (int row = 0; row <= segs; ++row) {
+            const float     t      = static_cast<float>(row) / static_cast<float>(segs);
+            const float     w      = baseW * (1.0f - t);
+            const float     bendR  = leanOut * (t * t);
+            const float     y      = bladeH * (t - 0.16f * t * t);
+            const glm::vec3 center = root + dirOut * bendR + glm::vec3(0.0f, y, 0.0f);
+            const glm::vec3 n = glm::normalize(glm::vec3(dirOut.x * (0.25f + 0.45f * t), 0.85f,
+                                                         dirOut.z * (0.25f + 0.45f * t)));
 
-                const glm::vec3 col = glm::mix(glm::vec3(0.45f, 0.58f, 0.40f),
-                                               glm::vec3(0.95f, 1.00f, 0.88f), t);
-                const float wgt = std::pow(t, 1.65f);
-                const float ao  = 0.55f + 0.45f * t;
+            const glm::vec3 col = glm::mix(glm::vec3(0.45f, 0.58f, 0.40f),
+                                           glm::vec3(0.95f, 1.00f, 0.88f), t);
+            const float wgt = std::pow(t, 1.65f);
+            const float ao  = 0.55f + 0.45f * t;
 
-                if (row < segs) {
-                    for (int k = 0; k < 2; ++k) {
-                        const float sSign = (k == 0) ? -1.0f : 1.0f;
-                        FoliageMeshVertex v{};
-                        v.position    = center + dirSide * (w * sSign);
-                        v.normal      = n;
-                        v.uv          = {k == 0 ? 0.0f : 1.0f, t};
-                        v.colorWind   = {col, wgt};
-                        v.foliageMeta = {1.0f, ao};
-                        mesh.vertices.push_back(v);
-                    }
-                } else {
-                    FoliageMeshVertex tip{};
-                    tip.position    = center;
-                    tip.normal      = n;
-                    tip.uv          = {0.5f, 1.0f};
-                    tip.colorWind   = {col, wgt};
-                    tip.foliageMeta = {1.0f, 1.0f};
-                    mesh.vertices.push_back(tip);
+            if (row < segs) {
+                for (int k = 0; k < 2; ++k) {
+                    const float sSign = (k == 0) ? -1.0f : 1.0f;
+                    FoliageMeshVertex v{};
+                    v.position    = center + dirSide * (w * sSign);
+                    v.normal      = n;
+                    v.uv          = {k == 0 ? 0.0f : 1.0f, t};
+                    v.colorWind   = {col, wgt};
+                    v.foliageMeta = {1.0f, ao};
+                    mesh.vertices.push_back(v);
                 }
+            } else {
+                FoliageMeshVertex tip{};
+                tip.position    = center;
+                tip.normal      = n;
+                tip.uv          = {0.5f, 1.0f};
+                tip.colorWind   = {col, wgt};
+                tip.foliageMeta = {1.0f, 1.0f};
+                mesh.vertices.push_back(tip);
             }
-
-            for (int row = 0; row < segs - 1; ++row) {
-                const std::uint32_t i0 = baseIdx + static_cast<std::uint32_t>(row * 2);
-                const std::uint32_t i1 = i0 + 1u;
-                const std::uint32_t i2 = i0 + 2u;
-                const std::uint32_t i3 = i0 + 3u;
-                if (side == 0) {
-                    PushTriangle(mesh, i0, i2, i1);
-                    PushTriangle(mesh, i1, i2, i3);
-                } else {
-                    PushTriangle(mesh, i0, i1, i2);
-                    PushTriangle(mesh, i1, i3, i2);
-                }
-            }
-            const std::uint32_t lastL = baseIdx + static_cast<std::uint32_t>((segs - 1) * 2);
-            const std::uint32_t lastR = lastL + 1u;
-            const std::uint32_t tip   = lastL + 2u;
-            if (side == 0) PushTriangle(mesh, lastL, tip, lastR);
-            else PushTriangle(mesh, lastL, lastR, tip);
         }
+
+        for (int row = 0; row < segs - 1; ++row) {
+            const std::uint32_t i0 = baseIdx + static_cast<std::uint32_t>(row * 2);
+            const std::uint32_t i1 = i0 + 1u;
+            const std::uint32_t i2 = i0 + 2u;
+            const std::uint32_t i3 = i0 + 3u;
+            PushTriangle(mesh, i0, i2, i1);
+            PushTriangle(mesh, i1, i2, i3);
+        }
+        const std::uint32_t lastL = baseIdx + static_cast<std::uint32_t>((segs - 1) * 2);
+        const std::uint32_t lastR = lastL + 1u;
+        const std::uint32_t tip   = lastL + 2u;
+        PushTriangle(mesh, lastL, tip, lastR);
     }
 
     ComputeMeshBoundsAndHeight(mesh);
@@ -400,24 +391,21 @@ FoliageMeshData BuildShrubMesh() {
     mesh.sourceLabel = "Procedural (Shrub)";
     const float maxH = 1.45f;
 
-    // Tige ligneuse centrale ancrée légèrement dans le sol
     AppendTaperedTube(mesh,
                       {{0.0f, -0.15f, 0.0f}, {0.03f, 0.25f, -0.02f}, {0.06f, 0.62f, 0.03f}},
                       {0.10f, 0.07f, 0.035f}, 6, glm::vec3(0.11f, 0.075f, 0.048f), 0.0f, maxH, 0.30f);
 
-    // 6 lobes de feuillage organique superposés
-    const std::array<glm::vec4, 6> lobes = {{
-        { 0.00f, 0.72f,  0.00f, 0.68f},
-        { 0.44f, 0.56f,  0.22f, 0.54f},
-        {-0.42f, 0.58f,  0.26f, 0.52f},
-        { 0.14f, 0.52f, -0.46f, 0.55f},
-        {-0.26f, 0.60f, -0.34f, 0.48f},
-        { 0.06f, 1.02f,  0.04f, 0.46f},
+    const std::array<glm::vec4, 5> lobes = {{
+        { 0.00f, 0.72f,  0.00f, 0.72f},
+        { 0.44f, 0.56f,  0.22f, 0.56f},
+        {-0.42f, 0.58f,  0.26f, 0.54f},
+        { 0.12f, 0.52f, -0.44f, 0.56f},
+        { 0.06f, 1.02f,  0.04f, 0.48f},
     }};
     for (std::size_t i = 0; i < lobes.size(); ++i) {
         const glm::vec3 c(lobes[i].x, lobes[i].y, lobes[i].z);
         const float     r = lobes[i].w;
-        AppendOrganicIcoLobe(mesh, c, glm::vec3(r, r * 0.78f, r * 0.96f), 1,
+        AppendOrganicIcoLobe(mesh, c, glm::vec3(r, r * 0.78f, r * 0.96f), 0,
                              static_cast<std::uint32_t>(300 + i * 29), 0.16f, false,
                              glm::vec3(0.84f, 0.92f, 0.78f), 1.0f, maxH, 0.18f, 0.95f);
     }
@@ -433,21 +421,18 @@ FoliageMeshData BuildTreeMesh() {
     const glm::vec3 bark(0.11f, 0.072f, 0.045f);
     const glm::vec3 leafTint(0.86f, 0.94f, 0.80f);
 
-    // 1. Tronc principal courbé avec empattement racinaire (-0.55 m sous le sol anti-flottement en pente)
     AppendTaperedTube(
         mesh,
         {
             { 0.00f, -0.55f,  0.00f},
             { 0.02f,  0.00f,  0.01f},
-            { 0.08f,  1.60f,  0.05f},
-            { 0.14f,  3.60f,  0.02f},
-            { 0.08f,  5.60f, -0.05f},
+            { 0.10f,  2.20f,  0.04f},
+            { 0.10f,  4.80f, -0.04f},
             { 0.02f,  7.40f, -0.02f},
         },
-        {0.46f, 0.31f, 0.23f, 0.17f, 0.10f, 0.04f},
-        8, bark, 0.0f, maxH, 0.42f);
+        {0.46f, 0.31f, 0.21f, 0.13f, 0.04f},
+        6, bark, 0.0f, maxH, 0.42f);
 
-    // 3 branches maîtresses sortant vers le houppier
     const std::array<glm::vec2, 3> brAngles = {{
         {0.55f, 3.0f}, {2.65f, 3.7f}, {4.65f, 4.3f}
     }};
@@ -457,26 +442,23 @@ FoliageMeshData BuildTreeMesh() {
         const glm::vec3 dir(std::cos(ang), 0.42f, std::sin(ang));
         const glm::vec3 p0(0.10f * std::cos(ang), yb, 0.10f * std::sin(ang));
         AppendTaperedTube(mesh, {p0, p0 + dir * 1.15f, p0 + dir * 2.15f}, {0.10f, 0.065f, 0.03f},
-                          5, bark, 0.0f, maxH, 0.55f);
+                          4, bark, 0.0f, maxH, 0.55f);
     }
 
-    // 2. Couronnes feuillues étagées (jupe festonnée + lobes organiques pour silhouette riche 3D)
-    AppendScallopedCanopyTier(mesh, 2.75f, 5.95f, 2.85f, 10, 41u, leafTint * 0.94f, maxH);
-    AppendScallopedCanopyTier(mesh, 4.85f, 8.05f, 2.20f, 10, 83u, leafTint, maxH);
-    AppendScallopedCanopyTier(mesh, 6.85f, 9.95f, 1.38f, 8,  127u, leafTint * 1.05f, maxH);
+    AppendScallopedCanopyTier(mesh, 2.75f, 5.95f, 2.85f, 8, 41u, leafTint * 0.94f, maxH);
+    AppendScallopedCanopyTier(mesh, 4.85f, 8.05f, 2.20f, 8, 83u, leafTint, maxH);
+    AppendScallopedCanopyTier(mesh, 6.85f, 9.95f, 1.38f, 6, 127u, leafTint * 1.05f, maxH);
 
-    // Volumes de cime organiques complémentaires (étoffent les bords sans silhouette géométrique rigide)
-    const std::array<glm::vec4, 5> crownClusters = {{
-        { 1.45f, 4.35f,  0.65f, 1.35f},
-        {-1.35f, 4.65f,  0.85f, 1.30f},
-        { 0.15f, 4.50f, -1.45f, 1.32f},
-        {-0.65f, 6.45f, -0.75f, 1.15f},
-        { 0.78f, 6.35f,  0.72f, 1.12f},
+    const std::array<glm::vec4, 4> crownClusters = {{
+        { 1.45f, 4.35f,  0.65f, 1.40f},
+        {-1.35f, 4.65f,  0.85f, 1.35f},
+        { 0.15f, 4.50f, -1.45f, 1.35f},
+        { 0.10f, 6.45f,  0.10f, 1.30f},
     }};
     for (std::size_t i = 0; i < crownClusters.size(); ++i) {
         const glm::vec3 c(crownClusters[i].x, crownClusters[i].y, crownClusters[i].z);
         const float     r = crownClusters[i].w;
-        AppendOrganicIcoLobe(mesh, c, glm::vec3(r, r * 0.76f, r), 1,
+        AppendOrganicIcoLobe(mesh, c, glm::vec3(r, r * 0.76f, r), 0,
                              static_cast<std::uint32_t>(500 + i * 37), 0.18f, false,
                              leafTint, 1.0f, maxH, 0.25f, 1.0f);
     }
@@ -488,8 +470,56 @@ FoliageMeshData BuildTreeMesh() {
 FoliageMeshData BuildRockMesh() {
     FoliageMeshData mesh;
     mesh.sourceLabel = "Procedural (Rock)";
-    AppendOrganicIcoLobe(mesh, glm::vec3(0.0f, 0.34f, 0.0f), glm::vec3(1.12f, 0.62f, 0.86f), 2,
+    AppendOrganicIcoLobe(mesh, glm::vec3(0.0f, 0.34f, 0.0f), glm::vec3(1.12f, 0.62f, 0.86f), 1,
                          911u, 0.24f, true, glm::vec3(0.24f, 0.23f, 0.21f), 0.0f, 1.0f, 0.0f, 0.0f);
+    ComputeMeshBoundsAndHeight(mesh);
+    return mesh;
+}
+
+FoliageMeshData BuildGrassLod1Mesh() {
+    FoliageMeshData mesh;
+    mesh.sourceLabel = "Procedural (Grass LOD1)";
+    mesh.meshHeight  = 0.7f;
+    return mesh;
+}
+
+FoliageMeshData BuildShrubLod1Mesh() {
+    FoliageMeshData mesh;
+    mesh.sourceLabel = "Procedural (Shrub LOD1)";
+    const float maxH = 1.45f;
+    AppendOrganicIcoLobe(mesh, glm::vec3(0.0f, 0.66f, 0.0f), glm::vec3(0.88f, 0.66f, 0.86f), 0,
+                         300u, 0.14f, false, glm::vec3(0.84f, 0.92f, 0.78f), 1.0f, maxH, 0.18f, 0.95f);
+    AppendOrganicIcoLobe(mesh, glm::vec3(0.08f, 0.95f, -0.05f), glm::vec3(0.62f, 0.48f, 0.60f), 0,
+                         329u, 0.14f, false, glm::vec3(0.84f, 0.92f, 0.78f), 1.0f, maxH, 0.18f, 0.95f);
+    ComputeMeshBoundsAndHeight(mesh);
+    return mesh;
+}
+
+FoliageMeshData BuildTreeLod1Mesh() {
+    FoliageMeshData mesh;
+    mesh.sourceLabel = "Procedural (Tree LOD1)";
+    const float     maxH  = 10.2f;
+    const glm::vec3 bark(0.11f, 0.072f, 0.045f);
+    const glm::vec3 leafTint(0.86f, 0.94f, 0.80f);
+
+    AppendTaperedTube(
+        mesh,
+        {{0.0f, -0.5f, 0.0f}, {0.06f, 3.0f, 0.02f}, {0.02f, 7.0f, 0.0f}},
+        {0.44f, 0.22f, 0.05f},
+        5, bark, 0.0f, maxH, 0.42f);
+
+    AppendScallopedCanopyTier(mesh, 2.75f, 6.40f, 2.90f, 6, 41u, leafTint * 0.94f, maxH);
+    AppendScallopedCanopyTier(mesh, 5.40f, 9.95f, 2.00f, 6, 83u, leafTint * 1.02f, maxH);
+
+    ComputeMeshBoundsAndHeight(mesh);
+    return mesh;
+}
+
+FoliageMeshData BuildRockLod1Mesh() {
+    FoliageMeshData mesh;
+    mesh.sourceLabel = "Procedural (Rock LOD1)";
+    AppendOrganicIcoLobe(mesh, glm::vec3(0.0f, 0.34f, 0.0f), glm::vec3(1.12f, 0.62f, 0.86f), 0,
+                         911u, 0.22f, true, glm::vec3(0.24f, 0.23f, 0.21f), 0.0f, 1.0f, 0.0f, 0.0f);
     ComputeMeshBoundsAndHeight(mesh);
     return mesh;
 }
@@ -633,6 +663,17 @@ FoliageMeshData BuildProceduralFoliageMesh(FoliageArchetype archetype) {
         case FoliageArchetype::Count: break;
     }
     return BuildGrassMesh();
+}
+
+FoliageMeshData BuildProceduralFoliageMeshLod1(FoliageArchetype archetype) {
+    switch (archetype) {
+        case FoliageArchetype::Grass: return BuildGrassLod1Mesh();
+        case FoliageArchetype::Shrub: return BuildShrubLod1Mesh();
+        case FoliageArchetype::Tree:  return BuildTreeLod1Mesh();
+        case FoliageArchetype::Rock:  return BuildRockLod1Mesh();
+        case FoliageArchetype::Count: break;
+    }
+    return BuildGrassLod1Mesh();
 }
 
 bool LoadWavefrontObjFoliage(const std::filesystem::path& objPath, FoliageArchetype archetype,
@@ -816,6 +857,23 @@ bool FoliageMeshLibrary::Reload() {
 
         allVerts.insert(allVerts.end(), data.vertices.begin(), data.vertices.end());
         allIndices.insert(allIndices.end(), data.indices.begin(), data.indices.end());
+
+        if (data.fromAsset) {
+            rangesLod1_[a] = range;
+        } else {
+            FoliageMeshData  lod1Data  = BuildProceduralFoliageMeshLod1(arch);
+            FoliageMeshRange& rangeLod1 = rangesLod1_[a];
+            rangeLod1.baseVertex        = static_cast<std::int32_t>(allVerts.size());
+            rangeLod1.firstIndex        = static_cast<std::uint32_t>(allIndices.size());
+            rangeLod1.vertexCount       = static_cast<std::uint32_t>(lod1Data.vertices.size());
+            rangeLod1.indexCount        = static_cast<std::uint32_t>(lod1Data.indices.size());
+            rangeLod1.meshHeight        = range.meshHeight;
+            rangeLod1.fromAsset         = false;
+            rangeLod1.sourceLabel       = std::move(lod1Data.sourceLabel);
+
+            allVerts.insert(allVerts.end(), lod1Data.vertices.begin(), lod1Data.vertices.end());
+            allIndices.insert(allIndices.end(), lod1Data.indices.begin(), lod1Data.indices.end());
+        }
     }
 
     vbo_.CreateFrom(std::span<const FoliageMeshVertex>(allVerts), 0, "gpass.foliageMegaVbo");

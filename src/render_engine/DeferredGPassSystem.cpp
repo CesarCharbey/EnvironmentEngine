@@ -144,8 +144,10 @@ float DistanceToAabb(const glm::vec3& p, const glm::vec3& mn, const glm::vec3& m
 class DeferredGPassSystem final : public ISystemModule {
 public:
     void Init(EngineContext& ctx) override {
-        terrainProg_      = &ctx.shaders.LoadGraphics("render.gbuffer_terrain", "render/gbuffer_terrain.vert",
-                                                        "render/gbuffer_terrain.frag");
+        terrainProg_       = &ctx.shaders.LoadGraphics("render.gbuffer_terrain", "render/gbuffer_terrain.vert",
+                                                         "render/gbuffer_terrain.frag");
+        terrainPortalProg_ = &ctx.shaders.LoadGraphics("render.gbuffer_terrain_portal", "render/gbuffer_terrain.vert",
+                                                         "render/gbuffer_terrain_portal.frag");
         caveProg_         = &ctx.shaders.LoadGraphics("render.gbuffer_cave", "render/gbuffer_cave.vert",
                                                         "render/gbuffer_cave.frag");
         foliageProg_      = &ctx.shaders.LoadGraphics("render.gbuffer_foliage", "render/gbuffer_foliage.vert",
@@ -284,34 +286,49 @@ public:
         terrainMaterials_.Bind(env::bind::tex::TerrainMaterialArray);
         const bool useTerrainPbr = useTerrainTextures_ && terrainMaterials_.IsLoaded();
 
-        // --- Passe terrain ---
-        if (drawTerrain_ && terrainProg_->IsValid()) {
-            terrainProg_->Use();
-            terrainProg_->Set("uSkirtDepth", skirtDepth_);
-            terrainProg_->Set("uUseTerrainTextures", useTerrainPbr);
-            terrainProg_->Set("uTerrainTileScale", terrainTileScale_);
-            terrainProg_->Set("uTerrainNormalStrength", terrainNormalStrength_);
-            terrainProg_->Set("uTerrainHeightBlend", terrainHeightBlend_);
-            const GLuint tPid             = terrainProg_->Id();
-            const GLint  locTerrainOffset = glGetUniformLocation(tPid, "uChunkOffset");
-            int          boundLod         = -1;
-            for (const DrawItem& item : drawList_) {
-                const ChunkGpuResources* res = Resources(ctx, item);
-                if (!res) continue;
-                const auto& state = ctx.registry.get<ChunkStateComponent>(item.entity);
-                const bool hasBiome = (state.readyMask & ChunkReady::BiomeHydro) != 0 && res->biomeHydroTex != 0;
-                glBindTextureUnit(env::bind::tex::HeightNormal, res->heightNormalTex);
-                glBindTextureUnit(env::bind::tex::BiomeHydro, hasBiome ? res->biomeHydroTex : neutralBiome);
-                if (locTerrainOffset >= 0) glProgramUniform3fv(tPid, locTerrainOffset, 1, &item.offset.x);
-
-                if (item.lod != boundLod) {
-                    terrainGrids_[static_cast<std::size_t>(item.lod)].vao.Bind();
-                    boundLod = item.lod;
+        // --- Passe terrain (Early-Z sur chunks sans portail, puis découpe sur chunks avec caverne) ---
+        if (drawTerrain_) {
+            auto drawTerrainSubset = [&](gpu::ShaderProgram* prog, bool wantCave) {
+                if (!prog || !prog->IsValid()) return;
+                bool any = false;
+                for (const DrawItem& item : drawList_) {
+                    if (item.cave == wantCave) {
+                        any = true;
+                        break;
+                    }
                 }
-                const TerrainGrid& grid = terrainGrids_[static_cast<std::size_t>(item.lod)];
-                glDrawElements(GL_TRIANGLES, grid.indexCount, GL_UNSIGNED_INT, nullptr);
-                ++chunksDrawn_;
-            }
+                if (!any) return;
+
+                prog->Use();
+                prog->Set("uSkirtDepth", skirtDepth_);
+                prog->Set("uUseTerrainTextures", useTerrainPbr);
+                prog->Set("uTerrainTileScale", terrainTileScale_);
+                prog->Set("uTerrainNormalStrength", terrainNormalStrength_);
+                prog->Set("uTerrainHeightBlend", terrainHeightBlend_);
+                const GLuint tPid             = prog->Id();
+                const GLint  locTerrainOffset = glGetUniformLocation(tPid, "uChunkOffset");
+                int          boundLod         = -1;
+                for (const DrawItem& item : drawList_) {
+                    if (item.cave != wantCave) continue;
+                    const ChunkGpuResources* res = Resources(ctx, item);
+                    if (!res) continue;
+                    const auto& state   = ctx.registry.get<ChunkStateComponent>(item.entity);
+                    const bool  hasBiome = (state.readyMask & ChunkReady::BiomeHydro) != 0 && res->biomeHydroTex != 0;
+                    glBindTextureUnit(env::bind::tex::HeightNormal, res->heightNormalTex);
+                    glBindTextureUnit(env::bind::tex::BiomeHydro, hasBiome ? res->biomeHydroTex : neutralBiome);
+                    if (locTerrainOffset >= 0) glProgramUniform3fv(tPid, locTerrainOffset, 1, &item.offset.x);
+
+                    if (item.lod != boundLod) {
+                        terrainGrids_[static_cast<std::size_t>(item.lod)].vao.Bind();
+                        boundLod = item.lod;
+                    }
+                    const TerrainGrid& grid = terrainGrids_[static_cast<std::size_t>(item.lod)];
+                    glDrawElements(GL_TRIANGLES, grid.indexCount, GL_UNSIGNED_INT, nullptr);
+                    ++chunksDrawn_;
+                }
+            };
+            drawTerrainSubset(terrainProg_, false);
+            drawTerrainSubset(terrainPortalProg_, true);
         }
 
         // --- Passe cavernes / voûtes 3D ---
@@ -338,20 +355,9 @@ public:
 
         // --- Passe végétation ---
         if (drawFoliage_ && foliageProg_->IsValid() && foliagePatchProg_ && foliagePatchProg_->IsValid()) {
-            const auto& rGrass = foliageMeshes_.Range(FoliageArchetype::Grass);
-            const auto& rShrub = foliageMeshes_.Range(FoliageArchetype::Shrub);
-            const auto& rTree  = foliageMeshes_.Range(FoliageArchetype::Tree);
-            const auto& rRock  = foliageMeshes_.Range(FoliageArchetype::Rock);
+            const auto& msh = SharedLighting().foliageMeshes;
 
-            const glm::uvec4 meshCounts(rGrass.indexCount, rShrub.indexCount, rTree.indexCount, rRock.indexCount);
-            const glm::uvec4 meshFirsts(rGrass.firstIndex, rShrub.firstIndex, rTree.firstIndex, rRock.firstIndex);
-            const glm::ivec4 meshBases(rGrass.baseVertex, rShrub.baseVertex, rTree.baseVertex, rRock.baseVertex);
-            const glm::vec4  archHeights(rGrass.meshHeight, rShrub.meshHeight, rTree.meshHeight, rRock.meshHeight);
-            const glm::uvec4 fromAsset(rGrass.fromAsset ? 1u : 0u, rShrub.fromAsset ? 1u : 0u,
-                                       rTree.fromAsset ? 1u : 0u, rRock.fromAsset ? 1u : 0u);
-
-            std::vector<const DrawItem*> foliageItems;
-            foliageItems.reserve(64);
+            foliageItems_.clear();
             for (const DrawItem& item : drawList_) {
                 if (!item.foliage) continue;
                 const ChunkGpuResources* res = Resources(ctx, item);
@@ -359,50 +365,63 @@ public:
                     res->foliageCommandCount == 0) {
                     continue;
                 }
-                foliageItems.push_back(&item);
-                if (foliageItems.size() >= kMaxFoliageChunksPerFrame) break;
+                foliageItems_.push_back(&item);
+                if (foliageItems_.size() >= kMaxFoliageChunksPerFrame) break;
             }
 
-            if (!foliageItems.empty()) {
-                // 1. Passe compute de patch : injecte {indexCount, firstIndex, baseVertex} des meshes 3D
-                foliagePatchProg_->Use();
-                const GLuint pPid = foliagePatchProg_->Id();
-                if (const GLint loc = foliagePatchProg_->UniformLocation("uMeshIndexCount"); loc >= 0) {
-                    glProgramUniform4uiv(pPid, loc, 1, &meshCounts.x);
+            if (!foliageItems_.empty()) {
+                std::size_t lod1Start = foliageItems_.size();
+                for (std::size_t k = 0; k < foliageItems_.size(); ++k) {
+                    if (foliageItems_[k]->dist > foliageLodDistance_) {
+                        lod1Start = k;
+                        break;
+                    }
                 }
-                if (const GLint loc = foliagePatchProg_->UniformLocation("uMeshFirstIndex"); loc >= 0) {
-                    glProgramUniform4uiv(pPid, loc, 1, &meshFirsts.x);
-                }
-                if (const GLint loc = foliagePatchProg_->UniformLocation("uMeshBaseVertex"); loc >= 0) {
-                    glProgramUniform4iv(pPid, loc, 1, &meshBases.x);
-                }
-                const GLint locDstOff = foliagePatchProg_->UniformLocation("uDstCmdOffset");
-                const GLint locSrcCnt = foliagePatchProg_->UniformLocation("uSrcCmdCount");
-                foliagePatchedCmds_.BindBase(GL_SHADER_STORAGE_BUFFER, env::bind::ssbo::Dev2Scratch);
 
-                for (std::size_t k = 0; k < foliageItems.size(); ++k) {
-                    const ChunkGpuResources* res = Resources(ctx, *foliageItems[k]);
-                    if (!res) continue;
-                    glBindBufferBase(GL_SHADER_STORAGE_BUFFER, env::bind::ssbo::FoliageIndirectCmds,
-                                     res->foliageIndirectCmdBuffer);
-                    if (locDstOff >= 0) {
-                        glProgramUniform1ui(pPid, locDstOff, static_cast<GLuint>(k * kFoliageArchetypeCount));
+                // 1. Passe compute de patch sur SSBO_FoliageVisible : LOD0 proche, LOD1 lointain
+                foliagePatchProg_->Use();
+                const GLuint pPid       = foliagePatchProg_->Id();
+                const GLint  locCounts  = foliagePatchProg_->UniformLocation("uMeshIndexCount");
+                const GLint  locFirsts  = foliagePatchProg_->UniformLocation("uMeshFirstIndex");
+                const GLint  locBases   = foliagePatchProg_->UniformLocation("uMeshBaseVertex");
+                const GLint  locDstOff  = foliagePatchProg_->UniformLocation("uDstCmdOffset");
+                const GLint  locSrcCnt  = foliagePatchProg_->UniformLocation("uSrcCmdCount");
+                foliagePatchedCmds_.BindBase(GL_SHADER_STORAGE_BUFFER, env::bind::ssbo::FoliageVisible);
+
+                auto dispatchPatchRange = [&](std::size_t begin, std::size_t end, const glm::uvec4& counts,
+                                              const glm::uvec4& firsts, const glm::ivec4& bases) {
+                    if (begin >= end) return;
+                    if (locCounts >= 0) glProgramUniform4uiv(pPid, locCounts, 1, &counts.x);
+                    if (locFirsts >= 0) glProgramUniform4uiv(pPid, locFirsts, 1, &firsts.x);
+                    if (locBases >= 0) glProgramUniform4iv(pPid, locBases, 1, &bases.x);
+                    for (std::size_t k = begin; k < end; ++k) {
+                        const ChunkGpuResources* res = Resources(ctx, *foliageItems_[k]);
+                        if (!res) continue;
+                        glBindBufferBase(GL_SHADER_STORAGE_BUFFER, env::bind::ssbo::FoliageIndirectCmds,
+                                         res->foliageIndirectCmdBuffer);
+                        if (locDstOff >= 0) {
+                            glProgramUniform1ui(pPid, locDstOff, static_cast<GLuint>(k * kFoliageArchetypeCount));
+                        }
+                        if (locSrcCnt >= 0) {
+                            glProgramUniform1ui(pPid, locSrcCnt,
+                                                std::min<GLuint>(res->foliageCommandCount, kFoliageArchetypeCount));
+                        }
+                        glDispatchCompute(1u, 1u, 1u);
                     }
-                    if (locSrcCnt >= 0) {
-                        glProgramUniform1ui(pPid, locSrcCnt,
-                                            std::min<GLuint>(res->foliageCommandCount, kFoliageArchetypeCount));
-                    }
-                    glDispatchCompute(1u, 1u, 1u);
-                }
+                };
+                dispatchPatchRange(0, lod1Start, msh.indexCounts, msh.firstIndices, msh.baseVertices);
+                dispatchPatchRange(lod1Start, foliageItems_.size(), msh.indexCountsLod1, msh.firstIndicesLod1,
+                                   msh.baseVerticesLod1);
                 glMemoryBarrier(GL_COMMAND_BARRIER_BIT);
 
-                // 2. Tirage G-Buffer instancié sur les vrais meshes 3D
+                // 2. Tirage G-Buffer instancié (sans culling dos pour les brins d'herbe simple face)
+                glDisable(GL_CULL_FACE);
                 foliageProg_->Use();
                 foliageProg_->Set("uWindStrength", windStrength_);
-                foliageProg_->Set("uArchetypeHeights", archHeights);
+                foliageProg_->Set("uArchetypeHeights", msh.archHeights);
                 const GLuint fPid = foliageProg_->Id();
                 if (const GLint loc = foliageProg_->UniformLocation("uArchetypeFromAsset"); loc >= 0) {
-                    glProgramUniform4uiv(fPid, loc, 1, &fromAsset.x);
+                    glProgramUniform4uiv(fPid, loc, 1, &msh.fromAsset.x);
                 }
                 const GLint locFoliageOffset = foliageProg_->UniformLocation("uChunkOffset");
 
@@ -410,18 +429,20 @@ public:
                 foliageMeshes_.Vao().Bind();
                 foliagePatchedCmds_.Bind(GL_DRAW_INDIRECT_BUFFER);
 
-                for (std::size_t k = 0; k < foliageItems.size(); ++k) {
-                    const DrawItem*          item = foliageItems[k];
+                const std::size_t lod1FirstArch = (msh.indexCountsLod1.x == 0u) ? 1u : 0u;
+                for (std::size_t k = 0; k < foliageItems_.size(); ++k) {
+                    const DrawItem*          item = foliageItems_[k];
                     const ChunkGpuResources* res  = Resources(ctx, *item);
                     if (!res) continue;
                     if (locFoliageOffset >= 0) glProgramUniform3fv(fPid, locFoliageOffset, 1, &item->offset.x);
                     glBindBufferBase(GL_SHADER_STORAGE_BUFFER, env::bind::ssbo::FoliageInstances,
                                      res->foliageInstanceSSBO);
-                    const auto byteOffset = static_cast<std::uintptr_t>(k * kFoliageArchetypeCount *
-                                                                        sizeof(DrawElementsIndirectCommand));
+                    const std::size_t firstArch = (k >= lod1Start) ? lod1FirstArch : 0u;
+                    const GLsizei     drawCount = static_cast<GLsizei>(kFoliageArchetypeCount - firstArch);
+                    const auto        byteOffset = static_cast<std::uintptr_t>(
+                        (k * kFoliageArchetypeCount + firstArch) * sizeof(DrawElementsIndirectCommand));
                     glMultiDrawElementsIndirect(GL_TRIANGLES, GL_UNSIGNED_INT,
-                                                reinterpret_cast<const void*>(byteOffset),
-                                                static_cast<GLsizei>(kFoliageArchetypeCount), 0);
+                                                reinterpret_cast<const void*>(byteOffset), drawCount, 0);
                     ++foliageChunksDrawn_;
                 }
             }
@@ -447,7 +468,7 @@ public:
         terrainMaterials_.Destroy();
         foliagePatchedCmds_.Destroy();
         materialUbo_.Destroy();
-        terrainProg_ = caveProg_ = foliageProg_ = foliagePatchProg_ = nullptr;
+        terrainProg_ = terrainPortalProg_ = caveProg_ = foliageProg_ = foliagePatchProg_ = nullptr;
     }
 
     void OnGui(EngineContext&) override {
@@ -468,12 +489,19 @@ public:
         ImGui::DragFloat3("Distances LOD terrain", lodDistances_, 4.0f, 16.0f, 8192.0f, "%.0f m");
         ImGui::SliderFloat("Profondeur des jupes", &skirtDepth_, 0.0f, 50.0f, "%.1f m");
         ImGui::SliderFloat("Distance vegetation", &foliageDrawDistance_, 32.0f, 4096.0f, "%.0f m");
+        ImGui::SliderFloat("Distance LOD vegetation", &foliageLodDistance_, 40.0f, 512.0f, "%.0f m");
         ImGui::SliderFloat("Force du vent (vegetation)", &windStrength_, 0.0f, 4.0f);
 
-        ImGui::SeparatorText("Terrain PBR 2K (assets/terrain/packed/)");
+        ImGui::SeparatorText("Terrain PBR (assets/terrain/packed/)");
         ImGui::Checkbox("Textures terrain PBR", &useTerrainTextures_);
         ImGui::SameLine();
         if (ImGui::Button("Recharger textures terrain")) terrainMaterials_.Reload();
+        int texResIdx = terrainMaterials_.MaxResolution() >= 2048 ? 1 : 0;
+        const char* kTexResLabels[2] = {"1024x1024 (Rapide / ~96 Mio)", "2048x2048 (Origine / ~384 Mio)"};
+        if (ImGui::Combo("Resolution terrain PBR", &texResIdx, kTexResLabels, 2)) {
+            terrainMaterials_.SetMaxResolution(texResIdx == 1 ? 2048 : 1024);
+            terrainMaterials_.Reload();
+        }
         ImGui::TextDisabled("%s", terrainMaterials_.StatusMessage().c_str());
         ImGui::SliderFloat("Taille tuile terrain", &terrainTileScale_, 2.0f, 32.0f, "%.1f m");
         ImGui::SliderFloat("Force normal map terrain", &terrainNormalStrength_, 0.0f, 2.0f, "%.2f");
@@ -518,20 +546,27 @@ private:
     }
 
     void PublishFoliageMeshes() {
-        const auto& rGrass = foliageMeshes_.Range(FoliageArchetype::Grass);
-        const auto& rShrub = foliageMeshes_.Range(FoliageArchetype::Shrub);
-        const auto& rTree  = foliageMeshes_.Range(FoliageArchetype::Tree);
-        const auto& rRock  = foliageMeshes_.Range(FoliageArchetype::Rock);
+        const auto& rGrass  = foliageMeshes_.Range(FoliageArchetype::Grass);
+        const auto& rShrub  = foliageMeshes_.Range(FoliageArchetype::Shrub);
+        const auto& rTree   = foliageMeshes_.Range(FoliageArchetype::Tree);
+        const auto& rRock   = foliageMeshes_.Range(FoliageArchetype::Rock);
+        const auto& l1Grass = foliageMeshes_.RangeLod1(FoliageArchetype::Grass);
+        const auto& l1Shrub = foliageMeshes_.RangeLod1(FoliageArchetype::Shrub);
+        const auto& l1Tree  = foliageMeshes_.RangeLod1(FoliageArchetype::Tree);
+        const auto& l1Rock  = foliageMeshes_.RangeLod1(FoliageArchetype::Rock);
 
-        auto& dst        = SharedLighting().foliageMeshes;
-        dst.vao          = foliageMeshes_.Vao().Id();
-        dst.indexCounts  = {rGrass.indexCount, rShrub.indexCount, rTree.indexCount, rRock.indexCount};
-        dst.firstIndices = {rGrass.firstIndex, rShrub.firstIndex, rTree.firstIndex, rRock.firstIndex};
-        dst.baseVertices = {rGrass.baseVertex, rShrub.baseVertex, rTree.baseVertex, rRock.baseVertex};
-        dst.archHeights  = {rGrass.meshHeight, rShrub.meshHeight, rTree.meshHeight, rRock.meshHeight};
-        dst.fromAsset    = {rGrass.fromAsset ? 1u : 0u, rShrub.fromAsset ? 1u : 0u,
-                            rTree.fromAsset ? 1u : 0u, rRock.fromAsset ? 1u : 0u};
-        dst.valid        = (dst.vao != 0);
+        auto& dst            = SharedLighting().foliageMeshes;
+        dst.vao              = foliageMeshes_.Vao().Id();
+        dst.indexCounts      = {rGrass.indexCount, rShrub.indexCount, rTree.indexCount, rRock.indexCount};
+        dst.firstIndices     = {rGrass.firstIndex, rShrub.firstIndex, rTree.firstIndex, rRock.firstIndex};
+        dst.baseVertices     = {rGrass.baseVertex, rShrub.baseVertex, rTree.baseVertex, rRock.baseVertex};
+        dst.indexCountsLod1  = {l1Grass.indexCount, l1Shrub.indexCount, l1Tree.indexCount, l1Rock.indexCount};
+        dst.firstIndicesLod1 = {l1Grass.firstIndex, l1Shrub.firstIndex, l1Tree.firstIndex, l1Rock.firstIndex};
+        dst.baseVerticesLod1 = {l1Grass.baseVertex, l1Shrub.baseVertex, l1Tree.baseVertex, l1Rock.baseVertex};
+        dst.archHeights      = {rGrass.meshHeight, rShrub.meshHeight, rTree.meshHeight, rRock.meshHeight};
+        dst.fromAsset        = {rGrass.fromAsset ? 1u : 0u, rShrub.fromAsset ? 1u : 0u,
+                                rTree.fromAsset ? 1u : 0u, rRock.fromAsset ? 1u : 0u};
+        dst.valid            = (dst.vao != 0);
     }
 
     void Publish(EngineContext& ctx) {
@@ -557,10 +592,11 @@ private:
         return ctx.registry.try_get<ChunkGpuResources>(item.entity);
     }
 
-    gpu::ShaderProgram*                    terrainProg_      = nullptr;
-    gpu::ShaderProgram*                    caveProg_         = nullptr;
-    gpu::ShaderProgram*                    foliageProg_      = nullptr;
-    gpu::ShaderProgram*                    foliagePatchProg_ = nullptr;
+    gpu::ShaderProgram*                    terrainProg_       = nullptr;
+    gpu::ShaderProgram*                    terrainPortalProg_ = nullptr;
+    gpu::ShaderProgram*                    caveProg_          = nullptr;
+    gpu::ShaderProgram*                    foliageProg_       = nullptr;
+    gpu::ShaderProgram*                    foliagePatchProg_  = nullptr;
     gpu::Framebuffer                       gbuffer_;
     std::array<TerrainGrid, kLodCount>     terrainGrids_;
     gpu::VertexArray                       caveVao_;
@@ -569,6 +605,7 @@ private:
     gpu::GpuBuffer                         foliagePatchedCmds_;
     gpu::GpuBuffer                         materialUbo_;
     std::vector<DrawItem>                  drawList_;
+    std::vector<const DrawItem*>           foliageItems_;
     int                                    builtGridResolution_ = 0;
     int                                    chunksDrawn_         = 0;
     int                                    caveChunksDrawn_     = 0;
@@ -585,6 +622,7 @@ private:
     float lodDistances_[3]       = {256.0f, 768.0f, 2048.0f};
     float skirtDepth_            = 8.0f;
     float foliageDrawDistance_   = 720.0f;
+    float foliageLodDistance_    = 160.0f;
     float windStrength_          = 1.0f;
     bool  useTerrainTextures_    = true;
     float terrainTileScale_      = 10.0f;

@@ -92,6 +92,34 @@ bool LoadUncompressedTgaRgba(const std::filesystem::path& path, int& outWidth, i
     return true;
 }
 
+void DownsampleRgbaToMax(std::vector<std::uint8_t>& rgba, int& w, int& h, int maxRes) {
+    while ((w > maxRes || h > maxRes) && w >= 4 && h >= 4) {
+        const int                 nw = std::max(1, w / 2);
+        const int                 nh = std::max(1, h / 2);
+        std::vector<std::uint8_t> dst(static_cast<std::size_t>(nw) * static_cast<std::size_t>(nh) * 4u);
+        for (int y = 0; y < nh; ++y) {
+            const std::size_t sy = static_cast<std::size_t>(y * 2);
+            for (int x = 0; x < nw; ++x) {
+                const std::size_t sx  = static_cast<std::size_t>(x * 2);
+                const std::size_t p00 = (sy * static_cast<std::size_t>(w) + sx) * 4u;
+                const std::size_t p10 = p00 + 4u;
+                const std::size_t p01 = p00 + static_cast<std::size_t>(w) * 4u;
+                const std::size_t p11 = p01 + 4u;
+                const std::size_t di =
+                    (static_cast<std::size_t>(y) * static_cast<std::size_t>(nw) + static_cast<std::size_t>(x)) * 4u;
+                for (std::size_t c = 0; c < 4u; ++c) {
+                    const unsigned sum = static_cast<unsigned>(rgba[p00 + c]) + rgba[p10 + c] +
+                                         rgba[p01 + c] + rgba[p11 + c] + 2u;
+                    dst[di + c] = static_cast<std::uint8_t>(sum >> 2u);
+                }
+            }
+        }
+        rgba = std::move(dst);
+        w    = nw;
+        h    = nh;
+    }
+}
+
 void TerrainMaterialLibrary::Init(const std::filesystem::path& packedDir) {
     packedDir_ = packedDir;
     Reload();
@@ -142,17 +170,19 @@ bool TerrainMaterialLibrary::Reload() {
     }
 
     // Vérifie la résolution cible à partir du premier matériau présent
-    int                       baseW = 0, baseH = 0;
+    int                       rawBaseW = 0, rawBaseH = 0;
     std::vector<std::uint8_t> firstPixels;
     std::string               err;
     const auto                firstPath = packedDir_ / (std::string(kTerrainMaterialPrefixes[0]) + "_albedo_h.tga");
-    if (!LoadUncompressedTgaRgba(firstPath, baseW, baseH, firstPixels, &err)) {
+    if (!LoadUncompressedTgaRgba(firstPath, rawBaseW, rawBaseH, firstPixels, &err)) {
         CreateFallbackArray();
         statusMessage_ = "Repli (" + err + ")";
         return false;
     }
 
     Destroy();
+    int baseW = rawBaseW, baseH = rawBaseH;
+    DownsampleRgbaToMax(firstPixels, baseW, baseH, maxResolution_);
     width_             = baseW;
     height_            = baseH;
     loadedMaterials_   = 0;
@@ -165,7 +195,7 @@ bool TerrainMaterialLibrary::Reload() {
     glTextureParameteri(arrayTexId_, GL_TEXTURE_MAG_FILTER, GL_LINEAR);
     glTextureParameteri(arrayTexId_, GL_TEXTURE_WRAP_S, GL_REPEAT);
     glTextureParameteri(arrayTexId_, GL_TEXTURE_WRAP_T, GL_REPEAT);
-    glTextureParameterf(arrayTexId_, GL_TEXTURE_MAX_ANISOTROPY, 8.0f);
+    glTextureParameterf(arrayTexId_, GL_TEXTURE_MAX_ANISOTROPY, 4.0f);
     glObjectLabel(GL_TEXTURE, arrayTexId_, -1, "gpass.terrainMaterialArray");
 
     std::vector<std::uint8_t> pixels;
@@ -175,21 +205,27 @@ bool TerrainMaterialLibrary::Reload() {
         const auto        nrmPath    = packedDir_ / (prefix + "_nrm_r_ao.tga");
 
         int w0 = 0, h0 = 0, w1 = 0, h1 = 0;
-        const bool ok0 = (m == 0) ? (w0 = baseW, h0 = baseH, pixels = std::move(firstPixels), true)
-                                  : LoadUncompressedTgaRgba(albedoPath, w0, h0, pixels);
-        if (!ok0 || w0 != width_ || h0 != height_) {
-            CreateFallbackArray();
-            statusMessage_ = "Erreur taille/lecture sur " + albedoPath.filename().string();
-            return false;
+        if (m == 0) {
+            w0     = width_;
+            h0     = height_;
+            pixels = std::move(firstPixels);
+        } else {
+            if (!LoadUncompressedTgaRgba(albedoPath, w0, h0, pixels) || w0 != rawBaseW || h0 != rawBaseH) {
+                CreateFallbackArray();
+                statusMessage_ = "Erreur taille/lecture sur " + albedoPath.filename().string();
+                return false;
+            }
+            DownsampleRgbaToMax(pixels, w0, h0, maxResolution_);
         }
         glTextureSubImage3D(arrayTexId_, 0, 0, 0, static_cast<GLint>(m * 2), width_, height_, 1, GL_RGBA,
                             GL_UNSIGNED_BYTE, pixels.data());
 
-        if (!LoadUncompressedTgaRgba(nrmPath, w1, h1, pixels) || w1 != width_ || h1 != height_) {
+        if (!LoadUncompressedTgaRgba(nrmPath, w1, h1, pixels) || w1 != rawBaseW || h1 != rawBaseH) {
             CreateFallbackArray();
             statusMessage_ = "Erreur taille/lecture sur " + nrmPath.filename().string();
             return false;
         }
+        DownsampleRgbaToMax(pixels, w1, h1, maxResolution_);
         glTextureSubImage3D(arrayTexId_, 0, 0, 0, static_cast<GLint>(m * 2 + 1), width_, height_, 1, GL_RGBA,
                             GL_UNSIGNED_BYTE, pixels.data());
         ++loadedMaterials_;

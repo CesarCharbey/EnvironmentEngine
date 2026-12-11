@@ -49,8 +49,8 @@ float OceanFilteredSlopeVariance(float footprint, int c0, int c1) {
 }
 
 vec4 TraceScreenReflection(vec3 P, vec3 R, float distToCam) {
-    int   steps   = int(mix(20.0, 12.0, clamp(distToCam / 1600.0, 0.0, 1.0)));
-    float maxDist = clamp(2.5 * distToCam + 150.0, 80.0, 2000.0);
+    int   steps   = int(mix(12.0, 8.0, clamp(distToCam / 450.0, 0.0, 1.0)));
+    float maxDist = clamp(2.0 * distToCam + 80.0, 60.0, 500.0);
     vec4  c0 = uEnv.viewProj * vec4(P, 1.0);
     vec4  c1 = uEnv.viewProj * vec4(P + R * maxDist, 1.0);
     if (c1.w < 0.05) c1 = mix(c0, c1, (c0.w - 0.05) / max(c0.w - c1.w, 1e-6));
@@ -168,7 +168,7 @@ void main() {
     vec3 caveVaultEnv = SkyAverage() * vec3(0.12, 0.15, 0.21);
     vec3 env          = mix(skyEnv, caveVaultEnv, smoothstep(0.10, 0.70, caveShade));
 
-    if (uWater.riverParams.w > 0.5 && uGBufferAvailable && dist < 1200.0 && roughness <= 0.35) {
+    if (uWater.riverParams.w > 0.5 && uGBufferAvailable && dist < 450.0 && roughness <= 0.35) {
         vec3 Rs = normalize(reflect(rayDir, normalize(mix(N, up, 0.6))));
         if (Rs.y > 0.0 && Rs.y < 0.6) {
             vec4 ssr = TraceScreenReflection(P, Rs, dist);

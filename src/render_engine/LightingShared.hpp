@@ -174,6 +174,9 @@ struct LightingShared {
         glm::uvec4 indexCounts{0u};
         glm::uvec4 firstIndices{0u};
         glm::ivec4 baseVertices{0};
+        glm::uvec4 indexCountsLod1{0u};
+        glm::uvec4 firstIndicesLod1{0u};
+        glm::ivec4 baseVerticesLod1{0};
         glm::vec4  archHeights{1.0f};
         glm::uvec4 fromAsset{0u};
         bool       valid = false;

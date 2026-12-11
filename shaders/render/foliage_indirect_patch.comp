@@ -3,7 +3,7 @@
 //  shaders/render/foliage_indirect_patch.comp                         [DEV 2]
 //  Copie {instanceCount, baseInstance} calculés par Dev 1 (ou le mock) et
 //  injecte {count, firstIndex, baseVertex} des vrais meshes 3D de Dev 2 dans
-//  SSBO_Dev2Scratch pour glMultiDrawElementsIndirect sans lecture CPU.
+//  SSBO_FoliageVisible pour glMultiDrawElementsIndirect sans lecture CPU.
 // =============================================================================
 #include "common/global_ubo.glsl"
 
@@ -13,7 +13,7 @@ layout(std430, binding = SSBO_FoliageIndirectCmds) readonly buffer SrcIndirectCm
     DrawElementsIndirectCommand srcCmds[];
 };
 
-layout(std430, binding = SSBO_Dev2Scratch) writeonly buffer DstIndirectCmds {
+layout(std430, binding = SSBO_FoliageVisible) writeonly buffer DstIndirectCmds {
     DrawElementsIndirectCommand dstCmds[];
 };
 

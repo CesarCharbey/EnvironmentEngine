@@ -151,12 +151,19 @@ void main() {
 
     float windWeight = aColorWind.a;
     float leafMask   = aFoliageMeta.x;
-    float tCurr      = envTime();
-    float tPrev      = tCurr - clamp(envDeltaTime(), 0.0, 0.1);
+    float distCam    = length(basePos - envCameraPosition());
 
-    vec3 dispCurr, tiltCurr, dispPrev, tiltPrev;
-    EvaluateWind(local, stableXZ, n, archetype, scale, instRand, windWeight, leafMask, tCurr, dispCurr, tiltCurr);
-    EvaluateWind(local, stableXZ, n, archetype, scale, instRand, windWeight, leafMask, tPrev, dispPrev, tiltPrev);
+    vec3 dispCurr = vec3(0.0), tiltCurr = vec3(0.0), dispPrev = vec3(0.0), tiltPrev = vec3(0.0);
+    if (distCam < 240.0) {
+        float tCurr = envTime();
+        EvaluateWind(local, stableXZ, n, archetype, scale, instRand, windWeight, leafMask, tCurr, dispCurr, tiltCurr);
+        if (distCam < 110.0) {
+            float tPrev = tCurr - clamp(envDeltaTime(), 0.0, 0.1);
+            EvaluateWind(local, stableXZ, n, archetype, scale, instRand, windWeight, leafMask, tPrev, dispPrev, tiltPrev);
+        } else {
+            dispPrev = dispCurr;
+        }
+    }
 
     vec3 posCurr = basePos + local + dispCurr;
     vec3 posPrev = basePos + local + dispPrev;

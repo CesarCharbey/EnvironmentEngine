@@ -47,7 +47,7 @@ float Noise3(vec3 p) {
 
 float FbmRock3(vec3 p) {
     float s = 0.0, a = 0.5;
-    for (int i = 0; i < 3; ++i) {
+    for (int i = 0; i < 2; ++i) {
         s += Noise3(p) * a;
         p *= 2.13;
         a *= 0.48;
@@ -74,11 +74,14 @@ void main() {
     float texAo     = 1.0;
 
     if (uUseTerrainTextures) {
-        PbrSample cliff = SampleTriplanarPbr(uTerrainMaterialArray, MAT_ROCK_CLIFF, absPos, dPosX, dPosY, N,
-                                             uTerrainTileScale * 1.25, distMeters, uTerrainNormalStrength);
-        PbrSample soil  = SampleTriplanarPbr(uTerrainMaterialArray, MAT_ROCKY_SOIL, absPos, dPosX, dPosY, N,
-                                             uTerrainTileScale * 1.15, distMeters, uTerrainNormalStrength * 0.8);
-        PbrSample rock  = BlendPbrHeight(cliff, soil, smoothstep(0.32, 0.72, macroTex) * 0.45, 0.28);
+        PbrSample rock      = SampleTriplanarPbr(uTerrainMaterialArray, MAT_ROCK_CLIFF, absPos, dPosX, dPosY, N,
+                                                 uTerrainTileScale * 1.25, distMeters, uTerrainNormalStrength);
+        float     soilBlend = smoothstep(0.32, 0.72, macroTex) * 0.45;
+        if (soilBlend > 0.04) {
+            PbrSample soil = SampleTriplanarPbr(uTerrainMaterialArray, MAT_ROCKY_SOIL, absPos, dPosX, dPosY, N,
+                                                uTerrainTileScale * 1.15, distMeters, uTerrainNormalStrength * 0.8);
+            rock = BlendPbrHeight(rock, soil, soilBlend, 0.28);
+        }
 
         // Parois rocheuses un peu plus sombres en profondeur, accordées aux falaises près des portails
         float depthDark = mix(0.78, 1.0, smoothstep(0.05, 0.85, skyVis));

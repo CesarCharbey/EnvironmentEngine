@@ -30,7 +30,8 @@ struct PbrSample {
 };
 
 vec3 PbrSrgbToLinear(vec3 c) {
-    return pow(clamp(c, 0.0, 1.0), vec3(2.2));
+    vec3 x = clamp(c, 0.0, 1.0);
+    return x * (x * (x * 0.305306011 + 0.682171111) + 0.012522878);
 }
 
 float PbrHash21(vec2 p) {
@@ -73,7 +74,8 @@ PbrSample SamplePlanarPbr(sampler2DArray texArr, int matId, vec2 absXZ, vec2 dPo
     const mat2 kInvRot = mat2(0.7986355, 0.6018150, -0.6018150, 0.7986355);
 
     float macroNoise = TerrainMacroFbm(absXZ * 0.55);
-    float farBlend   = clamp(mix(0.22, 0.72, macroNoise) + 0.55 * smoothstep(38.0, 220.0, distMeters), 0.0, 1.0);
+    float distFar    = smoothstep(45.0, 190.0, distMeters);
+    float farBlend   = clamp(mix(mix(0.22, 0.72, macroNoise), 1.0, distFar), 0.0, 1.0);
     // Effacement progressif des micro-normales au loin pour limiter l'aliasing sans TAA
     float nrmFade    = normalStrength * (1.0 - 0.55 * smoothstep(90.0, 420.0, distMeters));
 
@@ -192,11 +194,36 @@ PbrSample SampleTriplanarFixedScale(sampler2DArray texArr, int matId, vec3 absPo
     return res;
 }
 
-/// Échantillon PBR triplanaire dual-scale (mélange deux échelles fixes sans déformation UV).
+/// Échantillon PBR triplanaire dual-scale (mélange deux échelles fixes sans déformation UV,
+/// puis axe dominant unique au-delà de 420 m).
 PbrSample SampleTriplanarPbr(sampler2DArray texArr, int matId, vec3 absPos, vec3 dPosX, vec3 dPosY,
                              vec3 surfN, float tileSize, float distMeters, float normalStrength) {
-    float farT    = smoothstep(55.0, 210.0, distMeters);
     float nrmFade = normalStrength * (1.0 - 0.50 * smoothstep(90.0, 420.0, distMeters));
+    if (distMeters > 420.0) {
+        float layerA  = float(matId * 2);
+        float layerN  = float(matId * 2 + 1);
+        float invTile = 1.0 / max(tileSize * 3.4, 0.5);
+        vec3  an      = abs(surfN);
+        vec2  uv, dx, dy;
+        if (an.x >= an.y && an.x >= an.z) {
+            uv = absPos.zy * invTile; dx = dPosX.zy * invTile; dy = dPosY.zy * invTile;
+        } else if (an.y >= an.z) {
+            uv = absPos.xz * invTile; dx = dPosX.xz * invTile; dy = dPosY.xz * invTile;
+        } else {
+            uv = absPos.xy * invTile; dx = dPosX.xy * invTile; dy = dPosY.xy * invTile;
+        }
+        vec4 c = textureGrad(texArr, vec3(uv, layerA), dx, dy);
+        vec4 n = textureGrad(texArr, vec3(uv, layerN), dx, dy);
+        PbrSample res;
+        res.albedo      = PbrSrgbToLinear(c.rgb);
+        res.worldNormal = surfN;
+        res.roughness   = clamp(n.b, 0.08, 1.0);
+        res.height      = c.a;
+        res.ao          = clamp(n.a, 0.35, 1.0);
+        return res;
+    }
+
+    float farT = smoothstep(65.0, 130.0, distMeters);
 
     if (farT <= 0.01) {
         return SampleTriplanarFixedScale(texArr, matId, absPos, dPosX, dPosY, surfN, tileSize, nrmFade);
@@ -244,7 +271,8 @@ PbrSample BlendPbrHeight(PbrSample a, PbrSample b, float mask, float blendDepth)
 
 /// Sélection du matériau de sol PBR associé à un biome.
 PbrSample SampleBiomeGroundPbr(sampler2DArray texArr, int biome, vec2 absXZ, vec2 dPosX_xz, vec2 dPosY_xz,
-                               vec3 surfN, float tileSize, float distMeters, float normalStrength, float macro) {
+                               vec3 surfN, float tileSize, float distMeters, float normalStrength, float macro,
+                               float detailFade) {
     if (biome == BIOME_OCEAN) {
         PbrSample s = SamplePlanarPbr(texArr, MAT_SAND, absXZ, dPosX_xz, dPosY_xz, surfN, tileSize, distMeters, normalStrength);
         s.albedo *= vec3(0.45, 0.44, 0.38);
@@ -262,7 +290,7 @@ PbrSample SampleBiomeGroundPbr(sampler2DArray texArr, int biome, vec2 absXZ, vec
     }
     if (biome == BIOME_FOREST) {
         PbrSample f = SamplePlanarPbr(texArr, MAT_FOREST, absXZ, dPosX_xz, dPosY_xz, surfN, tileSize, distMeters, normalStrength);
-        float leafPatch = smoothstep(0.45, 0.78, macro);
+        float leafPatch = smoothstep(0.45, 0.78, macro) * detailFade;
         if (leafPatch > 0.04) {
             PbrSample l = SamplePlanarPbr(texArr, MAT_LEAVES, absXZ, dPosX_xz, dPosY_xz, surfN, tileSize * 0.85, distMeters, normalStrength);
             f = BlendPbrHeight(f, l, leafPatch * 0.75, 0.25);
@@ -270,16 +298,25 @@ PbrSample SampleBiomeGroundPbr(sampler2DArray texArr, int biome, vec2 absXZ, vec
         return f;
     }
     if (biome == BIOME_JUNGLE) {
-        PbrSample l = SamplePlanarPbr(texArr, MAT_LEAVES, absXZ, dPosX_xz, dPosY_xz, surfN, tileSize * 0.9, distMeters, normalStrength);
         PbrSample f = SamplePlanarPbr(texArr, MAT_FOREST, absXZ, dPosX_xz, dPosY_xz, surfN, tileSize, distMeters, normalStrength);
-        l.albedo *= vec3(0.78, 1.05, 0.72);
-        return BlendPbrHeight(f, l, 0.35 + 0.45 * macro, 0.28);
+        float leafW = (0.35 + 0.45 * macro) * detailFade;
+        if (leafW > 0.04) {
+            PbrSample l = SamplePlanarPbr(texArr, MAT_LEAVES, absXZ, dPosX_xz, dPosY_xz, surfN, tileSize * 0.9, distMeters, normalStrength);
+            l.albedo *= vec3(0.78, 1.05, 0.72);
+            return BlendPbrHeight(f, l, leafW, 0.28);
+        }
+        f.albedo *= vec3(0.86, 1.02, 0.80);
+        return f;
     }
     if (biome == BIOME_SWAMP) {
         PbrSample mud = SamplePlanarPbr(texArr, MAT_MUD, absXZ, dPosX_xz, dPosY_xz, surfN, tileSize * 0.9, distMeters, normalStrength);
-        PbrSample grs = SamplePlanarPbr(texArr, MAT_GRASS, absXZ, dPosX_xz, dPosY_xz, surfN, tileSize, distMeters, normalStrength);
-        grs.albedo *= vec3(0.75, 0.82, 0.58);
-        return BlendPbrHeight(mud, grs, 0.25 + 0.50 * macro, 0.25);
+        float grsW    = (0.25 + 0.50 * macro) * detailFade;
+        if (grsW > 0.04) {
+            PbrSample grs = SamplePlanarPbr(texArr, MAT_GRASS, absXZ, dPosX_xz, dPosY_xz, surfN, tileSize, distMeters, normalStrength);
+            grs.albedo *= vec3(0.75, 0.82, 0.58);
+            return BlendPbrHeight(mud, grs, grsW, 0.25);
+        }
+        return mud;
     }
     if (biome == BIOME_HIGH_MOUNTAIN) {
         PbrSample scree = SamplePlanarPbr(texArr, MAT_ROCK_SCREE, absXZ, dPosX_xz, dPosY_xz, surfN, tileSize * 1.25, distMeters, normalStrength);
@@ -306,24 +343,30 @@ TerrainMaterial EvaluateTerrainPbr(sampler2DArray texArr, sampler2D heightNormal
     vec3  absPos      = worldPos + vec3(originShift.x, 0.0, originShift.y);
     float macro       = TerrainMacroFbm(absPos.xz * 0.35);
 
-    // 1. Courbure locale du terrain (±3 m) -> creux sombres & arêtes plus pierreuses
-    float du   = 3.0 / CHUNK_SIZE_METERS;
-    float hC   = worldPos.y;
-    float hAvg = 0.25 * (textureLod(heightNormal, uv + vec2(du, 0.0), 0.0).r
-                       + textureLod(heightNormal, uv - vec2(du, 0.0), 0.0).r
-                       + textureLod(heightNormal, uv + vec2(0.0, du), 0.0).r
-                       + textureLod(heightNormal, uv - vec2(0.0, du), 0.0).r);
-    float ridgeMask  = clamp((hC - hAvg) * 0.25, 0.0, 1.0);
-    float hollowMask = clamp((hAvg - hC) * 0.30, 0.0, 1.0);
+    // 1. Courbure locale du terrain (±3 m, désactivée au-delà de 240 m) -> creux sombres & arêtes pierreuses
+    float curvFade   = 1.0 - smoothstep(160.0, 240.0, distMeters);
+    float ridgeMask  = 0.0;
+    float hollowMask = 0.0;
+    if (curvFade > 0.01) {
+        float du   = 3.0 / CHUNK_SIZE_METERS;
+        float hC   = worldPos.y;
+        float hAvg = 0.25 * (textureLod(heightNormal, uv + vec2(du, 0.0), 0.0).r
+                           + textureLod(heightNormal, uv - vec2(du, 0.0), 0.0).r
+                           + textureLod(heightNormal, uv + vec2(0.0, du), 0.0).r
+                           + textureLod(heightNormal, uv - vec2(0.0, du), 0.0).r);
+        ridgeMask  = clamp((hC - hAvg) * 0.25, 0.0, 1.0) * curvFade;
+        hollowMask = clamp((hAvg - hC) * 0.30, 0.0, 1.0) * curvFade;
+    }
 
     // 2. Sol de biome (voie rapide sur 95% des pixels si les 4 texels voisins sont identiques)
+    float detailFade = 1.0 - smoothstep(140.0, 240.0, distMeters);
     vec4  g  = textureGather(biomeHydro, uv, 0);
     int   b0 = clamp(int(floor(g.w + 0.5)), 0, 7);
     int   b1 = clamp(int(floor(g.z + 0.5)), 0, 7);
     int   b2 = clamp(int(floor(g.x + 0.5)), 0, 7);
     int   b3 = clamp(int(floor(g.y + 0.5)), 0, 7);
 
-    PbrSample ground = SampleBiomeGroundPbr(texArr, b0, absPos.xz, dPosX.xz, dPosY.xz, N, tileSize, distMeters, normalStrength, macro);
+    PbrSample ground = SampleBiomeGroundPbr(texArr, b0, absPos.xz, dPosX.xz, dPosY.xz, N, tileSize, distMeters, normalStrength, macro, detailFade);
     if (b1 != b0 || b2 != b0 || b3 != b0) {
         vec2 f = fract(uv * vec2(textureSize(biomeHydro, 0)) - 0.5);
         int  secBiome = b0;
@@ -335,7 +378,7 @@ TerrainMaterial EvaluateTerrainPbr(sampler2DArray texArr, sampler2D heightNormal
         if (b2 != b0 && w2 > secW) { secBiome = b2; secW = w2; }
         if (b3 != b0 && w3 > secW) { secBiome = b3; secW = w3; }
         if (secW > 0.02) {
-            PbrSample alt = SampleBiomeGroundPbr(texArr, secBiome, absPos.xz, dPosX.xz, dPosY.xz, N, tileSize, distMeters, normalStrength, macro);
+            PbrSample alt = SampleBiomeGroundPbr(texArr, secBiome, absPos.xz, dPosX.xz, dPosY.xz, N, tileSize, distMeters, normalStrength, macro, detailFade);
             ground = BlendPbrHeight(ground, alt, secW, heightBlendDepth);
         }
     }
@@ -343,15 +386,16 @@ TerrainMaterial EvaluateTerrainPbr(sampler2DArray texArr, sampler2D heightNormal
     int centerBiome = BiomeAt(biomeHydro, ivec2(clamp(uv, 0.0, 0.9999) * vec2(textureSize(biomeHydro, 0))));
     ground.albedo *= mix(1.06, 0.84, moisture);
 
-    // 3. Pentes intermédiaires & arêtes -> sol rocailleux (rocky_terrain_02)
-    float slope    = 1.0 - N.y;
-    float soilMask = clamp(smoothstep(0.14, 0.30, slope) + 0.25 * ridgeMask, 0.0, 1.0);
+    // 3. Pentes intermédiaires & arêtes -> sol rocailleux (rocky_terrain_02, proche/moyen uniquement)
+    float slope     = 1.0 - N.y;
+    float soilScale = 1.0 - smoothstep(180.0, 260.0, distMeters);
+    float soilMask  = clamp(smoothstep(0.14, 0.30, slope) + 0.25 * ridgeMask, 0.0, 1.0) * soilScale;
     if (soilMask > 0.02 && centerBiome != BIOME_HIGH_MOUNTAIN) {
         PbrSample rSoil = SamplePlanarPbr(texArr, MAT_ROCKY_SOIL, absPos.xz, dPosX.xz, dPosY.xz, N, tileSize * 1.15, distMeters, normalStrength);
         ground = BlendPbrHeight(ground, rSoil, soilMask, heightBlendDepth);
     }
 
-    // 4. Falaises & fortes pentes -> projection triplanaire sur rock_ground (+ nuance rocky_soil)
+    // 4. Falaises & fortes pentes -> projection triplanaire sur rock_ground
     float cliffMask = smoothstep(0.24, 0.45, slope);
     if (cliffMask > 0.02) {
         PbrSample cliff = SampleTriplanarPbr(texArr, MAT_ROCK_CLIFF, absPos, dPosX, dPosY, N, tileSize * 1.35, distMeters, normalStrength);
@@ -363,9 +407,14 @@ TerrainMaterial EvaluateTerrainPbr(sampler2DArray texArr, sampler2D heightNormal
     float waterSdf = min(riverSdf, marshSdf);
     float bedMask  = 1.0 - smoothstep(-0.5, 1.1, waterSdf);
     if (bedMask > 0.02) {
-        int       bedMat = (centerBiome == BIOME_HIGH_MOUNTAIN || slope > 0.18) ? MAT_ROCK_SCREE : MAT_MUD;
-        PbrSample bedPbr = SamplePlanarPbr(texArr, bedMat, absPos.xz, dPosX.xz, dPosY.xz, N, tileSize * 0.85, distMeters, normalStrength);
-        ground = BlendPbrHeight(ground, bedPbr, bedMask, heightBlendDepth * 0.8);
+        if (distMeters < 280.0) {
+            int       bedMat = (centerBiome == BIOME_HIGH_MOUNTAIN || slope > 0.18) ? MAT_ROCK_SCREE : MAT_MUD;
+            PbrSample bedPbr = SamplePlanarPbr(texArr, bedMat, absPos.xz, dPosX.xz, dPosY.xz, N, tileSize * 0.85, distMeters, normalStrength);
+            ground = BlendPbrHeight(ground, bedPbr, bedMask, heightBlendDepth * 0.8);
+        } else {
+            ground.albedo    *= mix(vec3(1.0), vec3(0.55, 0.52, 0.46), bedMask);
+            ground.roughness  = mix(ground.roughness, 0.45, bedMask);
+        }
     }
 
     // 6. Réponse d'humidité & pluie (Lagarde 2013)

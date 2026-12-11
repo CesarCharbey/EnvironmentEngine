@@ -54,6 +54,7 @@ struct FoliageMeshRange {
 
 /// Constructeurs CPU purs (utilisables hors contexte GL pour validation).
 FoliageMeshData BuildProceduralFoliageMesh(FoliageArchetype archetype);
+FoliageMeshData BuildProceduralFoliageMeshLod1(FoliageArchetype archetype);
 bool            LoadWavefrontObjFoliage(const std::filesystem::path& objPath, FoliageArchetype archetype,
                                         FoliageMeshData& outMesh, std::string* outError = nullptr);
 
@@ -69,6 +70,9 @@ public:
     const FoliageMeshRange& Range(FoliageArchetype archetype) const noexcept {
         return ranges_[static_cast<std::size_t>(archetype)];
     }
+    const FoliageMeshRange& RangeLod1(FoliageArchetype archetype) const noexcept {
+        return rangesLod1_[static_cast<std::size_t>(archetype)];
+    }
 
     const std::filesystem::path& AssetDir() const noexcept { return assetDir_; }
     bool                         HasCustomAtlas() const noexcept { return hasCustomAtlas_; }
@@ -77,6 +81,7 @@ public:
 private:
     std::filesystem::path                                    assetDir_;
     std::array<FoliageMeshRange, kFoliageArchetypeCount>     ranges_{};
+    std::array<FoliageMeshRange, kFoliageArchetypeCount>     rangesLod1_{};
     gpu::GpuBuffer                                           vbo_;
     gpu::GpuBuffer                                           ibo_;
     gpu::VertexArray                                         vao_;
