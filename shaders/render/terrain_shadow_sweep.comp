@@ -1,20 +1,48 @@
 #version 460 core
 //  shaders/render/terrain_shadow_sweep.comp                            [DEV 2]
-//  Balayage directionnel exact de la mosaïque d'altitudes le long de -uLightDir.
-//  Stocke en RG16F : R = altitude d'ombre projetée par l'amont (strictement avant le texel),
-//  G = distance horizontale (m) à la crête occultante (pénombre angulaire physique).
+//  Passe 1 du balayage directionnel continu de la mosaïque d'altitudes le long de -uLightDir.
+//  Trace chaque rayon à coordonnée mineure continue (filtrage sub-texel sans saut de Bresenham
+//  ni contamination des sentinelles -10000) avec test au point milieu pour capturer les crêtes fines.
+//  Stocke en RG16F aligné par tranche : R = altitude d'ombre amont, G = distance horizontale (m).
+//  La passe terrain_shadow_resample.comp dé-cisaille ensuite la fraction frac(s * slope) sur la grille finale.
 layout(local_size_x = 64, local_size_y = 1, local_size_z = 1) in;
 
 layout(binding = TEX_HeightNormal) uniform sampler2D uHeightMosaic;
-layout(rg16f, binding = IMG_AtmoLutOut) writeonly uniform image2D uShadowMapOut;
+layout(rg16f, binding = IMG_AtmoLutOut) writeonly uniform image2D uRawShadowOut;
 
 uniform vec3  uLightDir;
 uniform float uTexelSize;
 uniform int   uGridSize;
 
+float FetchHeight(int x, int y) {
+    if (x < 0 || x >= uGridSize || y < 0 || y >= uGridSize) return -10000.0;
+    return texelFetch(uHeightMosaic, ivec2(x, y), 0).r;
+}
+
+float SampleMosaicSafe(float majF, float minF, bool swapXZ) {
+    vec2  p  = swapXZ ? vec2(minF, majF) : vec2(majF, minF);
+    ivec2 i0 = ivec2(floor(p));
+    vec2  f  = p - vec2(i0);
+
+    float h00 = FetchHeight(i0.x,     i0.y);
+    float h10 = FetchHeight(i0.x + 1, i0.y);
+    float h01 = FetchHeight(i0.x,     i0.y + 1);
+    float h11 = FetchHeight(i0.x + 1, i0.y + 1);
+
+    float w00 = (h00 > -5000.0) ? (1.0 - f.x) * (1.0 - f.y) : 0.0;
+    float w10 = (h10 > -5000.0) ? f.x * (1.0 - f.y) : 0.0;
+    float w01 = (h01 > -5000.0) ? (1.0 - f.x) * f.y : 0.0;
+    float w11 = (h11 > -5000.0) ? f.x * f.y : 0.0;
+    float wSum = w00 + w10 + w01 + w11;
+    if (wSum <= 1e-4) return -10000.0;
+
+    return (max(h00, -5000.0) * w00 + max(h10, -5000.0) * w10 +
+            max(h01, -5000.0) * w01 + max(h11, -5000.0) * w11) / wSum;
+}
+
 void main() {
     int rayIdx = int(gl_GlobalInvocationID.x);
-    if (rayIdx >= 2 * uGridSize - 1) return;
+    if (rayIdx >= 2 * uGridSize + 4) return;
 
     vec2  hL   = uLightDir.xz;
     float hLen = length(hL);
@@ -27,7 +55,8 @@ void main() {
     int   stepMajor  = (majorDir >= 0.0) ? -1 : 1;
     int   startMajor = (stepMajor < 0) ? (uGridSize - 1) : 0;
     float slope      = -(minorDir / abs(majorDir));
-    int   kMin       = (slope >= 0.0) ? -(uGridSize - 1) : 0;
+    if (abs(slope) < 1e-6) slope = 0.0;
+    int   kMin       = (slope >= 0.0) ? -(uGridSize + 1) : -1;
     int   k          = kMin + rayIdx;
 
     int sStart = 0;
@@ -35,38 +64,52 @@ void main() {
     if (abs(slope) < 1e-6) {
         if (k < 0 || k >= uGridSize) return;
     } else {
-        float s0 = (-float(k) - 0.5) / slope;
-        float s1 = (float(uGridSize - 1 - k) + 0.5) / slope;
-        sStart = max(0, int(floor(min(s0, s1))) - 1);
-        sEnd   = min(uGridSize - 1, int(ceil(max(s0, s1))) + 1);
+        float s0 = (-1.5 - float(k)) / slope;
+        float s1 = (float(uGridSize) + 0.5 - float(k)) / slope;
+        sStart = max(0, int(floor(min(s0, s1))));
+        sEnd   = min(uGridSize - 1, int(ceil(max(s0, s1))));
         if (sStart > sEnd) return;
     }
 
     float ds         = uTexelSize * sqrt(1.0 + slope * slope);
     float dropY      = m * ds;
+    float halfDs     = 0.5 * ds;
+    float halfDrop   = 0.5 * dropY;
     float runShadowY = -10000.0;
     float runDist    = 0.0;
 
     for (int s = sStart; s <= sEnd; ++s) {
-        int major = startMajor + s * stepMajor;
-        int minor = k + int(floor(float(s) * slope + 0.5));
-        if (minor < 0 || minor >= uGridSize) continue;
+        int   major     = startMajor + s * stepMajor;
+        float prod      = float(s) * slope;
+        int   mShift    = int(floor(prod));
+        int   minorBase = k + mShift;
+        float minorF    = float(minorBase) + (prod - float(mShift));
 
-        ivec2 tc = swapXZ ? ivec2(minor, major) : ivec2(major, minor);
-
-        float incShadowY = runShadowY - dropY;
-        float incDist    = runDist + ds;
-
-        imageStore(uShadowMapOut, tc, vec4(clamp(incShadowY, -2000.0, 20000.0),
-                                           clamp(incDist, 0.0, 20000.0), 0.0, 0.0));
-
-        float h = texelFetch(uHeightMosaic, tc, 0).r;
-        if (h > incShadowY) {
-            runShadowY = h;
-            runDist    = 0.0;
+        if (s > sStart) {
+            runShadowY -= halfDrop;
+            runDist    += halfDs;
+            float hMid = SampleMosaicSafe(float(major) - 0.5 * float(stepMajor), minorF - 0.5 * slope, swapXZ);
+            if (hMid > -5000.0 && hMid > runShadowY) {
+                runShadowY = hMid;
+                runDist    = 0.0;
+            }
+            runShadowY -= halfDrop;
+            runDist    += halfDs;
         } else {
-            runShadowY = incShadowY;
-            runDist    = incDist;
+            runShadowY -= dropY;
+            runDist    += ds;
+        }
+
+        if (minorBase >= 0 && minorBase < uGridSize) {
+            ivec2 tc = swapXZ ? ivec2(minorBase, major) : ivec2(major, minorBase);
+            imageStore(uRawShadowOut, tc, vec4(clamp(runShadowY, -2000.0, 20000.0),
+                                               clamp(runDist, 0.0, 20000.0), 0.0, 0.0));
+        }
+
+        float hEnd = SampleMosaicSafe(float(major), minorF, swapXZ);
+        if (hEnd > -5000.0 && hEnd > runShadowY) {
+            runShadowY = hEnd;
+            runDist    = 0.0;
         }
     }
 }

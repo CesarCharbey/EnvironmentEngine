@@ -243,7 +243,9 @@ void main() {
             sunShadow = CascadedShadow(P, up, sunDir, dist, noise);
         } else {
             sunShadow = HeightfieldShadow(P + up * 0.15, sunDir, noise);
-            if (sunShadow > 0.0) sunShadow = min(sunShadow, WaterVoxelShadow(P, sunDir, noise));
+            if (sunShadow > 0.0 && !(uTerrainShadowAvailable && uTerrainShadows)) {
+                sunShadow = min(sunShadow, WaterVoxelShadow(P, sunDir, noise));
+            }
         }
         if (sunShadow > 0.0) sunShadow = min(sunShadow, TerrainMacroShadow(P + up * 0.5, sunDir, 1.0));
     }
@@ -252,7 +254,9 @@ void main() {
             moonShadow = CascadedShadow(P, up, moonDir, dist, noise);
         } else {
             moonShadow = HeightfieldShadow(P + up * 0.15, moonDir, noise);
-            if (moonShadow > 0.0) moonShadow = min(moonShadow, WaterVoxelShadow(P, moonDir, noise));
+            if (moonShadow > 0.0 && !(uTerrainShadowAvailable && uTerrainShadows)) {
+                moonShadow = min(moonShadow, WaterVoxelShadow(P, moonDir, noise));
+            }
         }
         if (moonShadow > 0.0) moonShadow = min(moonShadow, TerrainMacroShadow(P + up * 0.5, moonDir, 1.0));
     }

@@ -57,8 +57,9 @@ int FloorDiv(int a, int b) noexcept {
 class TerrainShadowSystem final : public ISystemModule {
 public:
     void Init(EngineContext& ctx) override {
-        mosaicProg_ = &ctx.shaders.LoadCompute("render.terrain_shadow_mosaic", "render/terrain_shadow_mosaic.comp");
-        sweepProg_  = &ctx.shaders.LoadCompute("render.terrain_shadow_sweep",  "render/terrain_shadow_sweep.comp");
+        mosaicProg_   = &ctx.shaders.LoadCompute("render.terrain_shadow_mosaic",   "render/terrain_shadow_mosaic.comp");
+        sweepProg_    = &ctx.shaders.LoadCompute("render.terrain_shadow_sweep",    "render/terrain_shadow_sweep.comp");
+        resampleProg_ = &ctx.shaders.LoadCompute("render.terrain_shadow_resample", "render/terrain_shadow_resample.comp");
 
         gpu::Texture2D::Desc hDesc;
         hDesc.width          = kMosaicSize;
@@ -75,6 +76,9 @@ public:
         sDesc.internalFormat = GL_RG16F;
         sDesc.levels         = 1;
         sDesc.sampler        = gpu::SamplerDesc::Nearest();
+        sDesc.debugName      = "terrainShadow.rawShadowMap";
+        rawShadowMap_.Create(sDesc);
+
         sDesc.debugName      = "terrainShadow.shadowMap";
         shadowMap_.Create(sDesc);
     }
@@ -158,17 +162,18 @@ public:
         lightDir_               = sunUp ? sunDir : moonDir;
         lightActive_            = sunUp || (moonDir.y > -0.02f);
 
-        const std::uint32_t mosaicGen = mosaicProg_ ? mosaicProg_->Generation() : 0u;
-        const std::uint32_t sweepGen  = sweepProg_ ? sweepProg_->Generation() : 0u;
-        const float         lightTol  = (lightDir_.y < 0.20f) ? 0.0008f : 0.002f;
+        const std::uint32_t mosaicGen   = mosaicProg_   ? mosaicProg_->Generation()   : 0u;
+        const std::uint32_t sweepGen    = sweepProg_    ? sweepProg_->Generation()    : 0u;
+        const std::uint32_t resampleGen = resampleProg_ ? resampleProg_->Generation() : 0u;
+        constexpr float     kLightTol   = 1e-5f;
 
         mosaicDirty_ = !mosaicValid_ || forceRebuild_ || chunksHash != lastChunksHash_ ||
                        originChunk_ != lastOriginChunk_ || texelsPerChunk_ != lastTexelsPerChunk_ ||
                        mosaicGen != lastMosaicGen_;
 
         sweepDirty_ = mosaicDirty_ || !sweepValid_ ||
-                      (lightActive_ && (!lastLightActive_ || glm::length(lightDir_ - lastLightDir_) > lightTol)) ||
-                      sweepGen != lastSweepGen_;
+                      (lightActive_ && (!lastLightActive_ || glm::length(lightDir_ - lastLightDir_) > kLightTol)) ||
+                      sweepGen != lastSweepGen_ || resampleGen != lastResampleGen_;
 
         if (mosaicDirty_) {
             lastChunksHash_     = chunksHash;
@@ -180,7 +185,8 @@ public:
         if (sweepDirty_) {
             lastLightActive_ = lightActive_;
             if (lightActive_) lastLightDir_ = lightDir_;
-            lastSweepGen_ = sweepGen;
+            lastSweepGen_    = sweepGen;
+            lastResampleGen_ = resampleGen;
         }
     }
 
@@ -190,7 +196,7 @@ public:
         rebuiltSweepThisFrame_  = false;
 
         if (!sh.terrainShadowEnabled || !mosaicProg_ || !mosaicProg_->IsValid() || !sweepProg_ ||
-            !sweepProg_->IsValid() || chunks_.empty() || !lightActive_) {
+            !sweepProg_->IsValid() || !resampleProg_ || !resampleProg_->IsValid() || chunks_.empty() || !lightActive_) {
             sh.terrainShadowValid = false;
             return;
         }
@@ -229,12 +235,22 @@ public:
                 shadowMap_.Clear(GL_RG, GL_FLOAT, clearShadow);
             } else {
                 heightMosaic_.BindUnit(env::bind::tex::HeightNormal);
-                shadowMap_.BindImage(env::bind::image::AtmoLutOut, GL_WRITE_ONLY, 0, GL_RG16F);
+                rawShadowMap_.BindImage(env::bind::image::AtmoLutOut, GL_WRITE_ONLY, 0, GL_RG16F);
                 const gpu::ShaderProgram& sp = *sweepProg_;
                 sp.Set("uLightDir", lightDir_);
                 sp.Set("uTexelSize", texelSize_);
                 sp.Set("uGridSize", kMosaicSize);
-                sp.Dispatch(gpu::ShaderProgram::GroupCount(static_cast<std::uint32_t>(2 * kMosaicSize), 64), 1, 1);
+                sp.Dispatch(gpu::ShaderProgram::GroupCount(static_cast<std::uint32_t>(2 * kMosaicSize + 4), 64), 1, 1);
+                glMemoryBarrier(GL_TEXTURE_FETCH_BARRIER_BIT | GL_SHADER_IMAGE_ACCESS_BARRIER_BIT);
+
+                heightMosaic_.BindUnit(env::bind::tex::HeightNormal);
+                rawShadowMap_.BindUnit(env::bind::tex::TerrainMaterialArray);
+                shadowMap_.BindImage(env::bind::image::AtmoLutOut, GL_WRITE_ONLY, 0, GL_RG16F);
+                const gpu::ShaderProgram& rp = *resampleProg_;
+                rp.Set("uLightDir", lightDir_);
+                rp.Set("uGridSize", kMosaicSize);
+                const GLuint rGroups = gpu::ShaderProgram::GroupCount(static_cast<std::uint32_t>(kMosaicSize), 16);
+                rp.Dispatch(rGroups, rGroups, 1);
                 glMemoryBarrier(GL_TEXTURE_FETCH_BARRIER_BIT);
             }
             sweepValid_            = true;
@@ -247,17 +263,19 @@ public:
         sh.terrainShadowOriginChunk = originChunk_;
         sh.terrainShadowExtent      = extent_;
         sh.terrainShadowTexelSize   = texelSize_;
-        sh.terrainShadowLight       = lightDir_;
+        sh.terrainShadowLight       = lastLightDir_;
     }
 
     void Shutdown(EngineContext&) override {
         heightMosaic_.Destroy();
+        rawShadowMap_.Destroy();
         shadowMap_.Destroy();
         LightingShared& sh    = SharedLighting();
         sh.terrainShadowValid = false;
         sh.terrainShadowTex   = 0;
         mosaicProg_           = nullptr;
         sweepProg_            = nullptr;
+        resampleProg_         = nullptr;
     }
 
     void OnGui(EngineContext&) override {
@@ -278,9 +296,11 @@ private:
         GLuint     heightNormalTex = 0;
     };
 
-    gpu::ShaderProgram* mosaicProg_ = nullptr;
-    gpu::ShaderProgram* sweepProg_  = nullptr;
+    gpu::ShaderProgram* mosaicProg_   = nullptr;
+    gpu::ShaderProgram* sweepProg_    = nullptr;
+    gpu::ShaderProgram* resampleProg_ = nullptr;
     gpu::Texture2D      heightMosaic_;
+    gpu::Texture2D      rawShadowMap_;
     gpu::Texture2D      shadowMap_;
 
     std::vector<ChunkItem> chunks_;
@@ -297,6 +317,7 @@ private:
     int           lastTexelsPerChunk_ = 0;
     std::uint32_t lastMosaicGen_      = 0;
     std::uint32_t lastSweepGen_       = 0;
+    std::uint32_t lastResampleGen_    = 0;
     glm::vec3     lastLightDir_{0.0f, 1.0f, 0.0f};
     bool          lastLightActive_    = false;
 

@@ -262,28 +262,30 @@ public:
         const bool            tsAvail   = sh.terrainShadowEnabled && sh.terrainShadowValid && sh.terrainShadowTex != 0;
         const bool            csAvail   = sh.cloudShadowValid && bb.IsPublished(env::bb::CloudShadowMap);
 
-        const float sunTol = (sunNow.y < 0.15f) ? 0.0015f : 0.004f;
+        const float sunTol = (sunNow.y < 0.15f) ? 0.0010f : 0.0025f;
         if (prevValid_ && (glm::length(sunNow - lastSunDir_) > 0.045f || glm::length(moonNow - lastMoonDir_) > 0.045f)) {
             prevValid_     = false;
             finePrevValid_ = false;
         }
-        const bool  dirty  = !cacheEnabled_ || !prevValid_ || forceRebuild_ ||
-                            currentAbs_ != prevAbs_ || (fineEnabled_ && fineCurrentAbs_ != finePrevAbs_) ||
-                            fineEnabled_ != lastFineEnabled_ ||
-                            chunksHash != lastChunksHash_ || atmoAvailable_ != lastAtmoAvailable_ ||
-                            injectFoliage_ != lastInjectFoliage_ ||
-                            std::abs(foliageDensity_ - lastFoliageDensity_) > 1e-3f ||
-                            std::abs(multiBounce_ - lastMultiBounce_) > 1e-3f ||
-                            tsAvail != lastTsAvail_ || csAvail != lastCsAvail_ ||
-                            progGen != lastProgGen_ || mipGen != lastMipGen_ ||
-                            glm::length(sunNow - lastSunDir_) > sunTol ||
-                            glm::length(moonNow - lastMoonDir_) > sunTol ||
-                            std::abs(sunLum - lastSunLum_) > 0.02f * std::max(1.0f, lastSunLum_) ||
-                            std::abs(moonLum - lastMoonLum_) > 0.02f * std::max(1e-3f, lastMoonLum_) ||
-                            glm::any(glm::greaterThan(glm::abs(weatherNow - lastWeather_), glm::vec4(0.01f))) ||
-                            glm::any(glm::greaterThan(glm::abs(surfaceWeatherNow - lastSurfaceWeather_), glm::vec3(0.01f)));
-        if (dirty) {
-            rebuildPasses_      = 3;
+        const bool structuralDirty =
+            !cacheEnabled_ || !prevValid_ || forceRebuild_ ||
+            currentAbs_ != prevAbs_ || (fineEnabled_ && fineCurrentAbs_ != finePrevAbs_) ||
+            fineEnabled_ != lastFineEnabled_ ||
+            chunksHash != lastChunksHash_ || atmoAvailable_ != lastAtmoAvailable_ ||
+            injectFoliage_ != lastInjectFoliage_ ||
+            std::abs(foliageDensity_ - lastFoliageDensity_) > 1e-3f ||
+            std::abs(multiBounce_ - lastMultiBounce_) > 1e-3f ||
+            tsAvail != lastTsAvail_ || csAvail != lastCsAvail_ ||
+            progGen != lastProgGen_ || mipGen != lastMipGen_ ||
+            glm::any(glm::greaterThan(glm::abs(weatherNow - lastWeather_), glm::vec4(0.01f))) ||
+            glm::any(glm::greaterThan(glm::abs(surfaceWeatherNow - lastSurfaceWeather_), glm::vec3(0.01f)));
+        const bool lightDirty =
+            glm::length(sunNow - lastSunDir_) > sunTol ||
+            glm::length(moonNow - lastMoonDir_) > sunTol ||
+            std::abs(sunLum - lastSunLum_) > 0.02f * std::max(1.0f, lastSunLum_) ||
+            std::abs(moonLum - lastMoonLum_) > 0.02f * std::max(1e-3f, lastMoonLum_);
+        if (structuralDirty || lightDirty) {
+            rebuildPasses_      = structuralDirty ? 3 : std::max(rebuildPasses_, 1);
             forceRebuild_       = false;
             lastChunksHash_     = chunksHash;
             lastAtmoAvailable_  = atmoAvailable_;

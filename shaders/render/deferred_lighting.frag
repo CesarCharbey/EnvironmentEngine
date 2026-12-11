@@ -244,14 +244,17 @@ void main() {
                 sunShadow = CascadedShadow(P, shSunN, sunDir, dist, shadowNoise, csmCascade);
                 if (sunShadow > 0.001) sunShadow = min(sunShadow, ContactShadow(P, shSunN, sunDir, dist, shadowNoise));
                 if (sunShadow > 0.001) sunShadow = min(sunShadow, TerrainMacroShadow(P + shSunN * 1.5, sunDir, uTerrainShadowTexel * 0.45));
-                if (sunShadow > 0.001 && (csmCascade < 0 || dist > uLight.csmSplits.z * 0.85)) {
+                if (sunShadow > 0.001 && !(uTerrainShadowAvailable && uTerrainShadows) &&
+                    (csmCascade < 0 || dist > uLight.csmSplits.z * 0.85)) {
                     float voxVis = VoxelShadow(P, shSunN, sunDir, shadowNoise);
                     float wFar   = csmCascade < 0 ? 1.0 : smoothstep(uLight.csmSplits.z * 0.85, uLight.csmSplits.z, dist);
                     sunShadow    = min(sunShadow, mix(1.0, voxVis, wFar));
                 }
             } else {
                 sunShadow = ComputeTerrainAndContactShadow(P, shSunN, sunDir, vUv);
-                if (sunShadow > 0.001) sunShadow = min(sunShadow, VoxelShadow(P, shSunN, sunDir, shadowNoise));
+                if (sunShadow > 0.001 && !(uTerrainShadowAvailable && uTerrainShadows)) {
+                    sunShadow = min(sunShadow, VoxelShadow(P, shSunN, sunDir, shadowNoise));
+                }
                 if (sunShadow > 0.001) sunShadow = min(sunShadow, TerrainMacroShadow(P + shSunN * 1.5, sunDir, uTerrainShadowTexel * 0.45));
             }
         }
@@ -265,12 +268,14 @@ void main() {
                 if (csmCascade < 0) csmCascade = mCas;
                 if (moonShadow > 0.001) moonShadow = min(moonShadow, ContactShadow(P, shMoonN, moonDir, dist, shadowNoise));
                 if (moonShadow > 0.001) moonShadow = min(moonShadow, TerrainMacroShadow(P + shMoonN * 1.5, moonDir, uTerrainShadowTexel * 0.45));
-                if (moonShadow > 0.001 && mCas < 0) {
+                if (moonShadow > 0.001 && !(uTerrainShadowAvailable && uTerrainShadows) && mCas < 0) {
                     moonShadow = min(moonShadow, VoxelShadow(P, shMoonN, moonDir, shadowNoise));
                 }
             } else {
                 moonShadow = ComputeTerrainAndContactShadow(P, shMoonN, moonDir, vUv);
-                if (moonShadow > 0.001) moonShadow = min(moonShadow, VoxelShadow(P, shMoonN, moonDir, shadowNoise));
+                if (moonShadow > 0.001 && !(uTerrainShadowAvailable && uTerrainShadows)) {
+                    moonShadow = min(moonShadow, VoxelShadow(P, shMoonN, moonDir, shadowNoise));
+                }
                 if (moonShadow > 0.001) moonShadow = min(moonShadow, TerrainMacroShadow(P + shMoonN * 1.5, moonDir, uTerrainShadowTexel * 0.45));
             }
         }

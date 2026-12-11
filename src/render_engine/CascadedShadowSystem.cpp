@@ -107,7 +107,7 @@ public:
         foliagePatchProg_ = &ctx.shaders.LoadCompute("render.foliage_indirect_patch",
                                                        "render/foliage_indirect_patch.comp");
 
-        static constexpr std::array<int, kCascadeCount>   kGridRes   = {128, 64, 32};
+        static constexpr std::array<int, kCascadeCount>   kGridRes   = {128, 64, 64};
         static constexpr std::array<const char*, 3>       kGridNames = {"csm.grid0", "csm.grid1", "csm.grid2"};
         for (int c = 0; c < kCascadeCount; ++c) {
             BuildTerrainGrid(terrainGrids_[static_cast<std::size_t>(c)], kGridRes[static_cast<std::size_t>(c)],

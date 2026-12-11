@@ -342,10 +342,10 @@ float SampleCsmCascade(int c, vec3 P, vec3 N, vec3 L, float noise) {
 
     float dBias    = 0.00020 + 0.00015 * texelW;
     float depthRef = clamp(ndc.z - dBias, 0.0, 1.0);
-    float penUv    = max(texelW * (1.8 + 1.4 * uCsmSoftness), 0.0008 * float(c + 1));
+    float penUv    = max(texelW * (1.15 + 0.90 * uCsmSoftness), 0.0005 * float(c + 1));
     // Taille UV du rayon PCF dans l'atlas [0..1] (2*radius = texelW * 2048)
     float invExt   = 1.0 / max(texelW * 2048.0, 1.0);
-    float uvRad    = max(1.5 / 2048.0, penUv * invExt * 2.5);
+    float uvRad    = max(1.5 / 2048.0, penUv * invExt * 1.5);
 
     float angle    = noise * 6.2831853;
     float ca       = cos(angle), sa = sin(angle);
