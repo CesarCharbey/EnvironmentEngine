@@ -34,6 +34,7 @@ layout(std140, binding = UBO_BiomeHydroParams) uniform BiomeHydroParamsBlock {
     vec4  fbmParams;  // x=lacunarity, y=gain, z=moistureScale, w=meanderStrength
     vec4  levels0;    // x=oceanLevel, y=swampLevel, z=beachMaxHeight, w=highMountainHeight
     vec4  hydro0;     // x=riverHalfWidth, y=riverDepth, z=bankWidth, w=marshSlopeThreshold
+    vec4  erosion0;   // x=erosionStrength, y=ridgeSharpness, z=strataStrength, w=microReliefStrength
     ivec4 counts0;    // x=octaves, y=seed, z=macroEdgeCount, w=0
 } uWorld;
 
@@ -53,6 +54,10 @@ layout(std140, binding = UBO_BiomeHydroParams) uniform BiomeHydroParamsBlock {
 #define uRiverDepth          (uWorld.hydro0.y)
 #define uBankWidth           (uWorld.hydro0.z)
 #define uMarshSlopeThreshold (uWorld.hydro0.w)
+#define uErosionStrength     (uWorld.erosion0.x)
+#define uRidgeSharpness      (uWorld.erosion0.y)
+#define uStrataStrength      (uWorld.erosion0.z)
+#define uMicroReliefStrength (uWorld.erosion0.w)
 #define uOctaves             (uWorld.counts0.x)
 #define uSeed                (uWorld.counts0.y)
 #define uMacroEdgeCount      (uWorld.counts0.z)  // total du graphe (info) ; le shader itère sur uChunkEdgeCount

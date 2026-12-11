@@ -1,11 +1,12 @@
 #version 460 core
 //  shaders/render/gbuffer_cave.frag                                    [DEV 2]
-//  Matériau rocheux 3D / triplanar pour les voûtes et cavernes -> G-Buffer.
-//  * Aucune projection UV 2D : bruit 3D + strates horizontales sans étirement sur parois / plafonds.
-//  * Dessus extérieur de voûte raccordé à l'éboulis / herbe / neige ; intérieur rocheux humide et sombre.
+//  Matériau rocheux 3D triplanaire PBR pour les voûtes et cavernes -> G-Buffer.
+//  * Utilise TEX_TerrainMaterialArray (rock_cliff / rocky_soil / snow) en projection
+//    triplanaire sans étirement sur les parois, voûtes et plafonds.
+//  * Repli procédural 3D propre si les textures ne sont pas chargées.
 //  * gbuffer.normal.w transporte l'occlusion ciel (1 - skyVisibility) vers deferred_lighting.frag.
 #include "common/global_ubo.glsl"
-#include "render/material_params.glsl"
+#include "render/terrain_pbr.glsl"
 
 in VS_OUT {
     vec3  worldPos;
@@ -15,6 +16,12 @@ in VS_OUT {
     vec4  clipCurr;
     vec4  clipPrev;
 } fsIn;
+
+layout(binding = TEX_TerrainMaterialArray) uniform sampler2DArray uTerrainMaterialArray;
+
+uniform bool  uUseTerrainTextures;
+uniform float uTerrainTileScale;
+uniform float uTerrainNormalStrength;
 
 layout(location = 0) out vec4 oAlbedo;
 layout(location = 1) out vec4 oNormal;
@@ -49,48 +56,72 @@ float FbmRock3(vec3 p) {
 }
 
 void main() {
-    vec3 N       = normalize(fsIn.normal);
-    float skyVis = clamp(fsIn.skyVis, 0.0, 1.0);
-    float wet    = clamp(fsIn.wetness, 0.0, 1.0);
+    vec3  dPosX      = dFdx(fsIn.worldPos);
+    vec3  dPosY      = dFdy(fsIn.worldPos);
+    vec3  N          = normalize(fsIn.normal);
+    float skyVis     = clamp(fsIn.skyVis, 0.0, 1.0);
+    float wet        = clamp(fsIn.wetness, 0.0, 1.0);
+    float distMeters = length(fsIn.worldPos - envCameraPosition());
 
     // Coordonnée monde stable modulo 64 chunks (évite le saut visuel au recalage d'origine)
-    vec3 pNoise = fsIn.worldPos + vec3(float(uEnv.originChunk.x & 63) * CHUNK_SIZE_METERS, 0.0,
+    vec3 absPos = fsIn.worldPos + vec3(float(uEnv.originChunk.x & 63) * CHUNK_SIZE_METERS, 0.0,
                                        float(uEnv.originChunk.y & 63) * CHUNK_SIZE_METERS);
+    float macroTex = FbmRock3(absPos * 0.075);
 
-    float macroTex = FbmRock3(pNoise * 0.075);
-    float microTex = FbmRock3(pNoise * 0.45);
-    float strata   = 0.90 + 0.10 * sin(fsIn.worldPos.y * 0.72 + macroTex * 3.0);
+    vec3  albedo    = vec3(0.16);
+    vec3  detailN   = N;
+    float roughness = 0.85;
+    float texAo     = 1.0;
 
-    // Roche granit/calcaire : accordée aux falaises du terrain près des portails, sombre en profondeur
-    vec3 caveRock   = mix(vec3(0.11, 0.105, 0.10), vec3(0.19, 0.18, 0.17), macroTex);
-    vec3 portalRock = vec3(0.20, 0.19, 0.18) * (0.90 + 0.10 * sin(fsIn.worldPos.y * 0.70));
-    vec3 rockAlbedo = mix(caveRock * mix(0.75, 1.12, microTex) * strata, portalRock,
-                          smoothstep(0.55, 0.95, skyVis) * 0.55);
-    float roughness = mix(0.78, 0.92, microTex);
+    if (uUseTerrainTextures) {
+        PbrSample cliff = SampleTriplanarPbr(uTerrainMaterialArray, MAT_ROCK_CLIFF, absPos, dPosX, dPosY, N,
+                                             uTerrainTileScale * 1.25, distMeters, uTerrainNormalStrength);
+        PbrSample soil  = SampleTriplanarPbr(uTerrainMaterialArray, MAT_ROCKY_SOIL, absPos, dPosX, dPosY, N,
+                                             uTerrainTileScale * 1.15, distMeters, uTerrainNormalStrength * 0.8);
+        PbrSample rock  = BlendPbrHeight(cliff, soil, smoothstep(0.32, 0.72, macroTex) * 0.45, 0.28);
 
-    // Raccord herbe / neige uniquement à ciel pleinement ouvert (jamais à l'intérieur des tunnels)
-    float topBlend   = smoothstep(0.70, 0.92, N.y) * smoothstep(0.88, 0.98, skyVis);
-    vec3  grassTint  = mix(vec3(0.10, 0.18, 0.05), vec3(0.28, 0.27, 0.25), smoothstep(0.22, 0.42, 1.0 - N.y));
-    vec3  albedo     = mix(rockAlbedo, grassTint, topBlend * 0.55);
+        // Parois rocheuses un peu plus sombres en profondeur, accordées aux falaises près des portails
+        float depthDark = mix(0.62, 1.0, smoothstep(0.05, 0.85, skyVis));
+        albedo    = rock.albedo * depthDark;
+        detailN   = rock.worldNormal;
+        roughness = rock.roughness;
+        texAo     = rock.ao;
+
+        // Neige uniquement à l'extérieur (jamais sous la voûte ni au plafond)
+        float snow = SnowCoverage(fsIn.worldPos.y, N.y) * smoothstep(0.88, 0.98, skyVis);
+        if (snow > 0.01) {
+            PbrSample snowPbr = SamplePlanarPbr(uTerrainMaterialArray, MAT_SNOW, absPos.xz, dPosX.xz, dPosY.xz, N,
+                                                uTerrainTileScale, distMeters, uTerrainNormalStrength * 0.5);
+            albedo    = mix(albedo, mix(snowPbr.albedo, kSnowAlbedo, 0.35), snow);
+            detailN   = normalize(mix(detailN, snowPbr.worldNormal, snow));
+            roughness = mix(roughness, kSnowRoughness, snow);
+            wet      *= 1.0 - snow;
+        }
+    } else {
+        float microTex  = FbmRock3(absPos * 0.45);
+        vec3  caveRock  = mix(vec3(0.11, 0.105, 0.10), vec3(0.19, 0.18, 0.17), macroTex);
+        albedo          = caveRock * mix(0.75, 1.12, microTex);
+        roughness       = mix(0.78, 0.92, microTex);
+        texAo           = mix(0.75, 1.0, microTex);
+
+        float snow = SnowCoverage(fsIn.worldPos.y, N.y) * smoothstep(0.88, 0.98, skyVis);
+        albedo     = mix(albedo, kSnowAlbedo, snow);
+        roughness  = mix(roughness, kSnowRoughness, snow);
+        wet       *= 1.0 - snow;
+    }
 
     // Humidité sur les parois proches du cours d'eau
     float porous = 0.28;
     albedo    = albedo * mix(1.0, 0.52, wet * porous);
     roughness = mix(roughness, 0.22, wet);
 
-    // Neige uniquement à l'extérieur (jamais sous la voûte ni au plafond)
-    float snow = SnowCoverage(fsIn.worldPos.y, N.y) * smoothstep(0.88, 0.98, skyVis);
-    albedo     = mix(albedo, kSnowAlbedo, snow);
-    roughness  = mix(roughness, kSnowRoughness, snow);
-    wet       *= 1.0 - snow;
-
-    float ao = mix(0.22, 1.0, skyVis) * mix(0.75, 1.0, microTex);
+    float ao = mix(0.22, 1.0, skyVis) * texAo;
 
     vec2 ndcCurr = fsIn.clipCurr.xy / fsIn.clipCurr.w;
     vec2 ndcPrev = fsIn.clipPrev.xy / fsIn.clipPrev.w;
 
     oAlbedo   = vec4(albedo, ao);
-    oNormal   = vec4(N, clamp(1.0 - skyVis, 0.0, 1.0));
+    oNormal   = vec4(normalize(detailN), clamp(1.0 - skyVis, 0.0, 1.0));
     oMaterial = vec4(roughness, 0.0, wet, float(BIOME_HIGH_MOUNTAIN) / 255.0);
     oVelocity = ndcCurr - ndcPrev;
 }

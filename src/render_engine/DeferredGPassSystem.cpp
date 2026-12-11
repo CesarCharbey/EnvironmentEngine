@@ -42,6 +42,7 @@
 #include "core/gpu/GpuBuffer.hpp"
 #include "render_engine/FoliageMeshLibrary.hpp"
 #include "render_engine/LightingShared.hpp"
+#include "render_engine/TerrainMaterialLibrary.hpp"
 
 namespace env::render {
 namespace {
@@ -164,6 +165,14 @@ public:
             if (std::filesystem::exists(cwdDir)) foliageAssetDir = cwdDir;
         }
         foliageMeshes_.Init(foliageAssetDir);
+
+        std::filesystem::path terrainPackedDir = ctx.shaders.Root().parent_path() / "assets" / "terrain" / "packed";
+        if (!std::filesystem::exists(terrainPackedDir)) {
+            const auto cwdDir = std::filesystem::current_path() / "assets" / "terrain" / "packed";
+            if (std::filesystem::exists(cwdDir)) terrainPackedDir = cwdDir;
+        }
+        terrainMaterials_.Init(terrainPackedDir);
+
         foliagePatchedCmds_.Create(
             static_cast<GLsizeiptr>(kMaxFoliageChunksPerFrame * kFoliageArchetypeCount *
                                     sizeof(DrawElementsIndirectCommand)),
@@ -271,10 +280,17 @@ public:
         materialUbo_.BindBase(GL_UNIFORM_BUFFER, env::bind::ubo::MaterialParams);
         if (weatherValid) ctx.blackboard.BindTexture(env::bb::CloudWeatherMap, env::bind::tex::CloudWeatherMap);
 
+        terrainMaterials_.Bind(env::bind::tex::TerrainMaterialArray);
+        const bool useTerrainPbr = useTerrainTextures_ && terrainMaterials_.IsLoaded();
+
         // --- Passe terrain ---
         if (drawTerrain_ && terrainProg_->IsValid()) {
             terrainProg_->Use();
             terrainProg_->Set("uSkirtDepth", skirtDepth_);
+            terrainProg_->Set("uUseTerrainTextures", useTerrainPbr);
+            terrainProg_->Set("uTerrainTileScale", terrainTileScale_);
+            terrainProg_->Set("uTerrainNormalStrength", terrainNormalStrength_);
+            terrainProg_->Set("uTerrainHeightBlend", terrainHeightBlend_);
             const GLuint tPid             = terrainProg_->Id();
             const GLint  locTerrainOffset = glGetUniformLocation(tPid, "uChunkOffset");
             int          boundLod         = -1;
@@ -300,6 +316,9 @@ public:
         // --- Passe cavernes / voûtes 3D ---
         if (drawCaves_ && caveProg_->IsValid()) {
             caveProg_->Use();
+            caveProg_->Set("uUseTerrainTextures", useTerrainPbr);
+            caveProg_->Set("uTerrainTileScale", terrainTileScale_);
+            caveProg_->Set("uTerrainNormalStrength", terrainNormalStrength_);
             const GLuint cPid          = caveProg_->Id();
             const GLint  locCaveOffset = glGetUniformLocation(cPid, "uChunkOffset");
             caveVao_.Bind();
@@ -423,6 +442,7 @@ public:
         for (TerrainGrid& g : terrainGrids_) g = TerrainGrid{};
         caveVao_.Destroy();
         foliageMeshes_.Destroy();
+        terrainMaterials_.Destroy();
         foliagePatchedCmds_.Destroy();
         materialUbo_.Destroy();
         terrainProg_ = caveProg_ = foliageProg_ = foliagePatchProg_ = nullptr;
@@ -447,6 +467,15 @@ public:
         ImGui::SliderFloat("Profondeur des jupes", &skirtDepth_, 0.0f, 50.0f, "%.1f m");
         ImGui::SliderFloat("Distance vegetation", &foliageDrawDistance_, 32.0f, 4096.0f, "%.0f m");
         ImGui::SliderFloat("Force du vent (vegetation)", &windStrength_, 0.0f, 4.0f);
+
+        ImGui::SeparatorText("Terrain PBR 2K (assets/terrain/packed/)");
+        ImGui::Checkbox("Textures terrain PBR", &useTerrainTextures_);
+        ImGui::SameLine();
+        if (ImGui::Button("Recharger textures terrain")) terrainMaterials_.Reload();
+        ImGui::TextDisabled("%s", terrainMaterials_.StatusMessage().c_str());
+        ImGui::SliderFloat("Taille tuile terrain", &terrainTileScale_, 2.0f, 32.0f, "%.1f m");
+        ImGui::SliderFloat("Force normal map terrain", &terrainNormalStrength_, 0.0f, 2.0f, "%.2f");
+        ImGui::SliderFloat("Height-blend terrain", &terrainHeightBlend_, 0.04f, 0.70f, "%.2f");
 
         ImGui::SeparatorText("Assets vegetation (assets/foliage/)");
         if (ImGui::Button("Recharger assets (.obj / .tga)")) foliageMeshes_.Reload();
@@ -514,6 +543,7 @@ private:
     std::array<TerrainGrid, kLodCount>     terrainGrids_;
     gpu::VertexArray                       caveVao_;
     FoliageMeshLibrary                     foliageMeshes_;
+    TerrainMaterialLibrary                 terrainMaterials_;
     gpu::GpuBuffer                         foliagePatchedCmds_;
     gpu::GpuBuffer                         materialUbo_;
     std::vector<DrawItem>                  drawList_;
@@ -534,6 +564,10 @@ private:
     float skirtDepth_            = 8.0f;
     float foliageDrawDistance_   = 720.0f;
     float windStrength_          = 1.0f;
+    bool  useTerrainTextures_    = true;
+    float terrainTileScale_      = 10.0f;
+    float terrainNormalStrength_ = 0.85f;
+    float terrainHeightBlend_    = 0.28f;
     // Neige : valeurs adaptées au mock (sommet de la colline ≈ 72 m) ; à régler pour le terrain de Dev 1.
     float snowLineFirst_         = 60.0f;
     float snowLineFull_          = -10.0f;

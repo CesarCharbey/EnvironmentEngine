@@ -191,6 +191,13 @@ public:
         changed |= ImGui::SliderFloat("Hauteur plage max", &params_.beachMaxHeight, 0.0f, 20.0f, "%.1f m");
         changed |= ImGui::SliderFloat("Hauteur haute montagne", &params_.highMountainHeight, 100.0f, 3000.0f, "%.0f m");
 
+        ImGui::SeparatorText("Erosion & geomorphologie");
+        bool detailChanged = false;
+        detailChanged |= ImGui::SliderFloat("Force erosion ravines", &params_.erosionStrength, 0.0f, 2.5f, "%.2f");
+        detailChanged |= ImGui::SliderFloat("Acuite des cretes", &params_.ridgeSharpness, 0.3f, 2.0f, "%.2f");
+        detailChanged |= ImGui::SliderFloat("Strates rocheuses", &params_.strataStrength, 0.0f, 2.5f, "%.2f");
+        detailChanged |= ImGui::SliderFloat("Micro-relief sol", &params_.microReliefStrength, 0.0f, 2.0f, "%.2f");
+
         ImGui::SeparatorText("Budget");
         ImGui::SliderInt("Chunks generes max / frame", &params_.maxChunksPerFrame, 1, kMaxChunksPerFrameLimit);
 
@@ -199,6 +206,15 @@ public:
             plateCache_.clear();
             platesDirty_     = true;
             syncCenterPlate_ = true;
+        } else if (detailChanged) {
+            ++paramsEpoch_;
+            if (latestSnapshot_) {
+                auto updated    = std::make_shared<HydrologySnapshot>(*latestSnapshot_);
+                updated->params = params_;
+                updated->paramsEpoch = paramsEpoch_;
+                latestSnapshot_ = std::move(updated);
+                snapshotDirty_  = true;
+            }
         }
 
         ImGui::SeparatorText("Compteurs generation");

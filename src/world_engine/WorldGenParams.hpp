@@ -51,6 +51,12 @@ struct WorldGenParams {
     float bankWidth           = 6.0f;
     float marshSlopeThreshold = 0.04f;
 
+    // Érosion & géomorphologie (détails analytiques)
+    float erosionStrength     = 1.0f;
+    float ridgeSharpness      = 1.0f;
+    float strataStrength      = 1.0f;
+    float microReliefStrength = 1.0f;
+
     // Climat & seuils d'altitude
     float moistureScale      = 4500.0f;
     float beachMaxHeight     = 17.0f;
@@ -71,9 +77,10 @@ struct alignas(16) BiomeHydroParamsUbo {
     glm::vec4  fbmParams{0.0f};
     glm::vec4  levels0{0.0f};
     glm::vec4  hydro0{0.0f};
+    glm::vec4  erosion0{1.0f};
     glm::ivec4 counts0{0};
 };
-static_assert(sizeof(BiomeHydroParamsUbo) == 5 * 16, "BiomeHydroParamsUbo: layout std140");
+static_assert(sizeof(BiomeHydroParamsUbo) == 6 * 16, "BiomeHydroParamsUbo: layout std140");
 
 inline BiomeHydroParamsUbo BuildBiomeHydroParamsUbo(const WorldGenParams& p, int macroEdgeCount) noexcept {
     BiomeHydroParamsUbo u;
@@ -81,6 +88,7 @@ inline BiomeHydroParamsUbo BuildBiomeHydroParamsUbo(const WorldGenParams& p, int
     u.fbmParams = {p.lacunarity, p.gain, p.moistureScale, p.meanderStrength};
     u.levels0   = {p.oceanLevel, p.swampLevel, p.beachMaxHeight, p.highMountainHeight};
     u.hydro0    = {p.riverWidthMax * 0.5f, p.riverDepth, p.bankWidth, p.marshSlopeThreshold};
+    u.erosion0  = {p.erosionStrength, p.ridgeSharpness, p.strataStrength, p.microReliefStrength};
     u.counts0   = {p.octaves, p.seed, macroEdgeCount, 0};
     return u;
 }

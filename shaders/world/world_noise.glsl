@@ -93,10 +93,14 @@ float fbmScaled(vec2 p, int octs, float wavelength) {
     return sum / max(norm, 1e-4);
 }
 
-// Hybride : grandes crêtes Ridged sur les premières octaves -> FBM doux continu sur les hautes octaves.
+// Hybride : grandes crêtes Ridged nettes sur les premières octaves -> FBM doux sur les hautes octaves.
 float ridgedMultifractal(vec2 p, int octs, float ridgeGain, float baseWavelength, out vec2 gradAcc) {
     const mat2  rotStep   = mat2(0.7986, -0.6018, 0.6018, 0.7986);
     const float texelSize = chunkTexelSize();
+
+    float sharp    = clamp((uRidgeSharpness - 0.3) / 1.7, 0.0, 1.0);
+    float epsS     = mix(0.022, 0.0025, sharp);
+    float expR     = mix(1.20, 1.75, sharp);
 
     mat2  rotAcc     = mat2(1.0);
     float sum        = 0.0;
@@ -108,22 +112,22 @@ float ridgedMultifractal(vec2 p, int octs, float ridgeGain, float baseWavelength
 
     for (int i = 0; i < octs; ++i) {
         // Anti-aliasing : évite le bruit plus fin que la grille du chunk
-        float aaFade = (i == 0) ? 1.0 : smoothstep(texelSize * 3.0, texelSize * 12.0, wavelength);
+        float aaFade = (i == 0) ? 1.0 : smoothstep(texelSize * 2.5, texelSize * 8.0, wavelength);
         if (aaFade <= 0.001) break;
 
         vec3  pg = perlinGrad(p);
         float v  = pg.x;
 
-        // Transition progressive : 1.0 = Ridged (octaves 0..1), 0.0 = FBM doux (octaves 4..10)
-        float ridgeMix = 1.0 - smoothstep(1.5, 3.5, float(i));
+        // Crêtes actives sur les 3–4 premières octaves (arêtes secondaires nettes) avant passage au FBM
+        float ridgeMix = 1.0 - smoothstep(2.0, 4.2, float(i));
 
-        // 1. Composante Ridged (exposant doux 1.35 comme ta capture de référence)
-        float s         = sqrt(v * v + 0.015);
-        float r         = clamp(1.0 - s * 1.10, 0.0, 1.0);
-        float ridgeVal  = pow(r, 1.35);
-        float dRidge    = (r > 1e-4) ? (-1.485 * pow(r, 0.35) * (v / s)) : 0.0;
+        // 1. Composante Ridged paramétrable (epsS petit = crête acérée, expR = flancs concaves)
+        float s         = sqrt(v * v + epsS);
+        float r         = clamp(1.0 - s * 1.12, 0.0, 1.0);
+        float ridgeVal  = pow(r, expR);
+        float dRidge    = (r > 1e-4) ? (-1.12 * expR * pow(r, max(expR - 1.0, 0.01)) * (v / s)) : 0.0;
 
-        // 2. Composante FBM douce (détails continus sans pics pointus)
+        // 2. Composante FBM douce (micro-aspérités continues sans pics artificiels)
         float smoothVal = clamp(v * 0.65 + 0.5, 0.0, 1.0);
         float dSmooth   = 0.65;
 
@@ -131,22 +135,96 @@ float ridgedMultifractal(vec2 p, int octs, float ridgeGain, float baseWavelength
         float dn = mix(dSmooth, dRidge, ridgeMix);
 
         gradAcc += transpose(rotAcc) * (dn * pg.yz) * aaFade;
-        float slopeDamp = 1.0 / (1.0 + 0.10 * dot(gradAcc, gradAcc));
+        float slopeDamp = 1.0 / (1.0 + 0.08 * dot(gradAcc, gradAcc));
 
-        // Le weight ne concentre que les grandes crêtes, jamais les hautes octaves
         float effWeight = mix(1.0, weight, ridgeMix);
         float signal    = n * effWeight * slopeDamp;
 
-        weight = clamp(ridgeVal * 1.45, 0.25, 1.0);
+        weight = clamp(ridgeVal * 1.50, 0.25, 1.0);
 
         sum        += signal * aaFade * amp;
         norm       += amp;
         p           = (rotStep * p) * uLacunarity;
         rotAcc      = rotStep * rotAcc;
-        amp        *= (i < 2) ? ridgeGain : (ridgeGain * 0.62);
+        amp        *= (i < 3) ? ridgeGain : (ridgeGain * 0.72);
         wavelength /= uLacunarity;
     }
     return sum / max(norm, 1e-4);
+}
+
+// Érosion hydraulique analytique par ondelettes cellulaires orientées (dendritique + ravines en V).
+// slopeGrad : vecteur vers le haut de la pente ; outRidgeMask : 1 sur arêtes d'interfluve, 0 dans les ravines.
+float analyticalErosion(vec2 worldPos, vec2 slopeGrad, float baseWavelength, int octs, out float outRidgeMask) {
+    float total      = 0.0;
+    float totalNorm  = 0.0;
+    float amp        = 1.0;
+    float wl         = max(baseWavelength, 8.0);
+    vec2  erosionGrad = vec2(0.0);
+
+    for (int o = 0; o < octs; ++o) {
+        float fade = octaveBandFade(wl);
+        if (fade <= 0.001) break;
+
+        // Chaque octave fine suit à la fois la grande pente et le gradient des ravines parentes (arborescence)
+        vec2  effSlope = slopeGrad + erosionGrad * 0.45;
+        float gLen     = length(effSlope);
+        vec2  flowDir  = (gLen > 1e-5) ? (effSlope / gLen) : vec2(1.0, 0.0);
+        vec2  across   = vec2(-flowDir.y, flowDir.x);
+
+        vec2 q  = worldPos / wl + vec2(3.7 * float(o), 9.1 * float(o));
+        vec2 ip = floor(q);
+        vec2 fp = fract(q);
+
+        float octVal  = 0.0;
+        vec2  octGrad = vec2(0.0);
+
+        for (int dy = -1; dy <= 1; ++dy) {
+            for (int dx = -1; dx <= 1; ++dx) {
+                vec2 cell = ip + vec2(float(dx), float(dy));
+                vec2 jit  = hash22(cell + vec2(17.3, 41.9)) * 0.30;
+                vec2 d    = (vec2(float(dx), float(dy)) + 0.5 + jit) - fp;
+                float r2  = dot(d, d);
+                if (r2 < 1.0) {
+                    float t  = 1.0 - r2;
+                    float w  = t * t;
+                    vec2  dw = 4.0 * t * d;  // d(w)/dq
+
+                    vec2  h     = hash22(cell + vec2(53.1, 11.7));
+                    vec2  dirO  = normalize(across + flowDir * (0.22 * h.x));
+                    float kFreq = 4.2 + 1.4 * abs(h.y);
+                    float ph    = dot(d, dirO) * kFreq + h.y * 1.6;
+                    float cph   = cos(ph);
+                    float sph   = sin(ph);
+                    // Profil asymétrique : ravine en V étroite (-1.25), interfluve convexe (+0.75)
+                    float prof      = cph - 0.25 * (2.0 * cph * cph - 1.0);
+                    float dprof_dph = sph * (cph - 1.0);
+
+                    octVal  += w * prof;
+                    octGrad += (dw * prof + w * dprof_dph * (-kFreq * dirO)) / wl;
+                }
+            }
+        }
+
+        total       += octVal * 0.65 * amp * fade;
+        totalNorm   += amp;
+        erosionGrad += octGrad * 0.65 * amp * fade * wl * 0.35;
+        wl          *= 0.52;
+        amp         *= 0.48;
+    }
+
+    float normVal = total / max(totalNorm, 1e-4);
+    outRidgeMask  = clamp(normVal * 0.5 + 0.5, 0.0, 1.0);
+    return normVal;
+}
+
+// Rebord rocheux / strates géologiques fracturées (asymétriques, warpées).
+float fracturedStrata(float h, vec2 worldPos, float scaleMeters) {
+    float s = max(scaleMeters, 4.0);
+    float warp = perlin(worldPos / 420.0) * 1.35 + fbmScaled(worldPos / 95.0, 2, 95.0) * 0.45;
+    float phase = h / s + warp;
+    float frac  = fract(phase);
+    float ledge = smoothstep(0.18, 0.42, frac) - 0.5 * smoothstep(0.65, 0.96, frac);
+    return ledge - 0.25;
 }
 
 // À appeler UNE seule fois par texel (terrain_fbm.comp) puis à passer aux fonctions de relief.
