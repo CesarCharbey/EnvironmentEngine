@@ -276,8 +276,17 @@ void main() {
         // --- Ambiant ---
         vec3 ambD, ambS;
         Ambient(s, P, V, vUv, shadowNoise, ambD, ambS);
-        vec3 caveBounce = s.diffuseColor * SkyAverage() * 0.012 * gCaveShade;
-        vec3 ambient    = (ambD + ambS) * uIblScale * mix(1.0, 0.05, gCaveShade) + caveBounce * uIblScale;
+        vec3  skyRef         = SkyAverage();
+        float caveHemi       = mix(0.58, 1.22, 0.5 + 0.5 * s.N.y);
+        float caveFacing     = mix(0.75, 1.20, clamp(dot(s.N, V), 0.0, 1.0));
+        float caveSculpt     = mix(0.45, 1.0, s.ao) * mix(0.50, 1.0, gSsao);
+        vec3  caveTint       = vec3(0.76, 0.86, 1.04);
+        vec3  caveDiffuseRad = skyRef * caveTint * (0.28 * caveHemi * caveFacing * caveSculpt);
+        float caveNoV        = max(dot(s.N, V), 1e-4);
+        vec3  caveFresnel    = s.f0 + (max(vec3(1.0 - s.roughness), s.f0) - s.f0) * pow(1.0 - caveNoV, 5.0);
+        vec3  caveSpec       = skyRef * caveTint * caveFresnel * (0.18 * caveSculpt * (1.0 - 0.55 * s.roughness));
+        vec3  caveAmbient    = (s.diffuseColor * caveDiffuseRad + caveSpec) * gCaveShade;
+        vec3  ambient        = (ambD + ambS) * uIblScale * mix(1.0, 0.08, gCaveShade) + caveAmbient * uIblScale;
 
         vec3 lit      = sunL + moonL + lightningL + ambient;
         vec3 fogged   = ApplyHeightFog(lit, P, rayDir, dist, sunShadow, moonShadow, shadowNoise);

@@ -165,7 +165,7 @@ void main() {
     vec3 skyEnv = uIblAvailable
                 ? textureLod(uIblPrefiltered, R, roughness * float(textureQueryLevels(uIblPrefiltered) - 1)).rgb
                 : SkyLuminanceAbove(R);
-    vec3 caveVaultEnv = SkyAverage() * vec3(0.014, 0.018, 0.024);
+    vec3 caveVaultEnv = SkyAverage() * vec3(0.12, 0.15, 0.21);
     vec3 env          = mix(skyEnv, caveVaultEnv, smoothstep(0.10, 0.70, caveShade));
 
     if (uWater.riverParams.w > 0.5 && uGBufferAvailable && dist < 1200.0 && roughness <= 0.35) {
@@ -199,7 +199,7 @@ void main() {
     vec3  Tview   = exp(-sigmaT * min(thickR, 1.0e3));
     vec3  Tdown   = exp(-sigmaT * min(depthV, 1.0e3));
     vec3  skyIrr  = (uIblAvailable ? texture(uIblIrradiance, up).rgb * PI : PI * SkyAverage()) * uIblScale
-                  * mix(1.0, 0.03, caveShade);
+                  * mix(1.0, 0.22, caveShade);
     vec3  inLight = (sunE * sunShadow * max(sunDir.y, 0.0) + moonE * moonShadow * max(moonDir.y, 0.0))
                   * (1.0 - kWaterF0) + skyIrr;
     vec3  scatter = sigmaS / max(sigmaT, vec3(1e-4)) * inLight / (4.0 * PI) * 0.5 * (1.0 - Tview);

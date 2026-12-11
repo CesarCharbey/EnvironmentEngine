@@ -81,7 +81,7 @@ void main() {
         PbrSample rock  = BlendPbrHeight(cliff, soil, smoothstep(0.32, 0.72, macroTex) * 0.45, 0.28);
 
         // Parois rocheuses un peu plus sombres en profondeur, accordées aux falaises près des portails
-        float depthDark = mix(0.62, 1.0, smoothstep(0.05, 0.85, skyVis));
+        float depthDark = mix(0.78, 1.0, smoothstep(0.05, 0.85, skyVis));
         albedo    = rock.albedo * depthDark;
         detailN   = rock.worldNormal;
         roughness = rock.roughness;
@@ -115,7 +115,7 @@ void main() {
     albedo    = albedo * mix(1.0, 0.52, wet * porous);
     roughness = mix(roughness, 0.22, wet);
 
-    float ao = mix(0.22, 1.0, skyVis) * texAo;
+    float ao = mix(0.65, 1.0, skyVis) * texAo;
 
     vec2 ndcCurr = fsIn.clipCurr.xy / fsIn.clipCurr.w;
     vec2 ndcPrev = fsIn.clipPrev.xy / fsIn.clipPrev.w;

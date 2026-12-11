@@ -73,11 +73,14 @@ void main() {
     }
 
     // Plancher physique diurne : évite que l'exposition ne s'ouvre trop quand la caméra ne regarde
-    // que le terrain ombragé en plein jour (disparaît naturellement la nuit, modulé sous couverture dense).
-    float sunY     = max(uEnv.sunDirIlluminance.y, 0.0);
-    float floorLum = 0.15 * uEnv.sunDirIlluminance.w * max(uSunScale, 0.0) * sunY
-                   * (1.0 - 0.75 * clamp(uEnv.weatherExtra.x, 0.0, 1.0)) / 3.14159265;
-    targetLum = max(targetLum, floorLum);
+    // que le terrain ombragé en plein jour (disparaît naturellement la nuit, modulé sous couverture dense,
+    // et assoupli en grotte quand toute l'image reste très sombre).
+    float sunY           = max(uEnv.sunDirIlluminance.y, 0.0);
+    float floorLum       = 0.15 * uEnv.sunDirIlluminance.w * max(uSunScale, 0.0) * sunY
+                         * (1.0 - 0.75 * clamp(uEnv.weatherExtra.x, 0.0, 1.0)) / 3.14159265;
+    float darkRatio      = floorLum > 1e-4 ? (targetLum / floorLum) : 1.0;
+    float caveFloorScale = mix(0.11, 1.0, smoothstep(0.015, 0.095, darkRatio));
+    targetLum            = max(targetLum, floorLum * caveFloorScale);
 
     float adapted = targetLum;
     if (uExposureHist.initialized == 0u || uReset) {
