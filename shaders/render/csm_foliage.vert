@@ -18,6 +18,7 @@ uniform mat4  uLightViewProj;
 uniform vec3  uChunkOffset;
 uniform float uWindStrength;
 uniform vec4  uArchetypeHeights;
+uniform vec4  uFoliageFade;
 uniform uvec4 uArchetypeFromAsset;
 
 vec3 EvaluateWind(vec3 localPos, vec2 stableXZ, vec3 localNormal, int archetype, float scale,
@@ -80,10 +81,23 @@ void main() {
     int   archetype = clamp(int(inst.params.y + 0.5), 0, 3);
     int   variant   = int(inst.params.z + 0.5);
     float instRand  = inst.params.w;
-    float scale     = inst.positionScale.w;
 
-    vec3 local = aPos;
-    vec3 n     = normalize(aNormal);
+    vec3  basePos  = uChunkOffset + inst.positionScale.xyz;
+    float distCam  = length(basePos - envCameraPosition());
+    float distFade = 1.0 - smoothstep(uFoliageFade.z, uFoliageFade.w, distCam);
+    if (archetype == FOLIAGE_GRASS) {
+        distFade = 1.0 - smoothstep(uFoliageFade.x, uFoliageFade.y, distCam);
+    } else if (archetype == FOLIAGE_SHRUB) {
+        distFade = 1.0 - smoothstep(320.0, 460.0, distCam);
+    }
+    if (distFade <= 0.002) {
+        gl_Position = vec4(2.0, 2.0, 2.0, 1.0);
+        return;
+    }
+
+    float scale = inst.positionScale.w * distFade;
+    vec3  local = aPos;
+    vec3  n     = normalize(aNormal);
 
     if (archetype == FOLIAGE_TREE && uArchetypeFromAsset[2] == 0u) {
         if (variant == 0) {
@@ -113,7 +127,6 @@ void main() {
     local = vec3(cy * local.x - sy * local.z, local.y, sy * local.x + cy * local.z);
     n     = normalize(vec3(cy * n.x - sy * n.z, n.y, sy * n.x + cy * n.z));
 
-    vec3 basePos  = uChunkOffset + inst.positionScale.xyz;
     vec2 stableXZ = mod(basePos.xz + vec2(uEnv.originChunk.xy) * CHUNK_SIZE_METERS, 4096.0);
     vec3 disp     = EvaluateWind(local, stableXZ, n, archetype, scale, instRand,
                                  aColorWind.a, aFoliageMeta.x, envTime());

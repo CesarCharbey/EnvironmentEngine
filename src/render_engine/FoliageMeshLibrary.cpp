@@ -285,10 +285,10 @@ void AppendScallopedCanopyTier(FoliageMeshData& mesh, float yBase, float yTop, f
     {
         FoliageMeshVertex bc{};
         bc.position    = {0.0f, yBase + 0.18f, 0.0f};
-        bc.normal      = {0.0f, -1.0f, 0.0f};
+        bc.normal      = {0.0f, -0.35f, 0.0f};
         bc.uv          = {0.5f, 0.0f};
-        bc.colorWind   = {color * 0.62f, std::pow(std::clamp(yBase / maxHeightForWind, 0.0f, 1.0f), 1.4f) * 0.5f};
-        bc.foliageMeta = {1.0f, 0.42f};
+        bc.colorWind   = {color * 0.78f, std::pow(std::clamp(yBase / maxHeightForWind, 0.0f, 1.0f), 1.4f) * 0.5f};
+        bc.foliageMeta = {1.0f, 0.65f};
         mesh.vertices.push_back(bc);
     }
 
@@ -338,13 +338,12 @@ FoliageMeshData BuildGrassMesh() {
             const float     bendR  = leanOut * (t * t);
             const float     y      = bladeH * (t - 0.16f * t * t);
             const glm::vec3 center = root + dirOut * bendR + glm::vec3(0.0f, y, 0.0f);
-            const glm::vec3 n = glm::normalize(glm::vec3(dirOut.x * (0.25f + 0.45f * t), 0.85f,
-                                                         dirOut.z * (0.25f + 0.45f * t)));
+            const glm::vec3 n = glm::normalize(glm::vec3(dirOut.x * 0.18f, 0.96f, dirOut.z * 0.18f));
 
-            const glm::vec3 col = glm::mix(glm::vec3(0.45f, 0.58f, 0.40f),
+            const glm::vec3 col = glm::mix(glm::vec3(0.68f, 0.72f, 0.52f),
                                            glm::vec3(0.95f, 1.00f, 0.88f), t);
             const float wgt = std::pow(t, 1.65f);
-            const float ao  = 0.55f + 0.45f * t;
+            const float ao  = 0.80f + 0.20f * t;
 
             if (row < segs) {
                 for (int k = 0; k < 2; ++k) {
@@ -508,8 +507,9 @@ FoliageMeshData BuildTreeLod1Mesh() {
         {0.44f, 0.22f, 0.05f},
         5, bark, 0.0f, maxH, 0.42f);
 
-    AppendScallopedCanopyTier(mesh, 2.75f, 6.40f, 2.90f, 6, 41u, leafTint * 0.94f, maxH);
-    AppendScallopedCanopyTier(mesh, 5.40f, 9.95f, 2.00f, 6, 83u, leafTint * 1.02f, maxH);
+    AppendScallopedCanopyTier(mesh, 2.75f, 5.95f, 2.85f, 6, 41u, leafTint * 0.94f, maxH);
+    AppendScallopedCanopyTier(mesh, 4.85f, 8.05f, 2.20f, 6, 83u, leafTint, maxH);
+    AppendScallopedCanopyTier(mesh, 6.85f, 9.95f, 1.38f, 6, 127u, leafTint * 1.05f, maxH);
 
     ComputeMeshBoundsAndHeight(mesh);
     return mesh;

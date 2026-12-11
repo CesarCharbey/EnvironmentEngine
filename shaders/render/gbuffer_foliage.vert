@@ -23,6 +23,7 @@ layout(std430, binding = SSBO_FoliageInstances) readonly buffer FoliageInstanceB
 uniform vec3  uChunkOffset;          // coin du chunk relatif à l'origine de rendu (m)
 uniform float uWindStrength;         // multiplicateur global du vent
 uniform vec4  uArchetypeHeights;     // hauteurs de référence des 4 meshes
+uniform vec4  uFoliageFade;          // x=grassStart, y=grassEnd, z=farStart, w=farEnd
 uniform uvec4 uArchetypeFromAsset;   // 1 si .obj custom chargé, 0 sinon
 
 out VS_OUT {
@@ -111,10 +112,23 @@ void main() {
     int   archetype = clamp(int(inst.params.y + 0.5), 0, 3);
     int   variant   = int(inst.params.z + 0.5);
     float instRand  = inst.params.w;
-    float scale     = inst.positionScale.w;
 
-    vec3 local = aPos;
-    vec3 n     = normalize(aNormal);
+    vec3  basePos  = uChunkOffset + inst.positionScale.xyz;
+    float distCam  = length(basePos - envCameraPosition());
+    float distFade = 1.0 - smoothstep(uFoliageFade.z, uFoliageFade.w, distCam);
+    if (archetype == FOLIAGE_GRASS) {
+        distFade = 1.0 - smoothstep(uFoliageFade.x, uFoliageFade.y, distCam);
+    } else if (archetype == FOLIAGE_SHRUB) {
+        distFade = 1.0 - smoothstep(320.0, 460.0, distCam);
+    }
+    if (distFade <= 0.002) {
+        gl_Position = vec4(2.0, 2.0, 2.0, 1.0);
+        return;
+    }
+
+    float scale = inst.positionScale.w * distFade;
+    vec3  local = aPos;
+    vec3  n     = normalize(aNormal);
 
     // Subtile morphologie par variante sur l'arbre procédural (laisse intacts les .obj custom)
     if (archetype == FOLIAGE_TREE && uArchetypeFromAsset[2] == 0u) {
@@ -146,12 +160,9 @@ void main() {
     local = vec3(cy * local.x - sy * local.z, local.y, sy * local.x + cy * local.z);
     n     = normalize(vec3(cy * n.x - sy * n.z, n.y, sy * n.x + cy * n.z));
 
-    vec3 basePos  = uChunkOffset + inst.positionScale.xyz;
-    vec2 stableXZ = mod(basePos.xz + vec2(uEnv.originChunk.xy) * CHUNK_SIZE_METERS, 4096.0);
-
+    vec2  stableXZ   = mod(basePos.xz + vec2(uEnv.originChunk.xy) * CHUNK_SIZE_METERS, 4096.0);
     float windWeight = aColorWind.a;
     float leafMask   = aFoliageMeta.x;
-    float distCam    = length(basePos - envCameraPosition());
 
     vec3 dispCurr = vec3(0.0), tiltCurr = vec3(0.0), dispPrev = vec3(0.0), tiltPrev = vec3(0.0);
     if (distCam < 240.0) {

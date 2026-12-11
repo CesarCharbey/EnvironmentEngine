@@ -388,7 +388,7 @@ private:
     float riverBankMargin_      = 2.2f;
     float minScale_             = 0.72f;
     float maxScale_             = 1.32f;
-    float lodDistance_          = 640.0f;
+    float lodDistance_          = 840.0f;
     int   seed_                 = 4242;
     int   maxChunksPerFrame_    = 4;
     // Densité relative par biome (lignes) et archétype (colonnes : herbe, buisson, arbre, rocher).

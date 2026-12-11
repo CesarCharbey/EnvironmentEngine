@@ -178,6 +178,7 @@ struct LightingShared {
         glm::uvec4 firstIndicesLod1{0u};
         glm::ivec4 baseVerticesLod1{0};
         glm::vec4  archHeights{1.0f};
+        glm::vec4  fadeDistances{130.0f, 202.0f, 580.0f, 760.0f};
         glm::uvec4 fromAsset{0u};
         bool       valid = false;
     };

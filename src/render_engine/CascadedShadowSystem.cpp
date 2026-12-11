@@ -287,6 +287,7 @@ public:
         const GLint  fLocWind      = glGetUniformLocation(fPid, "uWindStrength");
         const GLint  fLocHeights   = glGetUniformLocation(fPid, "uArchetypeHeights");
         const GLint  fLocFromAsset = glGetUniformLocation(fPid, "uArchetypeFromAsset");
+        const GLint  fLocFade      = glGetUniformLocation(fPid, "uFoliageFade");
 
         // Patch des commandes indirectes de végétation sur SSBO_FoliageVisible : LOD0 en cascade 0, LOD1 en cascades 1-2.
         chunkLod0Slot_.assign(chunks_.size(), ~0u);
@@ -405,6 +406,7 @@ public:
                 if (fLocWind >= 0) glProgramUniform1f(fPid, fLocWind, (c < 2) ? windStrength_ : 0.0f);
                 if (fLocHeights >= 0) glProgramUniform4fv(fPid, fLocHeights, 1, &sh.foliageMeshes.archHeights.x);
                 if (fLocFromAsset >= 0) glProgramUniform4uiv(fPid, fLocFromAsset, 1, &sh.foliageMeshes.fromAsset.x);
+                if (fLocFade >= 0) glProgramUniform4fv(fPid, fLocFade, 1, &sh.foliageMeshes.fadeDistances.x);
 
                 glBindVertexArray(sh.foliageMeshes.vao);
                 foliagePatchedCmds_.Bind(GL_DRAW_INDIRECT_BUFFER);

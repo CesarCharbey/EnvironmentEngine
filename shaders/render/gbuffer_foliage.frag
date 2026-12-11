@@ -50,7 +50,7 @@ vec3 BiomeFoliageTint(int archetype, int variant) {
     // Herbe
     if (variant == 1) return vec3(0.195, 0.180, 0.075);      // touffe sèche / dune
     if (variant == 2) return vec3(0.095, 0.175, 0.055);      // roseaux / herbe humide
-    return vec3(0.105, 0.225, 0.048);                        // herbe verte
+    return vec3(0.145, 0.185, 0.055);                        // herbe verte harmonisee au sol PBR
 }
 
 void main() {
@@ -67,7 +67,7 @@ void main() {
     albedo *= varTint;
 
     float roughness = (fsIn.archetype == FOLIAGE_ROCK) ? 0.82 : (fsIn.leafMask > 0.5 ? 0.86 : 0.93);
-    float bendUp    = fsIn.leafMask * 0.42;  // feuillage plus doux vers +Y ; écorce et roche nets
+    float bendUp    = (fsIn.archetype == FOLIAGE_GRASS) ? 0.78 : (fsIn.leafMask * 0.50);  // herbe alignee au sol ; houppier adouci
 
     vec3 geomN = normalize(fsIn.normal);
     if (!gl_FrontFacing) geomN = -geomN;

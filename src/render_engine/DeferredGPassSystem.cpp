@@ -416,9 +416,17 @@ public:
 
                 // 2. Tirage G-Buffer instancié (sans culling dos pour les brins d'herbe simple face)
                 glDisable(GL_CULL_FACE);
+                const float     grassEnd   = std::max(foliageLodDistance_ - 8.0f, 32.0f);
+                const float     grassStart = std::min(foliageLodDistance_ * 0.62f, grassEnd - 16.0f);
+                const float     farEnd     = std::max(grassEnd + 40.0f, std::min(760.0f, foliageDrawDistance_ - 40.0f));
+                const float     farStart   = std::min(580.0f, farEnd * 0.76f);
+                const glm::vec4 fadeDist(grassStart, grassEnd, farStart, farEnd);
+                SharedLighting().foliageMeshes.fadeDistances = fadeDist;
+
                 foliageProg_->Use();
                 foliageProg_->Set("uWindStrength", windStrength_);
                 foliageProg_->Set("uArchetypeHeights", msh.archHeights);
+                foliageProg_->Set("uFoliageFade", fadeDist);
                 const GLuint fPid = foliageProg_->Id();
                 if (const GLint loc = foliageProg_->UniformLocation("uArchetypeFromAsset"); loc >= 0) {
                     glProgramUniform4uiv(fPid, loc, 1, &msh.fromAsset.x);
@@ -621,8 +629,8 @@ private:
     int   terrainGridResolution_ = 128;
     float lodDistances_[3]       = {256.0f, 768.0f, 2048.0f};
     float skirtDepth_            = 8.0f;
-    float foliageDrawDistance_   = 720.0f;
-    float foliageLodDistance_    = 160.0f;
+    float foliageDrawDistance_   = 960.0f;
+    float foliageLodDistance_    = 210.0f;
     float windStrength_          = 1.0f;
     bool  useTerrainTextures_    = true;
     float terrainTileScale_      = 10.0f;

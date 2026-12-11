@@ -167,6 +167,13 @@ vec3 ShadeSky(vec3 rayDir) {
 
 
 
+vec3 FoliageTranslucency(Surface s, vec3 V, vec3 L, vec3 E) {
+    float back  = pow(clamp(dot(V, -L), 0.0, 1.0), 3.0) * 0.55;
+    float wrap  = clamp(dot(-s.N, L), 0.0, 1.0) * 0.25 + clamp((dot(s.N, L) + 0.5) / 1.5, 0.0, 1.0) * 0.16;
+    vec3  tint  = s.diffuseColor * vec3(1.22, 1.32, 0.55) / PI;
+    return tint * E * (back + wrap) * 0.48;
+}
+
 void main() {
     float depth = uGBufferAvailable ? texture(uGDepth, vUv).r : 0.0;
 
@@ -198,6 +205,8 @@ void main() {
         s.N         = normalize(gNormalRaw);
         s.roughness = gM.r;
         s.metal     = gM.g;
+        int  matId     = int(gM.a * 255.0 + 0.5);
+        bool isFoliage = (matId >= 16 && matId <= 18);  // herbe, buisson, arbre (translucidite SSS)
 
         // --- Météo de surface ---
         // L'humidité (albédo assombri, rugosité, flaques, ondes) et la neige sont déjà dans le G-Buffer :
@@ -220,28 +229,30 @@ void main() {
         // Ombres portées :
         //  * CSM haute résolution 2048² (0..500 m : terrain + arbres/buissons/rochers + vent) + contact ;
         //  * au-delà (ou si CSM inactif) : cône VXGI + TerrainMacroShadow (10–20 km).
-        bool  sunLit      = sunDir.y  > -0.01 && dot(s.N, sunDir)  > 0.0;
-        bool  moonLit     = moonDir.y > -0.01 && dot(s.N, moonDir) > 0.0;
+        bool  sunLit      = sunDir.y  > -0.01 && (isFoliage || dot(s.N, sunDir)  > 0.0);
+        bool  moonLit     = moonDir.y > -0.01 && (isFoliage || dot(s.N, moonDir) > 0.0);
         float sunCloud    = sunLit  ? CloudShadow(P, sunDir)  : 0.0;
         float moonCloud   = moonLit ? CloudShadow(P, moonDir) : 0.0;
         float shadowNoise = InterleavedGradientNoise(vUv * uEnv.viewportSize.xy);
         float caveDirectVis = 1.0 - smoothstep(0.05, 0.50, gCaveShade);
+        vec3  shSunN  = (isFoliage && dot(s.N, sunDir)  < 0.0) ? sunDir  : s.N;
+        vec3  shMoonN = (isFoliage && dot(s.N, moonDir) < 0.0) ? moonDir : s.N;
         int   csmCascade  = -1;
         float sunShadow   = 0.0;
         if (sunLit && caveDirectVis > 0.001 && (sunCloud > 0.001 || uDebugView == 9 || uDebugView == 12)) {
             if (uCsmAvailable && dot(sunDir, uCsmLightDir) > 0.99) {
-                sunShadow = CascadedShadow(P, s.N, sunDir, dist, shadowNoise, csmCascade);
-                if (sunShadow > 0.001) sunShadow = min(sunShadow, ContactShadow(P, s.N, sunDir, dist, shadowNoise));
-                if (sunShadow > 0.001) sunShadow = min(sunShadow, TerrainMacroShadow(P + s.N * 1.5, sunDir, uTerrainShadowTexel * 0.45));
+                sunShadow = CascadedShadow(P, shSunN, sunDir, dist, shadowNoise, csmCascade);
+                if (sunShadow > 0.001) sunShadow = min(sunShadow, ContactShadow(P, shSunN, sunDir, dist, shadowNoise));
+                if (sunShadow > 0.001) sunShadow = min(sunShadow, TerrainMacroShadow(P + shSunN * 1.5, sunDir, uTerrainShadowTexel * 0.45));
                 if (sunShadow > 0.001 && (csmCascade < 0 || dist > uLight.csmSplits.z * 0.85)) {
-                    float voxVis = VoxelShadow(P, s.N, sunDir, shadowNoise);
+                    float voxVis = VoxelShadow(P, shSunN, sunDir, shadowNoise);
                     float wFar   = csmCascade < 0 ? 1.0 : smoothstep(uLight.csmSplits.z * 0.85, uLight.csmSplits.z, dist);
                     sunShadow    = min(sunShadow, mix(1.0, voxVis, wFar));
                 }
             } else {
-                sunShadow = ComputeTerrainAndContactShadow(P, s.N, sunDir, vUv);
-                if (sunShadow > 0.001) sunShadow = min(sunShadow, VoxelShadow(P, s.N, sunDir, shadowNoise));
-                if (sunShadow > 0.001) sunShadow = min(sunShadow, TerrainMacroShadow(P + s.N * 1.5, sunDir, uTerrainShadowTexel * 0.45));
+                sunShadow = ComputeTerrainAndContactShadow(P, shSunN, sunDir, vUv);
+                if (sunShadow > 0.001) sunShadow = min(sunShadow, VoxelShadow(P, shSunN, sunDir, shadowNoise));
+                if (sunShadow > 0.001) sunShadow = min(sunShadow, TerrainMacroShadow(P + shSunN * 1.5, sunDir, uTerrainShadowTexel * 0.45));
             }
         }
         float moonShadow = 0.0;
@@ -250,17 +261,17 @@ void main() {
         if (moonRelevant) {
             if (uCsmAvailable && dot(moonDir, uCsmLightDir) > 0.99) {
                 int mCas = -1;
-                moonShadow = CascadedShadow(P, s.N, moonDir, dist, shadowNoise, mCas);
+                moonShadow = CascadedShadow(P, shMoonN, moonDir, dist, shadowNoise, mCas);
                 if (csmCascade < 0) csmCascade = mCas;
-                if (moonShadow > 0.001) moonShadow = min(moonShadow, ContactShadow(P, s.N, moonDir, dist, shadowNoise));
-                if (moonShadow > 0.001) moonShadow = min(moonShadow, TerrainMacroShadow(P + s.N * 1.5, moonDir, uTerrainShadowTexel * 0.45));
+                if (moonShadow > 0.001) moonShadow = min(moonShadow, ContactShadow(P, shMoonN, moonDir, dist, shadowNoise));
+                if (moonShadow > 0.001) moonShadow = min(moonShadow, TerrainMacroShadow(P + shMoonN * 1.5, moonDir, uTerrainShadowTexel * 0.45));
                 if (moonShadow > 0.001 && mCas < 0) {
-                    moonShadow = min(moonShadow, VoxelShadow(P, s.N, moonDir, shadowNoise));
+                    moonShadow = min(moonShadow, VoxelShadow(P, shMoonN, moonDir, shadowNoise));
                 }
             } else {
-                moonShadow = ComputeTerrainAndContactShadow(P, s.N, moonDir, vUv);
-                if (moonShadow > 0.001) moonShadow = min(moonShadow, VoxelShadow(P, s.N, moonDir, shadowNoise));
-                if (moonShadow > 0.001) moonShadow = min(moonShadow, TerrainMacroShadow(P + s.N * 1.5, moonDir, uTerrainShadowTexel * 0.45));
+                moonShadow = ComputeTerrainAndContactShadow(P, shMoonN, moonDir, vUv);
+                if (moonShadow > 0.001) moonShadow = min(moonShadow, VoxelShadow(P, shMoonN, moonDir, shadowNoise));
+                if (moonShadow > 0.001) moonShadow = min(moonShadow, TerrainMacroShadow(P + shMoonN * 1.5, moonDir, uTerrainShadowTexel * 0.45));
             }
         }
         sunShadow  *= caveDirectVis;
@@ -269,8 +280,10 @@ void main() {
                    * sunCloud * sunShadow * uSunScale;
         vec3 moonE = MoonIlluminanceTOA() * LightTransmittance(P.y, moonDir, MoonAngularRadius())
                    * moonCloud * moonShadow * uMoonScale;
-        vec3 sunL       = DirectLight(s, V, sunDir, sunE);
-        vec3 moonL      = DirectLight(s, V, moonDir, moonE);
+        vec3 sunL       = DirectLight(s, V, sunDir, sunE)
+                        + (isFoliage ? FoliageTranslucency(s, V, sunDir, sunE) : vec3(0.0));
+        vec3 moonL      = DirectLight(s, V, moonDir, moonE)
+                        + (isFoliage ? FoliageTranslucency(s, V, moonDir, moonE) * 0.35 : vec3(0.0));
         vec3 lightningL = LightningDirect(s, P, V) * caveDirectVis;
 
         // --- Ambiant ---

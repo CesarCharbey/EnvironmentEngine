@@ -63,52 +63,73 @@ vec3 DecodeTangentNormal(vec2 xy, float strength) {
     return normalize(vec3(g, z));
 }
 
-/// Échantillon PBR planaire avec dual-scale anti-tiling (rotation 37° sur la couche macro).
+/// Échantillon PBR planaire 3-échelles anti-tiling (proche -> 2.9x tourné 37° -> 11.5x tourné -23°).
 PbrSample SamplePlanarPbr(sampler2DArray texArr, int matId, vec2 absXZ, vec2 dPosX_xz, vec2 dPosY_xz,
                           vec3 surfN, float tileSize, float distMeters, float normalStrength) {
     float layerA = float(matId * 2);
     float layerN = float(matId * 2 + 1);
 
-    // Rotation de ~37 degrés pour briser toute périodicité à longue distance
-    const mat2 kRot = mat2(0.7986355, -0.6018150, 0.6018150, 0.7986355);
-    const mat2 kInvRot = mat2(0.7986355, 0.6018150, -0.6018150, 0.7986355);
+    // Rotations 37° et -23° pour briser toute périodicité à moyenne et longue distance
+    const mat2 kRot1    = mat2(0.7986355, -0.6018150, 0.6018150, 0.7986355);
+    const mat2 kInvRot1 = mat2(0.7986355,  0.6018150, -0.6018150, 0.7986355);
+    const mat2 kRot2    = mat2(0.9205049,  0.3907311, -0.3907311, 0.9205049);
+    const mat2 kInvRot2 = mat2(0.9205049, -0.3907311,  0.3907311, 0.9205049);
 
     float macroNoise = TerrainMacroFbm(absXZ * 0.55);
-    float distFar    = smoothstep(45.0, 190.0, distMeters);
-    float farBlend   = clamp(mix(mix(0.22, 0.72, macroNoise), 1.0, distFar), 0.0, 1.0);
-    // Effacement progressif des micro-normales au loin pour limiter l'aliasing sans TAA
-    float nrmFade    = normalStrength * (1.0 - 0.55 * smoothstep(90.0, 420.0, distMeters));
+    float nrmFade    = normalStrength * (1.0 - 0.35 * smoothstep(140.0, 900.0, distMeters));
 
     vec4 col0 = vec4(0.0), nrm0 = vec4(0.5, 0.5, 0.85, 1.0);
     vec4 col1 = vec4(0.0), nrm1 = vec4(0.5, 0.5, 0.85, 1.0);
+    float blendT = 0.0;
+    mat2  invR0  = mat2(1.0);
+    mat2  invR1  = kInvRot1;
 
-    float invFar = 1.0 / max(tileSize * 2.9, 0.5);
-    vec2  uv1    = kRot * (absXZ * invFar) + vec2(0.37, 0.61);
-    vec2  ddx1   = kRot * (dPosX_xz * invFar);
-    vec2  ddy1   = kRot * (dPosY_xz * invFar);
-    col1         = textureGrad(texArr, vec3(uv1, layerA), ddx1, ddy1);
-    nrm1         = textureGrad(texArr, vec3(uv1, layerN), ddx1, ddy1);
+    if (distMeters < 140.0) {
+        blendT = clamp(mix(mix(0.20, 0.70, macroNoise), 1.0, smoothstep(35.0, 135.0, distMeters)), 0.0, 1.0);
+        float invS1 = 1.0 / max(tileSize * 2.9, 0.5);
+        vec2  uv1   = kRot1 * (absXZ * invS1) + vec2(0.37, 0.61);
+        col1        = textureGrad(texArr, vec3(uv1, layerA), kRot1 * (dPosX_xz * invS1), kRot1 * (dPosY_xz * invS1));
+        nrm1        = textureGrad(texArr, vec3(uv1, layerN), kRot1 * (dPosX_xz * invS1), kRot1 * (dPosY_xz * invS1));
 
-    if (farBlend < 0.96) {
-        float invNear = 1.0 / max(tileSize, 0.25);
-        vec2  uv0     = absXZ * invNear;
-        vec2  ddx0    = dPosX_xz * invNear;
-        vec2  ddy0    = dPosY_xz * invNear;
-        col0          = textureGrad(texArr, vec3(uv0, layerA), ddx0, ddy0);
-        nrm0          = textureGrad(texArr, vec3(uv0, layerN), ddx0, ddy0);
+        if (blendT < 0.96) {
+            float invS0 = 1.0 / max(tileSize, 0.25);
+            vec2  uv0   = absXZ * invS0;
+            col0        = textureGrad(texArr, vec3(uv0, layerA), dPosX_xz * invS0, dPosY_xz * invS0);
+            nrm0        = textureGrad(texArr, vec3(uv0, layerN), dPosX_xz * invS0, dPosY_xz * invS0);
+        } else {
+            col0 = col1;
+            nrm0 = nrm1;
+        }
     } else {
-        col0 = col1;
-        nrm0 = nrm1;
+        float tMid = smoothstep(140.0, 250.0, distMeters) * mix(0.35, 0.78, macroNoise);
+        blendT     = clamp(mix(tMid, 1.0, smoothstep(260.0, 480.0, distMeters)), 0.0, 1.0);
+        invR0      = kInvRot1;
+        invR1      = kInvRot2;
+
+        float invS2 = 1.0 / max(tileSize * 11.5, 1.0);
+        vec2  uv2   = kRot2 * (absXZ * invS2) + vec2(0.73, -0.41);
+        col1        = textureGrad(texArr, vec3(uv2, layerA), kRot2 * (dPosX_xz * invS2), kRot2 * (dPosY_xz * invS2));
+        nrm1        = textureGrad(texArr, vec3(uv2, layerN), kRot2 * (dPosX_xz * invS2), kRot2 * (dPosY_xz * invS2));
+
+        if (blendT < 0.96) {
+            float invS1 = 1.0 / max(tileSize * 2.9, 0.5);
+            vec2  uv1   = kRot1 * (absXZ * invS1) + vec2(0.37, 0.61);
+            col0        = textureGrad(texArr, vec3(uv1, layerA), kRot1 * (dPosX_xz * invS1), kRot1 * (dPosY_xz * invS1));
+            nrm0        = textureGrad(texArr, vec3(uv1, layerN), kRot1 * (dPosX_xz * invS1), kRot1 * (dPosY_xz * invS1));
+        } else {
+            col0 = col1;
+            nrm0 = nrm1;
+        }
     }
 
-    vec3  alb    = mix(PbrSrgbToLinear(col0.rgb), PbrSrgbToLinear(col1.rgb), farBlend);
-    float height = mix(col0.a, col1.a, farBlend);
-    float rough  = clamp(mix(nrm0.b, nrm1.b, farBlend), 0.08, 1.0);
-    float ao     = clamp(mix(nrm0.a, nrm1.a, farBlend), 0.35, 1.0);
+    vec3  alb    = mix(PbrSrgbToLinear(col0.rgb), PbrSrgbToLinear(col1.rgb), blendT);
+    float height = mix(col0.a, col1.a, blendT);
+    float rough  = clamp(mix(nrm0.b, nrm1.b, blendT), 0.08, 1.0);
+    float ao     = clamp(mix(nrm0.a, nrm1.a, blendT), 0.35, 1.0);
 
-    vec2 txy0 = (nrm0.rg * 2.0 - 1.0);
-    vec2 txy1 = kInvRot * (nrm1.rg * 2.0 - 1.0);
-    vec2 txy  = mix(txy0, txy1, farBlend) * nrmFade;
+    vec2 txy0 = invR0 * (nrm0.rg * 2.0 - 1.0);
+    vec2 txy1 = invR1 * (nrm1.rg * 2.0 - 1.0);
+    vec2 txy  = mix(txy0, txy1, blendT) * nrmFade;
     vec3 tn   = normalize(vec3(txy, sqrt(max(1.0 - clamp(dot(txy, txy), 0.0, 0.96), 0.04))));
 
     // Repère tangent monde aligné sur (X, Z), protégé contre surfN = (+/-1, 0, 0)
@@ -295,6 +316,21 @@ PbrSample SampleBiomeGroundPbr(sampler2DArray texArr, int biome, vec2 absXZ, vec
             PbrSample l = SamplePlanarPbr(texArr, MAT_LEAVES, absXZ, dPosX_xz, dPosY_xz, surfN, tileSize * 0.85, distMeters, normalStrength);
             f = BlendPbrHeight(f, l, leafPatch * 0.75, 0.25);
         }
+        if (distMeters > 340.0) {
+            float canopyT = smoothstep(340.0, 660.0, distMeters) * (1.0 - smoothstep(0.26, 0.46, 1.0 - surfN.y));
+            if (canopyT > 0.01) {
+                float crown   = PbrValueNoise(absXZ * 0.11);
+                float grove   = PbrValueNoise(absXZ * 0.022 + vec2(11.3, -7.1));
+                float cluster = smoothstep(0.22, 0.72, grove * 0.65 + crown * 0.35) * canopyT;
+                vec3  canCol  = mix(vec3(0.032, 0.088, 0.036), vec3(0.068, 0.145, 0.044), crown);
+                float gx      = PbrValueNoise(absXZ * 0.11 + vec2(0.35, 0.0)) - crown;
+                float gz      = PbrValueNoise(absXZ * 0.11 + vec2(0.0, 0.35)) - crown;
+                f.albedo      = mix(f.albedo, canCol, cluster);
+                f.roughness   = mix(f.roughness, 0.88, cluster);
+                f.ao          = mix(f.ao, mix(0.55, 0.95, crown), cluster);
+                f.worldNormal = normalize(f.worldNormal - vec3(gx, 0.0, gz) * (2.8 * cluster));
+            }
+        }
         return f;
     }
     if (biome == BIOME_JUNGLE) {
@@ -303,9 +339,25 @@ PbrSample SampleBiomeGroundPbr(sampler2DArray texArr, int biome, vec2 absXZ, vec
         if (leafW > 0.04) {
             PbrSample l = SamplePlanarPbr(texArr, MAT_LEAVES, absXZ, dPosX_xz, dPosY_xz, surfN, tileSize * 0.9, distMeters, normalStrength);
             l.albedo *= vec3(0.78, 1.05, 0.72);
-            return BlendPbrHeight(f, l, leafW, 0.28);
+            f = BlendPbrHeight(f, l, leafW, 0.28);
+        } else {
+            f.albedo *= vec3(0.86, 1.02, 0.80);
         }
-        f.albedo *= vec3(0.86, 1.02, 0.80);
+        if (distMeters > 340.0) {
+            float canopyT = smoothstep(340.0, 660.0, distMeters) * (1.0 - smoothstep(0.26, 0.46, 1.0 - surfN.y));
+            if (canopyT > 0.01) {
+                float crown   = PbrValueNoise(absXZ * 0.11);
+                float grove   = PbrValueNoise(absXZ * 0.022 + vec2(11.3, -7.1));
+                float cluster = smoothstep(0.18, 0.68, grove * 0.60 + crown * 0.40) * canopyT;
+                vec3  canCol  = mix(vec3(0.028, 0.105, 0.034), vec3(0.065, 0.175, 0.045), crown);
+                float gx      = PbrValueNoise(absXZ * 0.11 + vec2(0.35, 0.0)) - crown;
+                float gz      = PbrValueNoise(absXZ * 0.11 + vec2(0.0, 0.35)) - crown;
+                f.albedo      = mix(f.albedo, canCol, cluster);
+                f.roughness   = mix(f.roughness, 0.86, cluster);
+                f.ao          = mix(f.ao, mix(0.55, 0.95, crown), cluster);
+                f.worldNormal = normalize(f.worldNormal - vec3(gx, 0.0, gz) * (2.8 * cluster));
+            }
+        }
         return f;
     }
     if (biome == BIOME_SWAMP) {
@@ -383,8 +435,33 @@ TerrainMaterial EvaluateTerrainPbr(sampler2DArray texArr, sampler2D heightNormal
         }
     }
 
+    // Lissage organique ±9 m sur les frontières de biomes pour supprimer les découpes nettes au loin
+    float macroJitter  = TerrainMacroFbm(absPos.xz * 0.35 + vec2(31.7, -19.4));
+    vec2  warpBiomeOff = vec2(macro - 0.5, macroJitter - 0.5) * (18.0 / CHUNK_SIZE_METERS);
+    vec2  biomeUvWarp  = clamp(uv + warpBiomeOff, vec2(0.002), vec2(0.998));
+    int   warpBiome    = BiomeAt(biomeHydro, ivec2(biomeUvWarp * vec2(textureSize(biomeHydro, 0))));
+    if (warpBiome >= 0 && warpBiome != b0 && warpBiome != b1 && warpBiome != b2 && warpBiome != b3) {
+        PbrSample warpAlt = SampleBiomeGroundPbr(texArr, warpBiome, absPos.xz, dPosX.xz, dPosY.xz,
+                                                 N, tileSize, distMeters, normalStrength, macro, detailFade);
+        ground = BlendPbrHeight(ground, warpAlt, 0.45, heightBlendDepth);
+    }
+
     int centerBiome = BiomeAt(biomeHydro, ivec2(clamp(uv, 0.0, 0.9999) * vec2(textureSize(biomeHydro, 0))));
     ground.albedo *= mix(1.06, 0.84, moisture);
+
+    // Variation macro monde (220 m + 66 m) et micro-ondulations de normale sur les collines lointaines
+    float macroBig   = PbrValueNoise(absPos.xz * 0.0045 + vec2(5.1, -11.7));
+    float macroMid   = PbrValueNoise(absPos.xz * 0.015  + vec2(-17.3, 23.9));
+    float macroMix   = macroBig * 0.62 + macroMid * 0.38;
+    float macroBoost = mix(0.65, 1.0, smoothstep(80.0, 260.0, distMeters));
+    vec3  macroTint  = mix(vec3(0.84, 0.88, 0.86), vec3(1.14, 1.10, 0.96), macroMix);
+    ground.albedo   *= mix(vec3(1.0), macroTint, macroBoost);
+    if (distMeters > 80.0 && N.y > 0.72) {
+        float mgx = PbrValueNoise(absPos.xz * 0.025 + vec2(0.5, 0.0)) - PbrValueNoise(absPos.xz * 0.025 - vec2(0.5, 0.0));
+        float mgz = PbrValueNoise(absPos.xz * 0.025 + vec2(0.0, 0.5)) - PbrValueNoise(absPos.xz * 0.025 - vec2(0.0, 0.5));
+        float hillW = smoothstep(80.0, 260.0, distMeters) * smoothstep(0.72, 0.95, N.y) * normalStrength;
+        ground.worldNormal = normalize(ground.worldNormal - vec3(mgx, 0.0, mgz) * (0.45 * hillW));
+    }
 
     // 3. Pentes intermédiaires & arêtes -> sol rocailleux (rocky_terrain_02, proche/moyen uniquement)
     float slope     = 1.0 - N.y;
