@@ -56,6 +56,13 @@ envengine_layout.ini
 *.sln.docstates
 
 # =============================================================================
+# Assets sources bruts (seules les textures empaquetees sont suivies par Git)
+# =============================================================================
+assets/terrain/raw/
+*.blend
+*.exr
+
+# =============================================================================
 # Fichiers système (Linux / Windows / macOS)
 # =============================================================================
 .DS_Store

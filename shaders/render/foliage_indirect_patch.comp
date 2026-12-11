@@ -1,0 +1,46 @@
+#version 460 core
+// =============================================================================
+//  shaders/render/foliage_indirect_patch.comp                         [DEV 2]
+//  Copie {instanceCount, baseInstance} calculés par Dev 1 (ou le mock) et
+//  injecte {count, firstIndex, baseVertex} des vrais meshes 3D de Dev 2 dans
+//  SSBO_Dev2Scratch pour glMultiDrawElementsIndirect sans lecture CPU.
+// =============================================================================
+#include "common/global_ubo.glsl"
+
+layout(local_size_x = 4, local_size_y = 1, local_size_z = 1) in;
+
+layout(std430, binding = SSBO_FoliageIndirectCmds) readonly buffer SrcIndirectCmds {
+    DrawElementsIndirectCommand srcCmds[];
+};
+
+layout(std430, binding = SSBO_Dev2Scratch) writeonly buffer DstIndirectCmds {
+    DrawElementsIndirectCommand dstCmds[];
+};
+
+uniform uvec4 uMeshIndexCount;
+uniform uvec4 uMeshFirstIndex;
+uniform ivec4 uMeshBaseVertex;
+uniform uint  uDstCmdOffset;
+uniform uint  uSrcCmdCount;
+
+void main() {
+    uint i = gl_GlobalInvocationID.x;
+    if (i >= 4u) return;
+
+    DrawElementsIndirectCommand cmd;
+    if (i < uSrcCmdCount) {
+        DrawElementsIndirectCommand src = srcCmds[i];
+        cmd.count         = uMeshIndexCount[i];
+        cmd.instanceCount = (cmd.count > 0u) ? src.instanceCount : 0u;
+        cmd.firstIndex    = uMeshFirstIndex[i];
+        cmd.baseVertex    = uMeshBaseVertex[i];
+        cmd.baseInstance  = src.baseInstance;
+    } else {
+        cmd.count         = 0u;
+        cmd.instanceCount = 0u;
+        cmd.firstIndex    = 0u;
+        cmd.baseVertex    = 0;
+        cmd.baseInstance  = 0u;
+    }
+    dstCmds[uDstCmdOffset + i] = cmd;
+}

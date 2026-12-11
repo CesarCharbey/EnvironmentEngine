@@ -36,10 +36,10 @@ namespace {
 
 constexpr int           kCascadeCount         = 3;
 constexpr GLsizei       kShadowRes            = 2048;
-constexpr float         kZPullBack            = 480.0f;  ///< marge amont pour arbres/falaises hors frustum côté soleil
-constexpr float         kSkirtDepth           = 8.0f;
-constexpr float         kFoliageHeightMargin  = 24.0f;
-constexpr std::uint32_t kFoliageIndexCapacity = 16384;
+constexpr float         kZPullBack               = 480.0f;  ///< marge amont pour arbres/falaises hors frustum côté soleil
+constexpr float         kSkirtDepth              = 8.0f;
+constexpr float         kFoliageHeightMargin     = 24.0f;
+constexpr std::size_t   kMaxFoliageChunksPerFrame = 256;
 
 struct TerrainGrid {
     gpu::GpuBuffer   vertices;
@@ -100,10 +100,12 @@ void BuildTerrainGrid(TerrainGrid& grid, int res, const char* debugName) {
 class CascadedShadowSystem final : public ISystemModule {
 public:
     void Init(EngineContext& ctx) override {
-        terrainProg_ = &ctx.shaders.LoadGraphics("render.csm_terrain", "render/csm_terrain.vert",
-                                                 "render/csm_depth.frag");
-        foliageProg_ = &ctx.shaders.LoadGraphics("render.csm_foliage", "render/csm_foliage.vert",
-                                                 "render/csm_depth.frag");
+        terrainProg_      = &ctx.shaders.LoadGraphics("render.csm_terrain", "render/csm_terrain.vert",
+                                                        "render/csm_depth.frag");
+        foliageProg_      = &ctx.shaders.LoadGraphics("render.csm_foliage", "render/csm_foliage.vert",
+                                                        "render/csm_depth.frag");
+        foliagePatchProg_ = &ctx.shaders.LoadCompute("render.foliage_indirect_patch",
+                                                       "render/foliage_indirect_patch.comp");
 
         static constexpr std::array<int, kCascadeCount>   kGridRes   = {128, 64, 32};
         static constexpr std::array<const char*, 3>       kGridNames = {"csm.grid0", "csm.grid1", "csm.grid2"};
@@ -112,11 +114,10 @@ public:
                              kGridNames[static_cast<std::size_t>(c)]);
         }
 
-        std::vector<std::uint32_t> identity(kFoliageIndexCapacity);
-        for (std::uint32_t i = 0; i < kFoliageIndexCapacity; ++i) identity[i] = i;
-        foliageIndices_.CreateFrom(std::span<const std::uint32_t>(identity), 0, "csm.foliageIndices");
-        foliageVao_.Create("csm.foliageVao");
-        foliageVao_.SetElementBuffer(foliageIndices_);
+        foliagePatchedCmds_.Create(
+            static_cast<GLsizeiptr>(kMaxFoliageChunksPerFrame * kFoliageArchetypeCount *
+                                    sizeof(DrawElementsIndirectCommand)),
+            0, nullptr, "csm.foliagePatchedCmds");
 
         glCreateTextures(GL_TEXTURE_2D_ARRAY, 1, &shadowArray_);
         glTextureStorage3D(shadowArray_, 1, GL_DEPTH_COMPONENT32F, kShadowRes, kShadowRes, kCascadeCount);
@@ -284,7 +285,65 @@ public:
         const GLint  fLocMvp       = glGetUniformLocation(fPid, "uLightViewProj");
         const GLint  fLocOffset    = glGetUniformLocation(fPid, "uChunkOffset");
         const GLint  fLocWind      = glGetUniformLocation(fPid, "uWindStrength");
-        const GLint  fLocSkipGrass = glGetUniformLocation(fPid, "uSkipGrass");
+        const GLint  fLocHeights   = glGetUniformLocation(fPid, "uArchetypeHeights");
+        const GLint  fLocFromAsset = glGetUniformLocation(fPid, "uArchetypeFromAsset");
+
+        // Patch des commandes indirectes de végétation avec les vrais meshes 3D publiés par DeferredGPassSystem
+        std::vector<std::uint32_t> chunkPatchSlot(chunks_.size(), ~0u);
+        std::size_t                patchedCount = 0;
+        if (sh.foliageMeshes.valid && foliagePatchProg_ && foliagePatchProg_->IsValid()) {
+            std::vector<std::uint32_t> uniqueFoliage;
+            uniqueFoliage.reserve(64);
+            for (int c = 0; c < kCascadeCount && uniqueFoliage.size() < kMaxFoliageChunksPerFrame; ++c) {
+                for (const std::uint32_t idx : cascadeChunks_[static_cast<std::size_t>(c)]) {
+                    if (chunkPatchSlot[idx] != ~0u) continue;
+                    const ChunkItem& item = chunks_[idx];
+                    if (!item.hasFoliage) continue;
+                    const auto* res = ctx.registry.try_get<ChunkGpuResources>(item.entity);
+                    if (!res || res->foliageInstanceSSBO == 0 || res->foliageIndirectCmdBuffer == 0 ||
+                        res->foliageCommandCount == 0) {
+                        continue;
+                    }
+                    chunkPatchSlot[idx] = static_cast<std::uint32_t>(uniqueFoliage.size());
+                    uniqueFoliage.push_back(idx);
+                    if (uniqueFoliage.size() >= kMaxFoliageChunksPerFrame) break;
+                }
+            }
+            patchedCount = uniqueFoliage.size();
+
+            if (!uniqueFoliage.empty()) {
+                foliagePatchProg_->Use();
+                const GLuint pPid = foliagePatchProg_->Id();
+                if (const GLint loc = foliagePatchProg_->UniformLocation("uMeshIndexCount"); loc >= 0) {
+                    glProgramUniform4uiv(pPid, loc, 1, &sh.foliageMeshes.indexCounts.x);
+                }
+                if (const GLint loc = foliagePatchProg_->UniformLocation("uMeshFirstIndex"); loc >= 0) {
+                    glProgramUniform4uiv(pPid, loc, 1, &sh.foliageMeshes.firstIndices.x);
+                }
+                if (const GLint loc = foliagePatchProg_->UniformLocation("uMeshBaseVertex"); loc >= 0) {
+                    glProgramUniform4iv(pPid, loc, 1, &sh.foliageMeshes.baseVertices.x);
+                }
+                const GLint locDstOff = foliagePatchProg_->UniformLocation("uDstCmdOffset");
+                const GLint locSrcCnt = foliagePatchProg_->UniformLocation("uSrcCmdCount");
+                foliagePatchedCmds_.BindBase(GL_SHADER_STORAGE_BUFFER, env::bind::ssbo::Dev2Scratch);
+
+                for (std::size_t k = 0; k < uniqueFoliage.size(); ++k) {
+                    const auto* res = ctx.registry.try_get<ChunkGpuResources>(chunks_[uniqueFoliage[k]].entity);
+                    if (!res) continue;
+                    glBindBufferBase(GL_SHADER_STORAGE_BUFFER, env::bind::ssbo::FoliageIndirectCmds,
+                                     res->foliageIndirectCmdBuffer);
+                    if (locDstOff >= 0) {
+                        glProgramUniform1ui(pPid, locDstOff, static_cast<GLuint>(k * kFoliageArchetypeCount));
+                    }
+                    if (locSrcCnt >= 0) {
+                        glProgramUniform1ui(pPid, locSrcCnt,
+                                            std::min<GLuint>(res->foliageCommandCount, kFoliageArchetypeCount));
+                    }
+                    glDispatchCompute(1u, 1u, 1u);
+                }
+                glMemoryBarrier(GL_COMMAND_BARRIER_BIT);
+            }
+        }
 
         glViewport(0, 0, kShadowRes, kShadowRes);
         glColorMask(GL_FALSE, GL_FALSE, GL_FALSE, GL_FALSE);
@@ -323,28 +382,37 @@ public:
             }
 
             // 2) Végétation de la cascade (arbres, buissons, rochers ; herbe optionnelle en cascade 0)
-            glDisable(GL_CULL_FACE);
-            glDisable(GL_POLYGON_OFFSET_FILL);
-            foliageProg_->Use();
-            if (fLocMvp >= 0) glProgramUniformMatrix4fv(fPid, fLocMvp, 1, GL_FALSE, &mvp[0][0]);
-            if (fLocWind >= 0) glProgramUniform1f(fPid, fLocWind, windStrength_);
-            if (fLocSkipGrass >= 0) {
-                const int skipGrass = (c > 0 || !grassShadows_) ? 1 : 0;
-                glProgramUniform1i(fPid, fLocSkipGrass, skipGrass);
-            }
-            foliageVao_.Bind();
-            for (const std::uint32_t idx : list) {
-                const ChunkItem& item = chunks_[idx];
-                if (!item.hasFoliage) continue;
-                const auto* res = ctx.registry.try_get<ChunkGpuResources>(item.entity);
-                if (!res || res->foliageInstanceSSBO == 0 || res->foliageIndirectCmdBuffer == 0 ||
-                    res->foliageCommandCount == 0)
-                    continue;
-                if (fLocOffset >= 0) glProgramUniform3fv(fPid, fLocOffset, 1, &item.offset.x);
-                glBindBufferBase(GL_SHADER_STORAGE_BUFFER, env::bind::ssbo::FoliageInstances, res->foliageInstanceSSBO);
-                glBindBuffer(GL_DRAW_INDIRECT_BUFFER, res->foliageIndirectCmdBuffer);
-                glMultiDrawElementsIndirect(GL_TRIANGLES, GL_UNSIGNED_INT, nullptr,
-                                            static_cast<GLsizei>(res->foliageCommandCount), 0);
+            if (patchedCount > 0) {
+                glDisable(GL_CULL_FACE);
+                glDisable(GL_POLYGON_OFFSET_FILL);
+                foliageProg_->Use();
+                if (fLocMvp >= 0) glProgramUniformMatrix4fv(fPid, fLocMvp, 1, GL_FALSE, &mvp[0][0]);
+                if (fLocWind >= 0) glProgramUniform1f(fPid, fLocWind, windStrength_);
+                if (fLocHeights >= 0) glProgramUniform4fv(fPid, fLocHeights, 1, &sh.foliageMeshes.archHeights.x);
+                if (fLocFromAsset >= 0) glProgramUniform4uiv(fPid, fLocFromAsset, 1, &sh.foliageMeshes.fromAsset.x);
+
+                glBindVertexArray(sh.foliageMeshes.vao);
+                foliagePatchedCmds_.Bind(GL_DRAW_INDIRECT_BUFFER);
+
+                const bool        skipGrass = (c > 0 || !grassShadows_);
+                const std::size_t firstArch = skipGrass ? 1u : 0u;
+                const GLsizei     drawCount = static_cast<GLsizei>(kFoliageArchetypeCount - firstArch);
+
+                for (const std::uint32_t idx : list) {
+                    const std::uint32_t slot = chunkPatchSlot[idx];
+                    if (slot == ~0u) continue;
+                    const ChunkItem& item = chunks_[idx];
+                    const auto*      res  = ctx.registry.try_get<ChunkGpuResources>(item.entity);
+                    if (!res || res->foliageInstanceSSBO == 0) continue;
+                    if (fLocOffset >= 0) glProgramUniform3fv(fPid, fLocOffset, 1, &item.offset.x);
+                    glBindBufferBase(GL_SHADER_STORAGE_BUFFER, env::bind::ssbo::FoliageInstances,
+                                     res->foliageInstanceSSBO);
+                    const auto byteOffset = static_cast<std::uintptr_t>(
+                        (static_cast<std::size_t>(slot) * kFoliageArchetypeCount + firstArch) *
+                        sizeof(DrawElementsIndirectCommand));
+                    glMultiDrawElementsIndirect(GL_TRIANGLES, GL_UNSIGNED_INT,
+                                                reinterpret_cast<const void*>(byteOffset), drawCount, 0);
+                }
             }
         }
 
@@ -373,9 +441,8 @@ public:
             shadowArray_ = 0;
         }
         for (TerrainGrid& g : terrainGrids_) g = TerrainGrid{};
-        foliageVao_.Destroy();
-        foliageIndices_.Destroy();
-        terrainProg_ = foliageProg_ = nullptr;
+        foliagePatchedCmds_.Destroy();
+        terrainProg_ = foliageProg_ = foliagePatchProg_ = nullptr;
 
         LightingShared& sh = SharedLighting();
         sh.csmValid        = false;
@@ -407,11 +474,11 @@ private:
         bool         hasFoliage = false;
     };
 
-    gpu::ShaderProgram*                   terrainProg_ = nullptr;
-    gpu::ShaderProgram*                   foliageProg_ = nullptr;
+    gpu::ShaderProgram*                   terrainProg_      = nullptr;
+    gpu::ShaderProgram*                   foliageProg_      = nullptr;
+    gpu::ShaderProgram*                   foliagePatchProg_ = nullptr;
     std::array<TerrainGrid, kCascadeCount> terrainGrids_;
-    gpu::GpuBuffer                        foliageIndices_;
-    gpu::VertexArray                      foliageVao_;
+    gpu::GpuBuffer                        foliagePatchedCmds_;
     GLuint                                shadowArray_ = 0;
     std::array<GLuint, kCascadeCount>     fbos_{0, 0, 0};
 

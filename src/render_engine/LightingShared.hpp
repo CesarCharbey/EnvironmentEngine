@@ -167,6 +167,18 @@ struct LightingShared {
     std::uint64_t tonemapFrame = ~std::uint64_t{0};
     /// Dernière frame où l'éclairage a écrit scene.color en HDR (sinon : repli LDR encodé).
     std::uint64_t hdrFrame     = ~std::uint64_t{0};
+
+    // --- Meshes 3D de végétation publiés par DeferredGPassSystem pour CascadedShadowSystem ---
+    struct FoliageMeshInfo {
+        GLuint     vao = 0;
+        glm::uvec4 indexCounts{0u};
+        glm::uvec4 firstIndices{0u};
+        glm::ivec4 baseVertices{0};
+        glm::vec4  archHeights{1.0f};
+        glm::uvec4 fromAsset{0u};
+        bool       valid = false;
+    };
+    FoliageMeshInfo foliageMeshes;
 };
 
 /// Instance unique, partagée par les systèmes du Render Engine.

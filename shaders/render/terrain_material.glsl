@@ -22,22 +22,23 @@ float BiomePorosity(int biome) {
     return 1.0;
 }
 
-// Albédo linéaire (rgb) et rugosité (a) du sol nu par biome.
+// Albédo linéaire (rgb) et rugosité (a) du sol nu par biome (calibrés PBR réalistes).
 vec4 BiomeGround(int biome) {
-    if (biome == BIOME_OCEAN)         return vec4(0.20, 0.18, 0.13, 0.85);  // fond sableux
-    if (biome == BIOME_BEACH)         return vec4(0.45, 0.40, 0.28, 0.85);
-    if (biome == BIOME_DESERT)        return vec4(0.50, 0.36, 0.20, 0.85);
-    if (biome == BIOME_PLAINS)        return vec4(0.12, 0.20, 0.06, 0.90);
-    if (biome == BIOME_FOREST)        return vec4(0.07, 0.12, 0.04, 0.90);
-    if (biome == BIOME_JUNGLE)        return vec4(0.05, 0.13, 0.04, 0.90);
-    if (biome == BIOME_SWAMP)         return vec4(0.09, 0.10, 0.05, 0.85);
-    if (biome == BIOME_HIGH_MOUNTAIN) return vec4(0.30, 0.29, 0.28, 0.85);  // éboulis (la neige vient de la météo)
-    return vec4(0.12, 0.20, 0.06, 0.90);
+    if (biome < 0)                    return vec4(0.16, 0.15, 0.14, 0.85);  // portail / roche de transition
+    if (biome == BIOME_OCEAN)         return vec4(0.18, 0.16, 0.12, 0.85);  // fond sableux
+    if (biome == BIOME_BEACH)         return vec4(0.38, 0.34, 0.24, 0.85);
+    if (biome == BIOME_DESERT)        return vec4(0.44, 0.31, 0.17, 0.85);
+    if (biome == BIOME_PLAINS)        return vec4(0.08, 0.14, 0.04, 0.90);
+    if (biome == BIOME_FOREST)        return vec4(0.06, 0.09, 0.03, 0.90);
+    if (biome == BIOME_JUNGLE)        return vec4(0.04, 0.10, 0.03, 0.90);
+    if (biome == BIOME_SWAMP)         return vec4(0.06, 0.07, 0.04, 0.86);
+    if (biome == BIOME_HIGH_MOUNTAIN) return vec4(0.22, 0.21, 0.20, 0.85);  // éboulis
+    return vec4(0.08, 0.14, 0.04, 0.90);
 }
 
 int BiomeAt(sampler2D biomeHydro, ivec2 texel) {
     ivec2 size = textureSize(biomeHydro, 0);
-    return int(texelFetch(biomeHydro, clamp(texel, ivec2(0), size - 1), 0).r + 0.5);
+    return int(floor(texelFetch(biomeHydro, clamp(texel, ivec2(0), size - 1), 0).r + 0.5));
 }
 
 // Fondu bilinéaire des matériaux des 4 texels voisins (évite les transitions en escalier de 1 m).
@@ -45,10 +46,10 @@ vec4 BlendedGround(sampler2D biomeHydro, vec2 uv) {
     vec2 st = uv * vec2(textureSize(biomeHydro, 0)) - 0.5;  // centres de texels (contrat)
     vec2 f  = fract(st);
     vec4 g  = textureGather(biomeHydro, uv, 0);
-    vec4 a  = BiomeGround(int(g.w + 0.5));
-    vec4 b  = BiomeGround(int(g.z + 0.5));
-    vec4 c  = BiomeGround(int(g.x + 0.5));
-    vec4 d  = BiomeGround(int(g.y + 0.5));
+    vec4 a  = BiomeGround(int(floor(g.w + 0.5)));
+    vec4 b  = BiomeGround(int(floor(g.z + 0.5)));
+    vec4 c  = BiomeGround(int(floor(g.x + 0.5)));
+    vec4 d  = BiomeGround(int(floor(g.y + 0.5)));
     return mix(mix(a, b, f.x), mix(c, d, f.x), f.y);
 }
 
@@ -82,9 +83,9 @@ TerrainMaterial EvaluateTerrainMaterial(sampler2D biomeHydro, vec2 uv, vec3 N, f
     // --- "Triplanar" simplifié : la roche affleure dans les pentes ---
     float slope = 1.0 - N.y;
     float rock  = smoothstep(0.25, 0.45, slope);
-    vec3  rockAlbedo = vec3(0.20, 0.19, 0.18) * (0.9 + 0.1 * sin(worldY * 0.7));  // strates
+    vec3  rockAlbedo = vec3(0.18, 0.17, 0.16);
     m.albedo    = mix(m.albedo, rockAlbedo, rock);
-    m.roughness = mix(m.roughness, 0.80, rock);
+    m.roughness = mix(m.roughness, 0.82, rock);
 
     // --- Hydrologie : lit boueux et berges mouillées ---
     float waterSdf = min(riverSdf, marshSdf);

@@ -29,7 +29,13 @@ struct ClimateSample {
 glm::vec2 Hash22Cpu(glm::vec2 p, int seed);
 float     PerlinCpu(glm::vec2 p, int seed);
 
+/// Taille d'une plaque tectonique (m) et position monde de la graine de la cellule `plateCell`.
+float      PlateSizeMeters(const WorldGenParams& p) noexcept;
+glm::vec2  PlateSeedWorldPos(glm::ivec2 plateCell, const WorldGenParams& p);
+glm::ivec2 WorldPosToPlateCell(glm::vec2 worldPos, const WorldGenParams& p);
+
 ClimateSample EvalClimateCpu(glm::vec2 worldPos, const WorldGenParams& p);
+float         EvalMacroBaseHeightCpu(glm::vec2 worldPos, const WorldGenParams& p, ClimateSample* outClimate = nullptr);
 float         EvalTerrainHeightCpu(glm::vec2 worldPos, const WorldGenParams& p, ClimateSample* outClimate = nullptr);
 glm::vec2     EstimateChunkHeightRange(glm::ivec2 chunkCoord, const WorldGenParams& p);
 

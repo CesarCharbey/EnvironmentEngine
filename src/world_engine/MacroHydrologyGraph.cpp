@@ -1,5 +1,11 @@
 // =============================================================================
 //  src/world_engine/MacroHydrologyGraph.cpp                             [DEV 1]
+//  Implémentation de Plate-Local River Generation (arXiv:2610.00301v1) :
+//   1. Échantillonnage basse résolution (48x48) sur la boîte englobante de la plaque.
+//   2. Priority-Flood amorcé uniquement par l'océan / bord de plaque -> chaque goutte
+//      descend de façon strictement monotone jusqu'à la mer de sa plaque.
+//   3. Détection des sources montagneuses (maxima 3x3) + cumul de débit (affluents -> fleuves).
+//   4. Lissage Bézier quadratique + recalage thalweg en montagne + embouchures en mer.
 // =============================================================================
 #include "world_engine/MacroHydrologyGraph.hpp"
 
@@ -14,56 +20,86 @@
 
 namespace env::world {
 
-void BuildMacroHydrologyGraph(glm::ivec2 centerCell, const WorldGenParams& p,
-                              std::vector<MacroNode>& outNodes, std::vector<MacroEdge>& outEdges) {
-    constexpr int kRadius   = 10;  // 21 x 21 = 441 nœuds (capacité buffer : 512)
-    constexpr int kSide     = kRadius * 2 + 1;
-    constexpr int kCount    = kSide * kSide;
-    constexpr int kSubdivs  = 3;
-    constexpr int kMaxEdges = 1024;
+void BuildPlateHydrology(glm::ivec2 plateCell, const WorldGenParams& p,
+                         std::vector<MacroNode>& outNodes, std::vector<MacroEdge>& outEdges,
+                         MacroGraphScratch& scratch) {
+    constexpr int kSide             = 128; // 128 x 128 = 16384 nœuds (~289 m de pas sur continent 20 km)
+    constexpr int kCount            = kSide * kSide;
+    constexpr int kSubdivs          = 4;   // 4 sous-segments Bézier (~72 m) pour courbes douces
+    constexpr int kMaxEdgesPerPlate = 4096;
+
+    const float     plateSize = PlateSizeMeters(p);
+    const glm::vec2 seedPos   = PlateSeedWorldPos(plateCell, p);
+    // +marge warp climatique (0.045) : 0.92 * plateSize englobe 100 % de la plaque warpée
+    const float     halfSpan  = plateSize * 0.92f;
+    const float     step      = (2.0f * halfSpan) / static_cast<float>(kSide - 1);
+    const glm::vec2 origin    = seedPos - glm::vec2(halfSpan);
 
     outNodes.assign(kCount, MacroNode{});
     outEdges.clear();
-    outEdges.reserve(kMaxEdges);
+    outEdges.reserve(1024);
 
-    std::vector<ClimateSample> climates(kCount);
-    std::vector<float>         filledAlt(kCount);
-    std::vector<int>           downstream(kCount, -1);
-    std::vector<bool>          visited(kCount, false);
-    bool                       hasOcean = false;
+    auto& climates          = scratch.climates;
+    auto& filledAlt         = scratch.filledAlt;
+    auto& riverAlt          = scratch.riverAlt;
+    auto& downstream        = scratch.downstream;
+    auto& inDegree          = scratch.inDegree;
+    auto& visited           = scratch.visited;
+    auto& inPlate           = scratch.inPlate;
+    auto& sources           = scratch.sources;
+    auto& onMainPath        = scratch.onMainPath;
+    auto& order             = scratch.order;
+    auto& hasActiveUpstream = scratch.hasActiveUpstream;
 
-    // 1. Échantillonnage des nœuds
+    climates.assign(kCount, ClimateSample{});
+    filledAlt.assign(kCount, 0.0f);
+    downstream.assign(kCount, -1);
+    inDegree.assign(kCount, 0);
+    visited.assign(kCount, false);
+    inPlate.assign(kCount, false);
+    sources.clear();
+    onMainPath.assign(kCount, false);
+    order.clear();
+    hasActiveUpstream.assign(kCount, false);
+
+    // 1. Échantillonnage sur le socle macro de la plaque (jitter déterministe par indice de grille)
     for (int gy = 0; gy < kSide; ++gy) {
         for (int gx = 0; gx < kSide; ++gx) {
-            const int        idx = gy * kSide + gx;
-            const glm::ivec2 cell(centerCell.x + gx - kRadius, centerCell.y + gy - kRadius);
-            const glm::vec2  jitter = Hash22Cpu(glm::vec2(cell), p.seed + 97) * 0.35f;
-            const glm::vec2  pos    = (glm::vec2(cell) + 0.5f + jitter) * p.macroCellSize;
+            const int       idx = gy * kSide + gx;
+            const glm::vec2 cellId(static_cast<float>(plateCell.x * kSide + gx),
+                                   static_cast<float>(plateCell.y * kSide + gy));
+            const glm::vec2 jit = Hash22Cpu(cellId, p.seed + 97) * 0.28f;
+            const glm::vec2 pos = origin + (glm::vec2(static_cast<float>(gx), static_cast<float>(gy)) + jit) * step;
 
-            const float alt      = EvalTerrainHeightCpu(pos, p, &climates[idx]);
+            const bool belongs     = (WorldPosToPlateCell(pos, p) == plateCell);
+            inPlate[idx]           = belongs;
             outNodes[idx].position = pos;
+
+            if (!belongs) {
+                // Hors de la plaque : traité comme bord océanique (puits) sans évaluer le relief complet
+                outNodes[idx].altitude = p.oceanLevel - 10.0f;
+                filledAlt[idx]         = outNodes[idx].altitude;
+                continue;
+            }
+
+            const float alt        = EvalMacroBaseHeightCpu(pos, p, &climates[idx]);
             outNodes[idx].altitude = alt;
             filledAlt[idx]         = alt;
-            if (alt <= p.oceanLevel) hasOcean = true;
         }
     }
 
-    // 2. Priority-Flood orienté vers l'océan
+    // 2. Priority-Flood local à la plaque : détermine uniquement la topologie acyclique `downstream[]` vers la mer
     using QueueItem = std::pair<float, int>;
     std::priority_queue<QueueItem, std::vector<QueueItem>, std::greater<QueueItem>> pq;
 
     for (int gy = 0; gy < kSide; ++gy) {
         for (int gx = 0; gx < kSide; ++gx) {
             const int  idx      = gy * kSide + gx;
-            const bool isOcean  = outNodes[idx].altitude <= p.oceanLevel;
             const bool isBorder = (gx == 0 || gx == kSide - 1 || gy == 0 || gy == kSide - 1);
-            if (isOcean) {
+            const bool isSink   = !inPlate[idx] || outNodes[idx].altitude <= p.oceanLevel || isBorder;
+            if (isSink) {
                 visited[idx] = true;
                 pq.push({filledAlt[idx], idx});
-            } else if (isBorder) {
-                visited[idx] = true;
-                const float penalty = hasOcean ? 300.0f : 0.0f;
-                pq.push({filledAlt[idx] + penalty, idx});
             }
         }
     }
@@ -91,116 +127,288 @@ void BuildMacroHydrologyGraph(glm::ivec2 centerCell, const WorldGenParams& p,
         }
     }
 
-    // 3. Détection des centres de biomes montagneux (maxima locaux 5x5 de mountainStrength)
-    std::vector<int> sources;
+    // 3. Sources montagneuses dans la plaque (maxima locaux 9x9 privilégiant les hauts reliefs réels)
     auto nodeScore = [&](int idx) {
-        return climates[idx].mountainStrength + 0.00015f * std::max(0.0f, outNodes[idx].altitude - p.oceanLevel);
+        return climates[idx].mountainStrength * 0.60f
+             + 0.0012f * std::max(0.0f, outNodes[idx].altitude - p.oceanLevel);
     };
 
-    for (int gy = 1; gy < kSide - 1; ++gy) {
-        for (int gx = 1; gx < kSide - 1; ++gx) {
+    for (int gy = 4; gy < kSide - 4; ++gy) {
+        for (int gx = 4; gx < kSide - 4; ++gx) {
             const int idx = gy * kSide + gx;
-            if (climates[idx].mountainStrength <= 0.35f || outNodes[idx].altitude <= p.oceanLevel + 300.0f) continue;
+            if (!inPlate[idx] || outNodes[idx].altitude <= p.oceanLevel + 55.0f) continue;
+            if (climates[idx].mountainStrength <= 0.20f || climates[idx].desert > 0.45f) continue;
 
             const float s     = nodeScore(idx);
             bool        isMax = true;
-            for (int dy = -2; dy <= 2 && isMax; ++dy) {
-                for (int dx = -2; dx <= 2; ++dx) {
+            for (int dy = -4; dy <= 4 && isMax; ++dy) {
+                for (int dx = -4; dx <= 4; ++dx) {
                     if (dx == 0 && dy == 0) continue;
-                    const int nx = gx + dx, ny = gy + dy;
-                    if (nx < 0 || nx >= kSide || ny < 0 || ny >= kSide) continue;
-                    if (nodeScore(ny * kSide + nx) > s) isMax = false;
+                    const int nb = (gy + dy) * kSide + (gx + dx);
+                    if (inPlate[nb] && nodeScore(nb) > s) isMax = false;
                 }
             }
             if (isMax) sources.push_back(idx);
         }
     }
 
-    // Repli si aucun sommet fort dans la fenêtre : nœuds montagneux les plus élevés
+    // Repli pour une plaque sans hauts massifs : quelques points hauts locaux (5x5)
     if (sources.empty()) {
-        int   bestIdx   = -1;
-        float bestScore = 0.0f;
-        for (int idx = 0; idx < kCount; ++idx) {
-            if (climates[idx].mountainStrength <= 0.25f || outNodes[idx].altitude <= p.oceanLevel + 120.0f) continue;
-            const float s = nodeScore(idx);
-            if (s > bestScore) {
-                bestScore = s;
-                bestIdx   = idx;
+        for (int gy = 2; gy < kSide - 2; ++gy) {
+            for (int gx = 2; gx < kSide - 2; ++gx) {
+                const int idx = gy * kSide + gx;
+                if (!inPlate[idx] || outNodes[idx].altitude <= p.oceanLevel + 25.0f) continue;
+                bool isMax = true;
+                for (int dy = -2; dy <= 2 && isMax; ++dy) {
+                    for (int dx = -2; dx <= 2; ++dx) {
+                        if (dx == 0 && dy == 0) continue;
+                        const int nb = (gy + dy) * kSide + (gx + dx);
+                        if (inPlate[nb] && outNodes[nb].altitude > outNodes[idx].altitude) isMax = false;
+                    }
+                }
+                if (isMax) sources.push_back(idx);
             }
         }
-        if (bestIdx >= 0) sources.push_back(bestIdx);
     }
 
-    // 4. Tracé des troncs depuis les centres montagneux jusqu'à l'océan + apport des affluents
-    std::vector<bool> onMainPath(kCount, false);
+    // 3b. Décale légèrement chaque source hors des pics pointus vers son cirque / replat aval
+    for (int& src : sources) {
+        const int d1 = downstream[src];
+        if (d1 != -1 && inPlate[d1] && outNodes[d1].altitude > p.oceanLevel + 25.0f && climates[d1].desert <= 0.45f) {
+            src = d1;
+        }
+    }
+    std::sort(sources.begin(), sources.end());
+    sources.erase(std::unique(sources.begin(), sources.end()), sources.end());
+
+    // 4. Tracé des troncs depuis les sources jusqu'à la mer de la plaque
     for (int src : sources) {
         int cur = src;
         for (int guard = 0; guard < kCount && cur != -1; ++guard) {
-            onMainPath[cur] = true;
+            onMainPath[cur]         = true;
             outNodes[cur].waterFlow = std::max(outNodes[cur].waterFlow, 2.0f);
-            if (outNodes[cur].altitude <= p.oceanLevel) break;
+            if (!inPlate[cur] || outNodes[cur].altitude <= p.oceanLevel) break;
             cur = downstream[cur];
         }
     }
 
-    // Apport d'eau sur tout le bassin versant et propagation vers l'aval
+    // 5. Tri topologique exact amont -> aval (algorithme de Kahn) + cumul des débits pondéré par le climat
     for (int i = 0; i < kCount; ++i) {
-        const float elevFactor = glm::smoothstep(p.oceanLevel + 10.0f, p.highMountainHeight * 0.7f, outNodes[i].altitude);
-        const float mtnBoost   = 0.20f + 1.4f * climates[i].mountainStrength + 0.8f * elevFactor;
-        outNodes[i].waterFlow  = std::max(outNodes[i].waterFlow, mtnBoost);
+        if (!inPlate[i] || outNodes[i].altitude <= p.oceanLevel) continue;
+        const float elevFactor =
+            glm::smoothstep(p.oceanLevel + 10.0f, p.highMountainHeight * 0.7f, outNodes[i].altitude);
+        const float desertDamp = 1.0f - 0.92f * glm::clamp(climates[i].desert, 0.0f, 1.0f);
+        const float humBoost   = 0.55f + 0.85f * climates[i].moisture + 0.35f * climates[i].swamp;
+        const float runoff     = (0.18f + 1.35f * climates[i].mountainStrength + 0.65f * elevFactor)
+                               * humBoost * desertDamp;
+        outNodes[i].waterFlow = std::max(outNodes[i].waterFlow, runoff);
     }
 
-    std::vector<int> order(kCount);
-    std::iota(order.begin(), order.end(), 0);
-    std::sort(order.begin(), order.end(), [&](int a, int b) { return filledAlt[a] > filledAlt[b]; });
+    for (int u = 0; u < kCount; ++u) {
+        const int v = downstream[u];
+        if (v != -1) ++inDegree[v];
+    }
+    order.reserve(kCount);
+    for (int u = 0; u < kCount; ++u) {
+        if (inDegree[u] == 0) order.push_back(u);
+    }
+    for (std::size_t head = 0; head < order.size(); ++head) {
+        const int u = order[head];
+        const int v = downstream[u];
+        if (v != -1 && --inDegree[v] == 0) order.push_back(v);
+    }
+
     for (int u : order) {
         const int v = downstream[u];
-        if (v != -1) outNodes[v].waterFlow += outNodes[u].waterFlow;
+        if (v != -1 && inPlate[u] && outNodes[u].altitude > p.oceanLevel) {
+            outNodes[v].waterFlow += outNodes[u].waterFlow;
+        }
     }
 
     auto calcHalfWidth = [&](float flow) {
-        return glm::clamp(p.riverWidthMin + std::sqrt(flow) * 4.5f, p.riverWidthMin, p.riverWidthMax) * 0.5f;
+        const float w = std::max(p.riverWidthMin, 5.0f) + std::sqrt(std::max(flow, 0.0f)) * 3.2f;
+        return glm::clamp(w, 5.0f, p.riverWidthMax) * 0.5f;
     };
 
-    auto isActiveEdge = [&](int u) {
+    // Seuil d'affluent calibré + interdiction de naissance spontanée d'affluents en désert aride
+    const float flowThreshold = std::max(p.minRiverFlow * 8.0f, 32.0f);
+    std::vector<std::uint8_t> activeEdge(kCount, 0);
+    for (int u : order) {
+        if (!inPlate[u]) continue;
         const int v = downstream[u];
-        if (v == -1) return false;
-        if (outNodes[u].altitude <= p.oceanLevel) return false;  // déjà dans l'océan
-        return onMainPath[u] || outNodes[u].waterFlow >= p.minRiverFlow;
-    };
+        if (v == -1 || outNodes[u].altitude <= p.oceanLevel) continue;
+        const bool dryDesertSpawn = (climates[u].desert > 0.45f && climates[u].mountainStrength < 0.25f);
+        const bool spawnOk        = outNodes[u].waterFlow >= flowThreshold && !dryDesertSpawn;
+        if (onMainPath[u] || hasActiveUpstream[u] || spawnOk) {
+            activeEdge[u]        = 1;
+            hasActiveUpstream[v] = true;
+        }
+    }
+    auto isActiveEdge = [&](int u) { return activeEdge[u] != 0; };
 
-    std::vector<bool> hasActiveUpstream(kCount, false);
-    for (int u = 0; u < kCount; ++u) {
-        if (isActiveEdge(u)) hasActiveUpstream[downstream[u]] = true;
+    // 5b. Profil altimétrique strictement décroissant et collé au sol réel (breaching, pas de filledAlt aérien)
+    riverAlt.resize(kCount);
+    for (int i = 0; i < kCount; ++i) {
+        riverAlt[i] = outNodes[i].altitude;
+    }
+    for (int u : order) {
+        if (!isActiveEdge(u)) continue;
+        const int v = downstream[u];
+        if (v == -1) continue;
+        const float dist       = glm::length(outNodes[v].position - outNodes[u].position);
+        const float minDrop    = std::max(0.08f, dist * 0.0008f);
+        const float oceanFloor = p.oceanLevel - 1.0f;
+        const float targetV    = (!inPlate[v] || outNodes[v].altitude <= p.oceanLevel)
+                                     ? (p.oceanLevel - 2.5f)
+                                     : std::max(oceanFloor, riverAlt[u] - minDrop);
+        riverAlt[v] = std::min(riverAlt[v], targetV);
     }
 
-    // 5. Subdivision & lissage par courbes de Bézier quadratiques
+    // 6. Émission des courbes de Bézier quadratiques C1 monotones, sources réalistes & embouchures mer
     auto pushEdge = [&](glm::vec2 p0, glm::vec2 p1, float h0, float h1, float w0, float w1) {
-        if (static_cast<int>(outEdges.size()) >= kMaxEdges) return;
-        outEdges.push_back(MacroEdge{p0, p1, h0, h1, w0, w1});
+        if (static_cast<int>(outEdges.size()) >= kMaxEdgesPerPlate) return;
+        h1 = std::min(h1, h0);
+        outEdges.push_back(MacroEdge{p0, p1, h0, h1, std::max(w0, 0.0f), std::max(w1, 0.0f)});
     };
 
-    for (int u = 0; u < kCount; ++u) {
+    auto emitCurvedSource = [&](glm::vec2 pStart, glm::vec2 pEnd, float altStart, float altEnd, float wStart, float wEnd) {
+        const glm::vec2 diff   = pEnd - pStart;
+        const float     segLen = glm::length(diff);
+        if (segLen < 1.0f) {
+            pushEdge(pStart, pEnd, altStart, altEnd, wStart, wEnd);
+            return;
+        }
+        const glm::vec2 perp  = glm::vec2(-diff.y, diff.x) / segLen;
+        const glm::vec2 hBend = Hash22Cpu(pStart * 0.03f, p.seed + 503);
+        const glm::vec2 ctrl  = 0.5f * (pStart + pEnd) + perp * (hBend.x * 0.14f * segLen);
+        constexpr int   kSrcSubdivs = 3;
+        glm::vec2       prevP = pStart;
+        float           prevH = altStart;
+        float           prevW = wStart;
+        for (int s = 1; s <= kSrcSubdivs; ++s) {
+            const float     t    = static_cast<float>(s) / static_cast<float>(kSrcSubdivs);
+            const float     it   = 1.0f - t;
+            const glm::vec2 curP = (it * it) * pStart + (2.0f * it * t) * ctrl + (t * t) * pEnd;
+            const float     curH = std::min(prevH, glm::mix(altStart, altEnd, t));
+            const float     curW = glm::mix(wStart, wEnd, t);
+            pushEdge(prevP, curP, prevH, curH, prevW, curW);
+            prevP = curP;
+            prevH = curH;
+            prevW = curW;
+        }
+    };
+
+    for (int u : order) {
         if (!isActiveEdge(u)) continue;
 
         const int       v     = downstream[u];
+        const float     altU  = riverAlt[u];
+        const float     altV  = std::min(riverAlt[v], altU);
         const glm::vec2 midUV = 0.5f * (outNodes[u].position + outNodes[v].position);
-        const float     altUV = 0.5f * (filledAlt[u] + filledAlt[v]);
+        const bool      nearSwamp = (climates[u].swamp > 0.002f || climates[v].swamp > 0.002f);
+        const float     altUVRaw  = 0.5f * (altU + altV);
+        const float     altUV     = nearSwamp
+                                      ? std::clamp(EvalMacroBaseHeightCpu(midUV, p), altV, altU)
+                                      : altUVRaw;
         const float     wU    = calcHalfWidth(outNodes[u].waterFlow);
         const float     wV    = calcHalfWidth(outNodes[v].waterFlow);
         const float     wMidU = 0.5f * (wU + wV);
 
         if (!hasActiveUpstream[u]) {
-            const float startW = onMainPath[u] ? std::min(wU * 0.45f, 2.5f) : 0.0f;
-            pushEdge(outNodes[u].position, midUV, filledAlt[u], altUV, startW, wMidU);
+            const glm::vec2 srcPos = outNodes[u].position;
+            const float     mtnF   = std::max(climates[u].alpineMask, climates[u].plateauMask);
+            const float     hPick  = Hash22Cpu(srcPos * 0.01f, p.seed + 719).x * 0.5f + 0.5f;
+
+            // Direction amont pour tester une résurgence karstique adossée à une falaise intacte
+            const int gxU = u % kSide;
+            const int gyU = u / kSide;
+            glm::vec2 flowOut = midUV - srcPos;
+            const float fLen  = glm::length(flowOut);
+            glm::vec2 upDir   = (fLen > 1e-4f) ? (-flowOut / fLen) : glm::vec2(0.0f, 1.0f);
+            float     bestGain = 10.0f;
+            for (int dy = -1; dy <= 1; ++dy) {
+                for (int dx = -1; dx <= 1; ++dx) {
+                    if (dx == 0 && dy == 0) continue;
+                    const int nx = gxU + dx, ny = gyU + dy;
+                    if (nx < 0 || nx >= kSide || ny < 0 || ny >= kSide) continue;
+                    const int nb = ny * kSide + nx;
+                    if (!inPlate[nb]) continue;
+                    const float gain = outNodes[nb].altitude - outNodes[u].altitude;
+                    if (gain > bestGain) {
+                        const glm::vec2 dVec = outNodes[nb].position - srcPos;
+                        const float     dLen = glm::length(dVec);
+                        if (dLen > 1e-4f) {
+                            bestGain = gain;
+                            upDir    = dVec / dLen;
+                        }
+                    }
+                }
+            }
+
+            bool emitted = false;
+            // 1. Résurgence karstique en grotte 3D
+            if (mtnF > 0.25f && altU > p.oceanLevel + 60.0f && hPick < 0.42f &&
+                static_cast<int>(outEdges.size()) + 4 <= kMaxEdgesPerPlate) {
+                const glm::vec2 pBack = srcPos + upDir * 95.0f;
+                const float     hBack = EvalTerrainHeightCpu(pBack, p);
+                const float     hExit = EvalTerrainHeightCpu(midUV, p);
+                if (hBack - altU > 42.0f && hExit - altUV < 36.0f) {
+                    const float wSpring = glm::clamp(wMidU * 0.85f, 2.2f, 4.5f);
+                    outEdges.push_back(MacroEdge{pBack, srcPos, altU + 0.6f, altU, wSpring, wSpring,
+                                                 1.0f, 0.0f, -1.0f, 0.0f});
+                    emitCurvedSource(srcPos, midUV, altU, altUV, wSpring, wMidU);
+                    emitted = true;
+                }
+            }
+
+            // 2. Lac de cirque / tarn d'altitude
+            if (!emitted && mtnF > 0.30f && altU > p.oceanLevel + 95.0f && hPick < 0.82f &&
+                static_cast<int>(outEdges.size()) + 4 <= kMaxEdgesPerPlate) {
+                const float R = glm::mix(
+                    16.0f, 30.0f, Hash22Cpu(srcPos * 0.02f, p.seed + 811).x * 0.5f + 0.5f);
+                const float     lakeAlt = std::max(altUV + 0.4f, altU - 1.5f);
+                const glm::vec2 dir     = (fLen > 1e-4f) ? (flowOut / fLen) : glm::vec2(1.0f, 0.0f);
+                const glm::vec2 perp(-dir.y, dir.x);
+                const glm::vec2 axis = glm::normalize(perp * 0.85f + dir * 0.35f);
+                const glm::vec2 pA   = srcPos - axis * (0.45f * R);
+                const glm::vec2 pB   = srcPos + axis * (0.45f * R);
+                outEdges.push_back(MacroEdge{pA, pB, lakeAlt, lakeAlt, R, -1.0f});
+                emitCurvedSource(srcPos, midUV, lakeAlt, altUV, glm::clamp(wMidU * 0.65f, 1.4f, 3.0f), wMidU);
+                emitted = true;
+            }
+
+            // 3. Mare / source de forêt ou de plaine humide
+            if (!emitted && mtnF <= 0.30f && climates[u].swamp < 0.35f && climates[u].desert < 0.35f &&
+                hPick < 0.52f && static_cast<int>(outEdges.size()) + 4 <= kMaxEdgesPerPlate) {
+                const float R = glm::mix(
+                    11.0f, 22.0f, Hash22Cpu(srcPos * 0.02f, p.seed + 823).x * 0.5f + 0.5f);
+                const float     lakeAlt = std::max(altUV + 0.25f, altU - 0.8f);
+                const glm::vec2 dir     = (fLen > 1e-4f) ? (flowOut / fLen) : glm::vec2(1.0f, 0.0f);
+                const glm::vec2 perp(-dir.y, dir.x);
+                const glm::vec2 axis = glm::normalize(perp * 0.80f + dir * 0.40f);
+                const glm::vec2 pA   = srcPos - axis * (0.50f * R);
+                const glm::vec2 pB   = srcPos + axis * (0.50f * R);
+                outEdges.push_back(MacroEdge{pA, pB, lakeAlt, lakeAlt, R, -1.0f});
+                emitCurvedSource(srcPos, midUV, lakeAlt, altUV, 1.2f, wMidU);
+                emitted = true;
+            }
+
+            // 4. Tête de vallon progressive ou exutoire de marécage (départ lisse à w = 0)
+            if (!emitted) {
+                emitCurvedSource(srcPos, midUV, altU, altUV, 0.0f, wMidU);
+            }
         }
 
         if (isActiveEdge(v)) {
-            const int       w     = downstream[v];
-            const glm::vec2 midVW = 0.5f * (outNodes[v].position + outNodes[w].position);
-            const float     altVW = 0.5f * (filledAlt[v] + filledAlt[w]);
-            const float     wW    = calcHalfWidth(outNodes[w].waterFlow);
-            const float     wMidV = 0.5f * (wV + wW);
+            const int       w          = downstream[v];
+            const float     altW       = std::min(riverAlt[w], altV);
+            const glm::vec2 midVW      = 0.5f * (outNodes[v].position + outNodes[w].position);
+            const bool      nearSwampV = nearSwamp || (climates[w].swamp > 0.01f);
+            const float     altVW      = nearSwampV
+                                           ? std::clamp(EvalMacroBaseHeightCpu(midVW, p), altW, altV)
+                                           : (0.5f * (altV + altW));
+            const float     wW         = calcHalfWidth(outNodes[w].waterFlow);
+            const float     wMidV      = 0.5f * (wV + wW);
 
             glm::vec2 prevP = midUV;
             float     prevH = altUV;
@@ -211,7 +419,10 @@ void BuildMacroHydrologyGraph(glm::ivec2 centerCell, const WorldGenParams& p,
                 const float it = 1.0f - t;
 
                 const glm::vec2 curP = (it * it) * midUV + (2.0f * it * t) * outNodes[v].position + (t * t) * midVW;
-                const float     curH = (it * it) * altUV + (2.0f * it * t) * filledAlt[v] + (t * t) * altVW;
+                float           curH = std::min(prevH, (it * it) * altUV + (2.0f * it * t) * altV + (t * t) * altVW);
+                if (nearSwampV) {
+                    curH = std::min(curH, std::max(EvalMacroBaseHeightCpu(curP, p), p.oceanLevel - 2.5f));
+                }
                 const float     curW = glm::mix(wMidU, wMidV, t);
 
                 pushEdge(prevP, curP, prevH, curH, prevW, curW);
@@ -220,9 +431,19 @@ void BuildMacroHydrologyGraph(glm::ivec2 centerCell, const WorldGenParams& p,
                 prevW = curW;
             }
         } else {
-            pushEdge(midUV, outNodes[v].position, altUV, filledAlt[v], wMidU, wV * 1.25f);
+            // Embouchure : prolongée jusque dans l'océan de la plaque avec estuaire élargi
+            const bool  hitsOcean = !inPlate[v] || outNodes[v].altitude <= p.oceanLevel;
+            const float endH      = hitsOcean ? (p.oceanLevel - 3.0f) : altV;
+            const float endW      = hitsOcean ? std::min(wV * 1.45f, p.riverWidthMax * 0.65f) : wV * 1.15f;
+            pushEdge(midUV, outNodes[v].position, altUV, endH, wMidU, endW);
         }
     }
+}
+
+void BuildPlateHydrology(glm::ivec2 plateCell, const WorldGenParams& p,
+                         std::vector<MacroNode>& outNodes, std::vector<MacroEdge>& outEdges) {
+    MacroGraphScratch scratch;
+    BuildPlateHydrology(plateCell, p, outNodes, outEdges, scratch);
 }
 
 }  // namespace env::world

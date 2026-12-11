@@ -171,7 +171,9 @@ void main() {
     float depth = uGBufferAvailable ? texture(uGDepth, vUv).r : 0.0;
 
     // Dérivées en flux de contrôle uniforme (avant toute branche) : triangle plein écran.
-    vec3  gNormalRaw   = texture(uGNormal, vUv).xyz;
+    vec4  gNormalTex   = texture(uGNormal, vUv);
+    vec3  gNormalRaw   = gNormalTex.xyz;
+    float gCaveShade   = clamp(gNormalTex.w, 0.0, 1.0);
     vec3  dndx         = dFdx(gNormalRaw);
     vec3  dndy         = dFdy(gNormalRaw);
     float kernelAlpha2 = min(2.0 * kSpecAaSigma2 * (dot(dndx, dndx) + dot(dndy, dndy)), kSpecAaKappa);
@@ -223,9 +225,10 @@ void main() {
         float sunCloud    = sunLit  ? CloudShadow(P, sunDir)  : 0.0;
         float moonCloud   = moonLit ? CloudShadow(P, moonDir) : 0.0;
         float shadowNoise = InterleavedGradientNoise(vUv * uEnv.viewportSize.xy);
+        float caveDirectVis = 1.0 - smoothstep(0.05, 0.50, gCaveShade);
         int   csmCascade  = -1;
         float sunShadow   = 0.0;
-        if (sunLit && (sunCloud > 0.001 || uDebugView == 9 || uDebugView == 12)) {
+        if (sunLit && caveDirectVis > 0.001 && (sunCloud > 0.001 || uDebugView == 9 || uDebugView == 12)) {
             if (uCsmAvailable && dot(sunDir, uCsmLightDir) > 0.99) {
                 sunShadow = CascadedShadow(P, s.N, sunDir, dist, shadowNoise, csmCascade);
                 if (sunShadow > 0.001) sunShadow = min(sunShadow, ContactShadow(P, s.N, sunDir, dist, shadowNoise));
@@ -242,7 +245,7 @@ void main() {
             }
         }
         float moonShadow = 0.0;
-        bool  moonRelevant = moonLit && (sunDir.y < 0.05 || uDebugView == 9 || uDebugView == 12) &&
+        bool  moonRelevant = moonLit && caveDirectVis > 0.001 && (sunDir.y < 0.05 || uDebugView == 9 || uDebugView == 12) &&
                              (moonCloud > 0.001 || uDebugView == 9 || uDebugView == 12);
         if (moonRelevant) {
             if (uCsmAvailable && dot(moonDir, uCsmLightDir) > 0.99) {
@@ -260,20 +263,25 @@ void main() {
                 if (moonShadow > 0.001) moonShadow = min(moonShadow, TerrainMacroShadow(P + s.N * 1.5, moonDir, uTerrainShadowTexel * 0.45));
             }
         }
+        sunShadow  *= caveDirectVis;
+        moonShadow *= caveDirectVis;
         vec3 sunE  = SunIlluminanceTOA()  * LightTransmittance(P.y, sunDir, SunAngularRadius())
                    * sunCloud * sunShadow * uSunScale;
         vec3 moonE = MoonIlluminanceTOA() * LightTransmittance(P.y, moonDir, MoonAngularRadius())
                    * moonCloud * moonShadow * uMoonScale;
         vec3 sunL       = DirectLight(s, V, sunDir, sunE);
         vec3 moonL      = DirectLight(s, V, moonDir, moonE);
-        vec3 lightningL = LightningDirect(s, P, V);
+        vec3 lightningL = LightningDirect(s, P, V) * caveDirectVis;
 
         // --- Ambiant ---
         vec3 ambD, ambS;
         Ambient(s, P, V, vUv, shadowNoise, ambD, ambS);
-        vec3 ambient = (ambD + ambS) * uIblScale;
+        vec3 caveBounce = s.diffuseColor * SkyAverage() * 0.012 * gCaveShade;
+        vec3 ambient    = (ambD + ambS) * uIblScale * mix(1.0, 0.05, gCaveShade) + caveBounce * uIblScale;
 
-        vec3 litScene = ApplyHeightFog(sunL + moonL + lightningL + ambient, P, rayDir, dist, sunShadow, moonShadow, shadowNoise);
+        vec3 lit      = sunL + moonL + lightningL + ambient;
+        vec3 fogged   = ApplyHeightFog(lit, P, rayDir, dist, sunShadow, moonShadow, shadowNoise);
+        vec3 litScene = mix(fogged, lit, smoothstep(0.08, 0.45, gCaveShade));
         if (uWriteLitCopy != 0) {
             imageStore(uLitCopyOut, ivec2(gl_FragCoord.xy), vec4(max(min(litScene, vec3(kHalfMax)), vec3(0.0)), 1.0));
         }

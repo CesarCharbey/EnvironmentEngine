@@ -19,6 +19,10 @@ struct MacroEdge {
     float h1;
     float w0;
     float w1;
+    float tunnel0;
+    float tunnel1;
+    float vaultH0;
+    float vaultH1;
 };
 
 layout(std430, binding = SSBO_HydroGraphEdges) readonly buffer HydroEdgesSSBO {
@@ -30,6 +34,7 @@ layout(std140, binding = UBO_BiomeHydroParams) uniform BiomeHydroParamsBlock {
     vec4  fbmParams;  // x=lacunarity, y=gain, z=moistureScale, w=meanderStrength
     vec4  levels0;    // x=oceanLevel, y=swampLevel, z=beachMaxHeight, w=highMountainHeight
     vec4  hydro0;     // x=riverHalfWidth, y=riverDepth, z=bankWidth, w=marshSlopeThreshold
+    vec4  erosion0;   // x=erosionStrength, y=ridgeSharpness, z=strataStrength, w=microReliefStrength
     ivec4 counts0;    // x=octaves, y=seed, z=macroEdgeCount, w=0
 } uWorld;
 
@@ -49,9 +54,13 @@ layout(std140, binding = UBO_BiomeHydroParams) uniform BiomeHydroParamsBlock {
 #define uRiverDepth          (uWorld.hydro0.y)
 #define uBankWidth           (uWorld.hydro0.z)
 #define uMarshSlopeThreshold (uWorld.hydro0.w)
+#define uErosionStrength     (uWorld.erosion0.x)
+#define uRidgeSharpness      (uWorld.erosion0.y)
+#define uStrataStrength      (uWorld.erosion0.z)
+#define uMicroReliefStrength (uWorld.erosion0.w)
 #define uOctaves             (uWorld.counts0.x)
 #define uSeed                (uWorld.counts0.y)
-#define uMacroEdgeCount      (uWorld.counts0.z)
+#define uMacroEdgeCount      (uWorld.counts0.z)  // total du graphe (info) ; le shader itère sur uChunkEdgeCount
 
 struct ClimateData {
     float continentalness;
@@ -68,11 +77,20 @@ struct ClimateData {
     float alpineMask;     // Masque additif des chaînes alpines
 };
 
+// Uniforms par chunk (posés avant chaque dispatch)
 uniform ivec2 uChunkCoord;
+uniform int   uChunkResolution;  // texels par côté : 256 (LOD 0), 128 (LOD 1), 64 (LOD 2)
+uniform int   uLodLevel;         // 0 = proche ... kChunkLodCount-1 = lointain
+uniform int   uChunkEdgeOffset;  // premier segment de rivière du chunk dans uMacroEdges[]
+uniform int   uChunkEdgeCount;   // 0 = aucune rivière à proximité : carving sauté
+
+// Taille d'un texel (m) : pilote le band-limiting anti-aliasing selon le LOD
+float chunkTexelSize() {
+    return CHUNK_SIZE_METERS / float(uChunkResolution);
+}
 
 vec2 texelToWorld(ivec2 texel) {
-    float texelSize = CHUNK_SIZE_METERS / float(CHUNK_TEX_RESOLUTION);
-    return vec2(uChunkCoord) * CHUNK_SIZE_METERS + (vec2(texel) + 0.5) * texelSize;
+    return vec2(uChunkCoord) * CHUNK_SIZE_METERS + (vec2(texel) + 0.5) * chunkTexelSize();
 }
 
 #endif  // ENV_WORLD_PARAMS_GLSL
