@@ -93,9 +93,12 @@ void EvalCarvedColumn(glm::vec2 wp, const std::vector<const MacroEdge*>& localEd
 
     const glm::vec2 meanderPos = ApplyMeanderOffset(wp, outMtnFactor, p);
     float           minSdf     = 500.0f;
+    float           secSdf     = 500.0f;
     float           bestAlt    = 0.0f;
+    float           secAlt     = 0.0f;
     float           bestWidth  = 0.0f;
     float           bestTunnel = 0.0f;
+    float           secTunnel  = 0.0f;
     float           bestIsLake = 0.0f;
     float           altNum     = 0.0f;
     float           tunNum     = 0.0f;
@@ -122,11 +125,18 @@ void EvalCarvedColumn(glm::vec2 wp, const std::vector<const MacroEdge*>& localEd
             tun = glm::mix(e->tunnel0, e->tunnel1, t);
         }
         if (d < minSdf) {
+            secSdf     = minSdf;
+            secAlt     = bestAlt;
+            secTunnel  = bestTunnel;
             minSdf     = d;
             bestAlt    = alt;
             bestWidth  = w;
             bestTunnel = tun;
             bestIsLake = isLakeEdge ? 1.0f : 0.0f;
+        } else if (d < secSdf) {
+            secSdf    = d;
+            secAlt    = alt;
+            secTunnel = tun;
         }
         const float distPos = std::max(d, 0.0f);
         if (distPos < 280.0f) {
@@ -137,23 +147,29 @@ void EvalCarvedColumn(glm::vec2 wp, const std::vector<const MacroEdge*>& localEd
         }
     }
 
+    if (minSdf < 6.0f && secSdf < 12.0f) {
+        constexpr float kS       = 6.0f;
+        const float     hS       = std::max(kS - (secSdf - minSdf), 0.0f) / kS;
+        minSdf                  -= hS * hS * kS * 0.25f;
+        const float     overlapW = 0.5f * (1.0f - SmoothStep(0.0f, 14.0f, secSdf - minSdf)) * SmoothStep(10.0f, 0.0f, minSdf);
+        bestAlt                  = glm::mix(bestAlt, secAlt, overlapW);
+        bestTunnel               = glm::mix(bestTunnel, secTunnel, overlapW);
+    }
+
     const float smoothTun   = (altDen > 1e-6f) ? (tunNum / altDen) : bestTunnel;
-    const float finalTunnel = glm::mix(bestTunnel, smoothTun, SmoothStep(4.5f, 28.0f, minSdf));
+    const float finalTunnel = glm::mix(bestTunnel, smoothTun, SmoothStep(10.0f, 34.0f, minSdf));
 
     const float smoothAlt      = (altDen > 1e-6f) ? (altNum / altDen) : bestAlt;
-    const float riverAlt       = std::max(glm::mix(bestAlt, smoothAlt, SmoothStep(4.5f, 28.0f, minSdf)), p.oceanLevel - 2.5f);
+    const float riverAlt       = std::max(glm::mix(bestAlt, smoothAlt, SmoothStep(10.0f, 34.0f, minSdf)), p.oceanLevel - 2.5f);
     const float sourceFade     = (bestIsLake > 0.5f) ? 1.0f : SmoothStep(0.0f, 2.2f, bestWidth);
     const float headScale      = (bestIsLake > 0.5f) ? 1.0f : glm::mix(0.28f, 1.0f, SmoothStep(0.0f, 2.8f, bestWidth));
     const float intensity      = SmoothStep(p.oceanLevel - 3.5f, p.oceanLevel - 0.5f, hMacro) * sourceFade;
     const float swampCarveDamp = 1.0f - 0.55f * SmoothStep(0.30f, 0.65f, c.swamp);
-    const float carveKeep      = 1.0f - SmoothStep(0.08f, 0.68f, finalTunnel);
-    const float valleyInt      = intensity * carveKeep * swampCarveDamp;
-    const float carveInt       = intensity * carveKeep;
     const float maxPush        = p.riverWidthMax * 0.5f + p.bankWidth + 20.0f;
     const float sdf            = glm::clamp(minSdf + (1.0f - intensity) * maxPush, -500.0f, 500.0f);
 
     const float widthNorm     = glm::clamp((bestWidth - 1.2f) / std::max(p.riverWidthMax * 0.5f - 1.2f, 1.0f), 0.0f, 1.0f);
-    const float bankFlat      = (bestIsLake > 0.5f) ? std::max(p.bankWidth, 6.0f) : std::max(p.bankWidth * 0.75f, 4.5f);
+    const float bankFlat      = (bestIsLake > 0.5f) ? std::max(p.bankWidth, 7.5f) : std::max(p.bankWidth, 5.5f + 0.18f * bestWidth);
     const float macroOver     = std::max(0.0f, hMacro - (riverAlt + 0.35f));
     const float wallJitter    = 1.0f + PerlinCpu(wp / 75.0f + glm::vec2(4.2f, 11.7f), p.seed) * 0.14f * outMtnFactor;
     const float detailValleyW = glm::clamp(
@@ -161,12 +177,17 @@ void EvalCarvedColumn(glm::vec2 wp, const std::vector<const MacroEdge*>& localEd
         40.0f, 210.0f) * headScale;
     const float macroValleyW  = glm::clamp(std::max(detailValleyW, (44.0f + macroOver * 2.2f) * headScale), detailValleyW, 255.0f);
 
-    const float dBank    = std::max(sdf - bankFlat, 0.0f);
-    float       dMask    = SmoothStep(0.0f, detailValleyW, dBank);
-    dMask                = glm::mix(dMask, dMask * dMask, 0.35f + 0.40f * widthNorm);
-    const float mMask    = SmoothStep(0.0f, macroValleyW, dBank);
-    const float effDMask = glm::mix(1.0f, dMask, valleyInt);
-    const float effMMask = glm::mix(1.0f, mMask, valleyInt);
+    const float dBank         = std::max(sdf - bankFlat, 0.0f);
+    const float channelTunnel = glm::mix(bestTunnel, finalTunnel, SmoothStep(6.0f, 24.0f, dBank));
+    const float carveKeep     = 1.0f - SmoothStep(0.18f, 0.65f, channelTunnel);
+    const float carveInt      = intensity * carveKeep;
+    const float outerDamp     = glm::mix(1.0f, swampCarveDamp, SmoothStep(0.0f, 12.0f, dBank));
+    const float valleyInt     = intensity * carveKeep * outerDamp;
+    float       dMask     = SmoothStep(0.0f, detailValleyW, dBank);
+    dMask                 = glm::mix(dMask, dMask * dMask, 0.35f + 0.40f * widthNorm);
+    const float mMask     = SmoothStep(0.0f, macroValleyW, dBank);
+    const float effDMask  = glm::mix(1.0f, dMask, valleyInt);
+    const float effMMask  = glm::mix(1.0f, mMask, valleyInt);
 
     float h = glm::mix(riverAlt + 0.35f, hMacro, effMMask) + hDetail * effDMask;
     const float lakeExtra      = (bestIsLake > 0.5f) ? glm::clamp(-sdf * 0.14f, 0.0f, 3.2f) : 0.0f;
@@ -178,16 +199,19 @@ void EvalCarvedColumn(glm::vec2 wp, const std::vector<const MacroEdge*>& localEd
         const glm::vec2 chWarp     = wp
                                    + glm::vec2(PerlinCpu(wp / 110.0f, p.seed),
                                                PerlinCpu(wp / 110.0f + glm::vec2(5.2f, 8.7f), p.seed)) * 26.0f;
-        const float chN         = std::abs(PerlinCpu(chWarp / 85.0f + glm::vec2(3.4f, 11.2f), p.seed));
-        const float channel     = 1.0f - SmoothStep(0.0f, 0.22f, chN);
-        const float macroIsland = PerlinCpu(wp / 72.0f + glm::vec2(17.1f, 4.3f), p.seed) * 0.65f
-                                + PerlinCpu(wp / 26.0f + glm::vec2(8.4f, 21.7f), p.seed) * 0.35f;
-        const float microBump   = PerlinCpu(wp / 11.0f + glm::vec2(2.7f, 13.9f), p.seed) * 0.16f;
-        const float islandH     = std::max(waterBase + 0.38f + macroIsland * 1.15f + microBump - channel * 1.15f,
-                                           p.oceanLevel + 0.25f);
-        const float riverKeep   = 1.0f - SmoothStep(-1.5f, 3.0f, sdf);
-        const float bayouTarget = glm::mix(islandH, std::min(h, waterBase - 1.5f), riverKeep);
-        h                       = glm::mix(h, bayouTarget, basinBlend);
+        const float chN           = std::abs(PerlinCpu(chWarp / 85.0f + glm::vec2(3.4f, 11.2f), p.seed));
+        const float channel       = 1.0f - SmoothStep(0.0f, 0.22f, chN);
+        const float macroIsland   = PerlinCpu(wp / 72.0f + glm::vec2(17.1f, 4.3f), p.seed) * 0.65f
+                                  + PerlinCpu(wp / 26.0f + glm::vec2(8.4f, 21.7f), p.seed) * 0.35f;
+        const float microBump     = PerlinCpu(wp / 11.0f + glm::vec2(2.7f, 13.9f), p.seed) * 0.16f;
+        const float islandH       = std::max(waterBase + 0.38f + macroIsland * 1.15f + microBump - channel * 1.15f,
+                                             p.oceanLevel + 0.25f);
+        const float riverBedKeep  = 1.0f - SmoothStep(-1.5f, 1.5f, sdf);
+        const float riverBankKeep = 1.0f - SmoothStep(1.5f, 8.5f, sdf);
+        const float bankH         = std::min(islandH, std::max(h, waterBase + 0.15f));
+        const float swampH        = glm::mix(islandH, bankH, riverBankKeep);
+        const float bayouTarget   = glm::mix(swampH, std::min(h, waterBase - 1.5f), riverBedKeep);
+        h                         = glm::mix(h, bayouTarget, basinBlend);
     }
     outCarved = h;
 }
@@ -326,16 +350,22 @@ inline float EvalCaveSdfFromColumn(glm::vec3 wp, const CaveColumn& col, int seed
     constexpr float kWallThick = 4.6f;
     const float fLinerBase  = std::abs(fCavBase - 0.5f * kWallThick) - 0.5f * kWallThick;
 
-    const float bedClipMask = 1.0f - SmoothStep(col.innerW - 1.5f, col.innerW + 0.5f, col.dAxis);
-    const float entryFade   = SmoothStep(0.055f, 0.095f, col.portal);
-    const float hClipRaw    = std::max(col.hTerrain - 0.20f, col.floorY + 1.2f * bedClipMask);
-    const float hClipY      = glm::mix(col.floorY - 4.0f, hClipRaw, entryFade);
-    const float fMountain   = wp.y - hClipY;
+    const float bedClipMask    = 1.0f - SmoothStep(col.innerW - 1.5f, col.innerW + 0.5f, col.dAxis);
+    const float entryFade      = SmoothStep(0.055f, 0.095f, col.portal);
+    const float rockCover      = std::max(0.0f, col.hTerrain - col.riverY);
+    const float bankZone       = SmoothStep(col.riverW + 0.5f, col.riverW + 2.5f, col.dAxis);
+    const float collarAllow    = SmoothStep(0.16f, 0.34f, col.portal) * SmoothStep(3.5f, 9.0f, rockCover);
+    const float effectiveEntry = glm::mix(entryFade, entryFade * collarAllow, bankZone);
+    const float bedLift        = 1.1f * bedClipMask * SmoothStep(0.16f, 0.32f, col.portal);
+    const float hClipRaw       = std::max(col.hTerrain - 0.35f, col.floorY + bedLift);
+    const float hClipY         = glm::mix(col.floorY - 4.0f, hClipRaw, effectiveEntry);
+    const float fMountain      = wp.y - hClipY;
 
     const float approx = std::max(fMountain, fLinerBase);
     if (approx > 4.0f || approx < -4.0f) return approx;
 
-    const float rockDisp   = Fbm3D(wp / 13.0f, seed + 409) * 2.2f + std::sin(wp.y * 0.60f) * 0.30f;
+    const float surfaceDamp = SmoothStep(0.0f, 3.0f, col.hTerrain - wp.y);
+    const float rockDisp    = (Fbm3D(wp / 13.0f, seed + 409) * 2.2f + std::sin(wp.y * 0.60f) * 0.30f) * surfaceDamp;
     const float floorFade  = SmoothStep(col.floorY - 0.5f, col.floorY + 2.2f, wp.y);
     const float wallNoise  = rockDisp * (0.20f + 0.55f * floorFade);
     const float fCavity    = SmoothMaxPoly(archD + wallNoise, fFloor + rockDisp * 0.18f, 1.2f);
@@ -420,7 +450,7 @@ void BuildTunnelWaterRibbon(glm::vec2 chunkOrigin, const std::vector<const CaveS
             const float riverW     = glm::mix(seg->w0, seg->w1, t);
             const float portal     = glm::mix(seg->portal0, seg->portal1, t);
             const float portalDist = glm::mix(seg->portalDist0, seg->portalDist1, t);
-            const float blendLift  = 0.015f * (1.0f - SmoothStep(0.16f, 0.28f, portal));
+            const float blendLift  = 0.005f * (1.0f - SmoothStep(0.16f, 0.28f, portal));
 
             Station& st = stations[static_cast<std::size_t>(k)];
             st.center   = wp;
@@ -468,7 +498,7 @@ void BuildTunnelWaterRibbon(glm::vec2 chunkOrigin, const std::vector<const CaveS
         for (int k = 0; k < steps; ++k) {
             const Station& a = stations[static_cast<std::size_t>(k)];
             const Station& b = stations[static_cast<std::size_t>(k + 1)];
-            if (std::max(a.portal, b.portal) < 0.09f) continue;
+            if (std::max(a.portal, b.portal) < 0.08f) continue;
 
             const float     pad  = std::max(a.halfW, b.halfW);
             const glm::vec2 qMn  = glm::min(a.center, b.center) - glm::vec2(pad);

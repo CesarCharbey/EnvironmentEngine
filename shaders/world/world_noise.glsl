@@ -242,4 +242,16 @@ float smoothTerrace(float x, float sharpness) {
     return f + smoothstep(0.5 - sharpness, 0.5 + sharpness, r);
 }
 
+// Smooth maximum (polynomial C1) : évite les cassures d'arête (C0) et tables plates dues à max().
+float smoothMax(float a, float b, float k) {
+    float h = max(k - abs(a - b), 0.0) / max(k, 1e-5);
+    return max(a, b) + h * h * k * 0.25;
+}
+
+// Compression douce dans (0, 1) centrée en 0.5 (dérivée 0.5 en x=0) : remplace clamp(n * s + 0.5, 0, 1)
+// sans écrêter les sommets/creux en plateaux plats artificiels.
+float softUnit(float x) {
+    return 0.5 + 0.5 * (x / sqrt(1.0 + x * x));
+}
+
 #endif  // ENV_WORLD_NOISE_GLSL

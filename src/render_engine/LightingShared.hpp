@@ -171,14 +171,27 @@ struct LightingShared {
     // --- Meshes 3D de végétation publiés par DeferredGPassSystem pour CascadedShadowSystem ---
     struct FoliageMeshInfo {
         GLuint     vao = 0;
+        GLuint     albedoAtlasTex = 0;
         glm::uvec4 indexCounts{0u};
         glm::uvec4 firstIndices{0u};
         glm::ivec4 baseVertices{0};
         glm::uvec4 indexCountsLod1{0u};
         glm::uvec4 firstIndicesLod1{0u};
         glm::ivec4 baseVerticesLod1{0};
+        glm::uvec4 indexCountsLod2{0u};
+        glm::uvec4 firstIndicesLod2{0u};
+        glm::ivec4 baseVerticesLod2{0};
+        std::uint32_t coniferLod0IndexCount  = 0;
+        std::uint32_t coniferLod0FirstIndex  = 0;
+        std::int32_t  coniferLod0BaseVertex  = 0;
+        std::uint32_t coniferProxyIndexCount = 0;
+        std::uint32_t coniferProxyFirstIndex = 0;
+        std::int32_t  coniferProxyBaseVertex = 0;
+        std::uint32_t broadProxyIndexCount   = 0;
+        std::uint32_t broadProxyFirstIndex   = 0;
+        std::int32_t  broadProxyBaseVertex   = 0;
         glm::vec4  archHeights{1.0f};
-        glm::vec4  fadeDistances{130.0f, 202.0f, 580.0f, 760.0f};
+        glm::vec4  fadeDistances{130.0f, 202.0f, 2350.0f, 2800.0f};
         glm::uvec4 fromAsset{0u};
         bool       valid = false;
     };

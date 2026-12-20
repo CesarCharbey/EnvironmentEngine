@@ -264,6 +264,26 @@ void BuildPlateHydrology(glm::ivec2 plateCell, const WorldGenParams& p,
         riverAlt[v] = std::min(riverAlt[v], targetV);
     }
 
+    // Altitudes médianes unifiées par segment actif (garantit riverAlt[u] >= edgeMidAlt[u] >= riverAlt[v])
+    // + parent principal par nœud (évite les doublons de segments aux confluences).
+    std::vector<float> edgeMidAlt(kCount, 0.0f);
+    std::vector<int>   mainParent(kCount, -1);
+    for (int u : order) {
+        if (!isActiveEdge(u)) continue;
+        const int       v         = downstream[u];
+        const glm::vec2 midUV     = 0.5f * (outNodes[u].position + outNodes[v].position);
+        const bool      nearSwamp = (climates[u].swamp > 0.005f || climates[v].swamp > 0.005f);
+        float           mAlt      = 0.5f * (riverAlt[u] + riverAlt[v]);
+        if (nearSwamp) {
+            mAlt = std::min(mAlt, std::max(EvalMacroBaseHeightCpu(midUV, p), p.oceanLevel - 2.5f));
+        }
+        edgeMidAlt[u] = std::clamp(mAlt, riverAlt[v], riverAlt[u]);
+
+        if (mainParent[v] == -1 || outNodes[u].waterFlow > outNodes[mainParent[v]].waterFlow) {
+            mainParent[v] = u;
+        }
+    }
+
     // 6. Émission des courbes de Bézier quadratiques C1 monotones, sources réalistes & embouchures mer
     auto pushEdge = [&](glm::vec2 p0, glm::vec2 p1, float h0, float h1, float w0, float w1) {
         if (static_cast<int>(outEdges.size()) >= kMaxEdgesPerPlate) return;
@@ -289,7 +309,7 @@ void BuildPlateHydrology(glm::ivec2 plateCell, const WorldGenParams& p,
             const float     t    = static_cast<float>(s) / static_cast<float>(kSrcSubdivs);
             const float     it   = 1.0f - t;
             const glm::vec2 curP = (it * it) * pStart + (2.0f * it * t) * ctrl + (t * t) * pEnd;
-            const float     curH = std::min(prevH, glm::mix(altStart, altEnd, t));
+            const float     curH = (s == kSrcSubdivs) ? std::min(prevH, altEnd) : std::clamp(glm::mix(altStart, altEnd, t), altEnd, prevH);
             const float     curW = glm::mix(wStart, wEnd, t);
             pushEdge(prevP, curP, prevH, curH, prevW, curW);
             prevP = curP;
@@ -305,11 +325,7 @@ void BuildPlateHydrology(glm::ivec2 plateCell, const WorldGenParams& p,
         const float     altU  = riverAlt[u];
         const float     altV  = std::min(riverAlt[v], altU);
         const glm::vec2 midUV = 0.5f * (outNodes[u].position + outNodes[v].position);
-        const bool      nearSwamp = (climates[u].swamp > 0.002f || climates[v].swamp > 0.002f);
-        const float     altUVRaw  = 0.5f * (altU + altV);
-        const float     altUV     = nearSwamp
-                                      ? std::clamp(EvalMacroBaseHeightCpu(midUV, p), altV, altU)
-                                      : altUVRaw;
+        const float     altUV = edgeMidAlt[u];
         const float     wU    = calcHalfWidth(outNodes[u].waterFlow);
         const float     wV    = calcHalfWidth(outNodes[v].waterFlow);
         const float     wMidU = 0.5f * (wU + wV);
@@ -366,7 +382,7 @@ void BuildPlateHydrology(glm::ivec2 plateCell, const WorldGenParams& p,
                 static_cast<int>(outEdges.size()) + 4 <= kMaxEdgesPerPlate) {
                 const float R = glm::mix(
                     16.0f, 30.0f, Hash22Cpu(srcPos * 0.02f, p.seed + 811).x * 0.5f + 0.5f);
-                const float     lakeAlt = std::max(altUV + 0.4f, altU - 1.5f);
+                const float     lakeAlt = std::max(altUV + 0.35f, std::min(altU, altUV + 2.5f));
                 const glm::vec2 dir     = (fLen > 1e-4f) ? (flowOut / fLen) : glm::vec2(1.0f, 0.0f);
                 const glm::vec2 perp(-dir.y, dir.x);
                 const glm::vec2 axis = glm::normalize(perp * 0.85f + dir * 0.35f);
@@ -382,7 +398,7 @@ void BuildPlateHydrology(glm::ivec2 plateCell, const WorldGenParams& p,
                 hPick < 0.52f && static_cast<int>(outEdges.size()) + 4 <= kMaxEdgesPerPlate) {
                 const float R = glm::mix(
                     11.0f, 22.0f, Hash22Cpu(srcPos * 0.02f, p.seed + 823).x * 0.5f + 0.5f);
-                const float     lakeAlt = std::max(altUV + 0.25f, altU - 0.8f);
+                const float     lakeAlt = std::max(altUV + 0.35f, std::min(altU, altUV + 2.5f));
                 const glm::vec2 dir     = (fLen > 1e-4f) ? (flowOut / fLen) : glm::vec2(1.0f, 0.0f);
                 const glm::vec2 perp(-dir.y, dir.x);
                 const glm::vec2 axis = glm::normalize(perp * 0.80f + dir * 0.40f);
@@ -401,39 +417,66 @@ void BuildPlateHydrology(glm::ivec2 plateCell, const WorldGenParams& p,
 
         if (isActiveEdge(v)) {
             const int       w          = downstream[v];
-            const float     altW       = std::min(riverAlt[w], altV);
+            const float     altVClamped = std::min(riverAlt[v], altUV);
+            const float     altVW       = std::min(edgeMidAlt[v], altVClamped);
             const glm::vec2 midVW      = 0.5f * (outNodes[v].position + outNodes[w].position);
-            const bool      nearSwampV = nearSwamp || (climates[w].swamp > 0.01f);
-            const float     altVW      = nearSwampV
-                                           ? std::clamp(EvalMacroBaseHeightCpu(midVW, p), altW, altV)
-                                           : (0.5f * (altV + altW));
+            const bool      nearSwampV = (climates[u].swamp > 0.005f || climates[v].swamp > 0.005f || climates[w].swamp > 0.005f);
             const float     wW         = calcHalfWidth(outNodes[w].waterFlow);
             const float     wMidV      = 0.5f * (wV + wW);
 
-            glm::vec2 prevP = midUV;
-            float     prevH = altUV;
-            float     prevW = wMidU;
+            if (u == mainParent[v]) {
+                glm::vec2 prevP = midUV;
+                float     prevH = altUV;
+                float     prevW = wMidU;
 
-            for (int s = 1; s <= kSubdivs; ++s) {
-                const float t  = static_cast<float>(s) / static_cast<float>(kSubdivs);
-                const float it = 1.0f - t;
+                for (int s = 1; s <= kSubdivs; ++s) {
+                    const float t  = static_cast<float>(s) / static_cast<float>(kSubdivs);
+                    const float it = 1.0f - t;
 
-                const glm::vec2 curP = (it * it) * midUV + (2.0f * it * t) * outNodes[v].position + (t * t) * midVW;
-                float           curH = std::min(prevH, (it * it) * altUV + (2.0f * it * t) * altV + (t * t) * altVW);
-                if (nearSwampV) {
-                    curH = std::min(curH, std::max(EvalMacroBaseHeightCpu(curP, p), p.oceanLevel - 2.5f));
+                    const glm::vec2 curP = (it * it) * midUV + (2.0f * it * t) * outNodes[v].position + (t * t) * midVW;
+                    const float     bezH = (it * it) * altUV + (2.0f * it * t) * altVClamped + (t * t) * altVW;
+                    float           curH = (s == kSubdivs) ? altVW : std::clamp(bezH, altVW, prevH);
+                    if (nearSwampV && s < kSubdivs) {
+                        curH = std::max(altVW, std::min(curH, std::max(EvalMacroBaseHeightCpu(curP, p), p.oceanLevel - 2.5f)));
+                    }
+                    const float     curW = glm::mix(wMidU, wMidV, t);
+
+                    pushEdge(prevP, curP, prevH, curH, prevW, curW);
+                    prevP = curP;
+                    prevH = curH;
+                    prevW = curW;
                 }
-                const float     curW = glm::mix(wMidU, wMidV, t);
+            } else {
+                // Affluent secondaire : se raccorde exactement en midVW (début du tronçon v -> w)
+                // Garantit altUV >= riverAlt[v] >= edgeMidAlt[v] = altVW (0 jonction montante, 0 écart).
+                const glm::vec2 pEnd = midVW;
+                const float     hEnd = std::min(altUV, altVW);
+                const glm::vec2 ctrl = glm::mix(0.5f * (midUV + pEnd), outNodes[v].position, 0.55f);
 
-                pushEdge(prevP, curP, prevH, curH, prevW, curW);
-                prevP = curP;
-                prevH = curH;
-                prevW = curW;
+                constexpr int kTribSubdivs = 4;
+                const float   wEnd         = std::min(wMidU, wMidV);
+                glm::vec2     prevP        = midUV;
+                float         prevH        = altUV;
+                float         prevW        = wMidU;
+                for (int s = 1; s <= kTribSubdivs; ++s) {
+                    const float     t    = static_cast<float>(s) / static_cast<float>(kTribSubdivs);
+                    const float     it   = 1.0f - t;
+                    const glm::vec2 curP = (it * it) * midUV + (2.0f * it * t) * ctrl + (t * t) * pEnd;
+                    const float     tAlt = std::pow(t, 0.55f);
+                    const float     curH = (s == kTribSubdivs)
+                                               ? hEnd
+                                               : std::clamp(glm::mix(altUV, hEnd, tAlt), hEnd, prevH);
+                    const float     curW = glm::mix(wMidU, wEnd, t);
+                    pushEdge(prevP, curP, prevH, curH, prevW, curW);
+                    prevP = curP;
+                    prevH = curH;
+                    prevW = curW;
+                }
             }
         } else {
             // Embouchure : prolongée jusque dans l'océan de la plaque avec estuaire élargi
             const bool  hitsOcean = !inPlate[v] || outNodes[v].altitude <= p.oceanLevel;
-            const float endH      = hitsOcean ? (p.oceanLevel - 3.0f) : altV;
+            const float endH      = std::min(altUV, hitsOcean ? (p.oceanLevel - 3.0f) : altV);
             const float endW      = hitsOcean ? std::min(wV * 1.45f, p.riverWidthMax * 0.65f) : wV * 1.15f;
             pushEdge(midUV, outNodes[v].position, altUV, endH, wMidU, endW);
         }

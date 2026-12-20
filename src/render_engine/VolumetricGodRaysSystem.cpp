@@ -87,6 +87,8 @@ public:
         exposureHistProg_   = &ctx.shaders.LoadCompute("render.exposure_histogram", "render/exposure_histogram.comp");
         exposureAdaptProg_  = &ctx.shaders.LoadCompute("render.exposure_adapt", "render/exposure_adapt.comp");
         rainShaftsProg_     = &ctx.shaders.LoadCompute("render.rain_shafts", "render/rain_shafts.comp");
+        taaProg_            = &ctx.shaders.LoadCompute("render.taa_resolve", "render/taa_resolve.comp");
+        taaProgGen_         = taaProg_->Generation();
         cloudUbo_.Create(sizeof(CloudParamsUbo), GL_DYNAMIC_STORAGE_BIT, nullptr, "clouds.paramsUbo");
         surfaceLightingUbo_.Create(sizeof(SurfaceLightingUbo), GL_DYNAMIC_STORAGE_BIT, nullptr,
                                    "godrays.surfaceLightingUbo");
@@ -110,7 +112,26 @@ public:
             display_.Create(desc);
             displayDirty_ = true;
         } else if (display_.Resize(w, h)) {
-            displayDirty_ = true;
+            displayDirty_    = true;
+            taaHistoryValid_ = false;
+        }
+        if (!taaInputFbo_.IsValid()) {
+            gpu::Framebuffer::Desc td;
+            td.width     = w;
+            td.height    = h;
+            td.colors    = {{GL_RGBA8, {}, "post.taaInput"}};
+            td.debugName = "post.taaInput";
+            taaInputFbo_.Create(td);
+            taaHistoryValid_ = false;
+        } else if (taaInputFbo_.Resize(w, h)) {
+            taaHistoryValid_ = false;
+        }
+        if (taaProg_ && taaProg_->Generation() != taaProgGen_) {
+            taaProgGen_      = taaProg_->Generation();
+            taaHistoryValid_ = false;
+        }
+        if (ctx.renderOriginShifted || SharedLighting().dataView) {
+            taaHistoryValid_ = false;
         }
 
         // --- Champ météo & advection par le vent (synchronisé avec CelestialAtmosphereSystem) ---
@@ -501,7 +522,11 @@ public:
         // --- Histogramme GPU de luminance (exposition automatique temporelle) ---
         const bool useHist = ComputeExposureHistogram(ctx, clouds);
 
-        display_.Bind();
+        const GLsizei dispW  = display_.Width();
+        const GLsizei dispH  = display_.Height();
+        const bool    useTaa = taaEnabled_ && !sh.dataView && taaProg_ && taaProg_->IsValid() &&
+                               taaInputFbo_.IsValid() && dispW > 0 && dispH > 0;
+        (useTaa ? taaInputFbo_ : display_).Bind();
         glDisable(GL_DEPTH_TEST);
         glDepthMask(GL_FALSE);
         ctx.blackboard.BindTexture(env::bb::SceneColor, env::bind::tex::SceneColor);
@@ -540,6 +565,46 @@ public:
         emptyVao_.Bind();
         glDrawArrays(GL_TRIANGLES, 0, 3);
         glBindVertexArray(0);
+
+        // --- Temporal Anti-Aliasing (TAA) + Contrast-Adaptive Sharpening (CAS) ---
+        if (useTaa) {
+            if (taaHistorySize_.x != dispW || taaHistorySize_.y != dispH || !taaHistory_[0].IsValid()) {
+                for (int i = 0; i < 2; ++i) {
+                    gpu::Texture2D::Desc hd;
+                    hd.width          = dispW;
+                    hd.height         = dispH;
+                    hd.internalFormat = GL_RGBA8;
+                    hd.sampler        = gpu::SamplerDesc{};  // linéaire, GL_CLAMP_TO_EDGE
+                    hd.debugName      = (i == 0) ? "post.taaHistory0" : "post.taaHistory1";
+                    taaHistory_[i].Create(hd);
+                }
+                taaHistorySize_  = {dispW, dispH};
+                taaCurr_         = 0;
+                taaHistoryValid_ = false;
+            }
+            const int prevIdx = 1 - taaCurr_;
+            taaProg_->Use();
+            taaProg_->Set("uHistoryValid",    taaHistoryValid_ && !ctx.renderOriginShifted);
+            taaProg_->Set("uBaseBlend",       taaBaseBlend_);
+            taaProg_->Set("uSharpenStrength", taaSharpen_);
+            taaInputFbo_.Color(0).BindUnit(env::bind::tex::SceneColor);
+            taaHistory_[prevIdx].BindUnit(env::bind::tex::CloudWeatherMap);
+            ctx.blackboard.BindTexture(env::bb::GBufferVelocity, env::bind::tex::GBufferVelocity);
+            ctx.blackboard.BindTexture(env::bb::SceneDepth,      env::bind::tex::SceneDepth);
+            ctx.blackboard.BindTexture(env::bb::GBufferDepth,    env::bind::tex::GBufferDepth);
+            glBindImageTexture(env::bind::image::VolumetricOut, taaHistory_[taaCurr_].Id(), 0, GL_FALSE, 0,
+                               GL_WRITE_ONLY, GL_RGBA8);
+            glDispatchCompute(static_cast<GLuint>((dispW + 7) / 8), static_cast<GLuint>((dispH + 7) / 8), 1u);
+            glMemoryBarrier(GL_SHADER_IMAGE_ACCESS_BARRIER_BIT | GL_TEXTURE_FETCH_BARRIER_BIT |
+                            GL_TEXTURE_UPDATE_BARRIER_BIT);
+            glCopyImageSubData(taaHistory_[taaCurr_].Id(), GL_TEXTURE_2D, 0, 0, 0, 0,
+                               display_.Color(0).Id(), GL_TEXTURE_2D, 0, 0, 0, 0, dispW, dispH, 1);
+            taaCurr_         = prevIdx;
+            taaHistoryValid_ = true;
+        } else {
+            taaHistoryValid_ = false;
+        }
+
         glEnable(GL_DEPTH_TEST);
         glDepthMask(GL_TRUE);
 
@@ -569,6 +634,11 @@ public:
                                      env::bb::CloudShadowMap, env::bb::VolumetricGodRays})
             ctx.blackboard.UnpublishIfProducer(key, kProducer);
         display_.Destroy();
+        taaInputFbo_.Destroy();
+        taaHistory_[0].Destroy();
+        taaHistory_[1].Destroy();
+        taaHistorySize_  = {0, 0};
+        taaHistoryValid_ = false;
         emptyVao_.Destroy();
         shapeNoise_.Destroy();
         detailNoise_.Destroy();
@@ -591,7 +661,7 @@ public:
         surfaceLightingUbo_.Destroy();
         tonemapProg_ = noiseProg_ = weatherProg_ = cloudsProg_ = shadowProg_ = reprojectProg_ = godRaysProg_ =
             lightningBoltProg_ = lightningBloomProg_ = exposureHistProg_ = exposureAdaptProg_ = rainShaftsProg_ =
-                nullptr;
+                taaProg_ = nullptr;
         // [DEV 2 WORKSPACE] — Spécification fonctionnelle
         // Entrées  : ressources créées par Init.
         // Sorties  : clés clouds.*, volumetrics.godRays et scene.display retirées ; textures et cibles
@@ -727,6 +797,13 @@ public:
         ImGui::BeginDisabled(tonemapper_ != 2);
         ImGui::SliderFloat("Point blanc", &whitePoint_, 1.0f, 32.0f);
         ImGui::EndDisabled();
+
+        ImGui::SeparatorText("Anti-aliasing temporel (TAA)");
+        if (ImGui::Checkbox("Activer TAA", &taaEnabled_)) {
+            taaHistoryValid_ = false;
+        }
+        ImGui::SliderFloat("Blend temporel TAA", &taaBaseBlend_, 0.04f, 0.50f, "%.2f");
+        ImGui::SliderFloat("Nettete (CAS)", &taaSharpen_, 0.0f, 1.0f, "%.2f");
     }
 
 private:
@@ -1261,6 +1338,16 @@ private:
     gpu::ShaderProgram* exposureHistProg_   = nullptr;
     gpu::ShaderProgram* exposureAdaptProg_  = nullptr;
     gpu::ShaderProgram* rainShaftsProg_     = nullptr;
+    gpu::ShaderProgram* taaProg_            = nullptr;
+    gpu::Framebuffer    taaInputFbo_;
+    gpu::Texture2D      taaHistory_[2];
+    glm::ivec2          taaHistorySize_{0};
+    int                 taaCurr_            = 0;
+    std::uint32_t       taaProgGen_         = 0;
+    bool                taaHistoryValid_    = false;
+    bool                taaEnabled_         = true;
+    float               taaBaseBlend_       = 0.12f;
+    float               taaSharpen_         = 0.35f;
     gpu::Texture2D      godRaysTargets_[2];
     int                 godRaysCurrent_      = 0;
     glm::ivec2          godRaysSize_{0};

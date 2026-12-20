@@ -27,7 +27,7 @@ void main() {
     vec2  uvClamped   = clamp(uv, halfTexel, 1.0 - halfTexel);
     vec4  hn          = textureLod(uHeightNormal, uvClamped, 0.0);
     vec2  deltaMeters = (uv - uvClamped) * CHUNK_SIZE_METERS;
-    vec2  grad        = hn.b > 0.05 ? clamp(-vec2(hn.g, hn.a) / max(hn.b, 0.25), vec2(-4.0), vec2(4.0)) : vec2(0.0);
+    vec2  grad        = clamp(-vec2(hn.g, hn.a) / max(hn.b, 0.12), vec2(-6.0), vec2(6.0)) * smoothstep(0.02, 0.12, hn.b);
     float h           = hn.r + dot(grad, deltaMeters);
     vec3  pos         = uChunkOffset + vec3(aGrid.x, h - aGrid.y * uSkirtDepth, aGrid.z);
 

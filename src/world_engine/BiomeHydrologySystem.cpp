@@ -32,6 +32,7 @@
 #include "core/SystemRegistry.hpp"
 #include "core/gpu/GpuBuffer.hpp"
 #include "core/gpu/ShaderManager.hpp"
+#include "core/gpu/Texture2D.hpp"
 #include "world_engine/CaveSurfaceNets.hpp"
 #include "world_engine/ChunkEdgeCulling.hpp"
 #include "world_engine/HydrologyBridge.hpp"
@@ -81,12 +82,30 @@ constexpr int         kMaxChunksPerFrameLimit = 32;
 constexpr int         kMaxHashChecksPerFrame  = 2048; // vérifie rapidement tous les chunks actifs après chargement d'une plaque
 constexpr int         kMaxCachedPlates        = 16;   // >= 9 (voisinage 3x3 autour de la caméra)
 constexpr std::size_t kUploadRingSize         = 4;
+constexpr int         kHorizonRes             = 1024;
+constexpr float       kHorizonExtent          = 32768.0f;
+constexpr int         kHorizonSnapChunks      = 4;
 
 class BiomeHydrologySystem final : public ISystemModule {
 public:
     void Init(EngineContext& ctx) override {
         computeTerrain_ = &ctx.shaders.LoadCompute("world.terrain_fbm", "world/terrain_fbm.comp");
         lastShaderGen_  = computeTerrain_->Generation();
+        horizonProg_    = &ctx.shaders.LoadCompute("world.horizon_macro", "world/horizon_macro.comp");
+        horizonShaderGen_ = horizonProg_->Generation();
+
+        gpu::Texture2D::Desc hDesc{};
+        hDesc.width             = kHorizonRes;
+        hDesc.height            = kHorizonRes;
+        hDesc.internalFormat    = GL_RGBA32F;
+        hDesc.levels            = 1;
+        hDesc.sampler.minFilter = GL_LINEAR;
+        hDesc.sampler.magFilter = GL_LINEAR;
+        hDesc.sampler.wrapS     = GL_CLAMP_TO_EDGE;
+        hDesc.sampler.wrapT     = GL_CLAMP_TO_EDGE;
+        hDesc.debugName         = "world.horizonMacro";
+        horizonMacroTex_.Create(hDesc);
+        ctx.blackboard.PublishTexture(bb::WorldHydroMacroMap, horizonMacroTex_, "Dev 1");
 
         for (std::size_t i = 0; i < kUploadRingSize; ++i) {
             paramsUboRing_[i].Create(sizeof(BiomeHydroParamsUbo), GL_DYNAMIC_STORAGE_BIT, nullptr,
@@ -135,13 +154,16 @@ public:
             ctx.registry.ctx().insert_or_assign<ActiveHydrologyContext>(ActiveHydrologyContext{latestSnapshot_});
             snapshotDirty_ = false;
         }
+        UpdateHorizonMacro(ctx);
         GenerateChunks(ctx);
     }
 
     void Shutdown(EngineContext& ctx) override {
         if (job_ && job_->running) job_->future.wait();
+        ctx.blackboard.UnpublishIfProducer(bb::WorldHydroMacroMap, "Dev 1");
         ctx.blackboard.UnpublishIfProducer(bb::WorldHydroGraphNodes, "Dev 1");
         ctx.blackboard.UnpublishIfProducer(bb::WorldHydroGraphEdges, "Dev 1");
+        horizonMacroTex_.Destroy();
         for (std::size_t i = 0; i < kUploadRingSize; ++i) {
             paramsUboRing_[i].Destroy();
             chunkEdgesRing_[i].Destroy();
@@ -385,6 +407,42 @@ private:
         if (platesDirty_) RebuildActiveEdgeList();
     }
 
+    void UpdateHorizonMacro(EngineContext& ctx) {
+        if (!horizonProg_ || !horizonProg_->IsValid()) return;
+        const glm::dvec3 absCam =
+            RenderOriginWorld(ctx.renderOriginChunk) + glm::dvec3(ctx.environment.cameraPosition);
+        const glm::ivec2 camC = WorldToChunk(absCam);
+        const glm::ivec2 snapC(env::detail::FloorDiv(camC.x, kHorizonSnapChunks) * kHorizonSnapChunks,
+                               env::detail::FloorDiv(camC.y, kHorizonSnapChunks) * kHorizonSnapChunks);
+        const std::uint32_t sGen = horizonProg_->Generation();
+        if (horizonValid_ && snapC == horizonCenterChunk_ && horizonParamsEpoch_ == paramsEpoch_ &&
+            sGen == horizonShaderGen_) {
+            return;
+        }
+
+        uploadRingIdx_ = (uploadRingIdx_ + 1) % kUploadRingSize;
+        gpu::GpuBuffer& frameUbo = paramsUboRing_[uploadRingIdx_];
+        frameUbo.UploadObject(BuildBiomeHydroParamsUbo(params_, 0));
+        frameUbo.BindBase(GL_UNIFORM_BUFFER, env::bind::ubo::BiomeHydroParams);
+
+        const glm::vec2 originW = glm::vec2(snapC) * kChunkSizeMeters - glm::vec2(kHorizonExtent * 0.5f);
+        horizonProg_->Use();
+        horizonProg_->Set("uChunkResolution", 8);
+        horizonProg_->Set("uLodLevel", 3);
+        horizonProg_->Set("uChunkEdgeCount", 0);
+        horizonProg_->Set("uHorizonOriginWorld", originW);
+        horizonProg_->Set("uHorizonExtent", kHorizonExtent);
+        horizonProg_->Set("uHorizonRes", kHorizonRes);
+        horizonMacroTex_.BindImage(env::bind::image::HeightNormalOut, GL_WRITE_ONLY, 0, GL_RGBA32F);
+        glDispatchCompute(kHorizonRes / 16, kHorizonRes / 16, 1);
+        glMemoryBarrier(GL_TEXTURE_FETCH_BARRIER_BIT | GL_SHADER_IMAGE_ACCESS_BARRIER_BIT);
+
+        horizonValid_       = true;
+        horizonCenterChunk_ = snapC;
+        horizonParamsEpoch_ = paramsEpoch_;
+        horizonShaderGen_   = sGen;
+    }
+
     // ------------------------------------------------------------------ génération des chunks
     void GenerateChunks(EngineContext& ctx) {
         stats_.generatedThisFrame = stats_.invalidThisFrame = stats_.staleThisFrame = 0;
@@ -422,15 +480,14 @@ private:
             return a.priority != b.priority ? a.priority < b.priority : a.distSq < b.distSq;
         });
 
-        gpu::GpuBuffer& frameUbo   = paramsUboRing_[uploadRingIdx_];
-        gpu::GpuBuffer& frameEdges = chunkEdgesRing_[uploadRingIdx_];
-
         jobs_.clear();
         chunkEdgeScratch_.clear();
-        const std::size_t maxEdgesTotal = static_cast<std::size_t>(frameEdges.Size() / sizeof(MacroEdge));
+        const std::size_t maxEdgesTotal = static_cast<std::size_t>(chunkEdgesRing_[0].Size() / sizeof(MacroEdge));
         const int         budget        = std::min(params_.maxChunksPerFrame, kMaxChunksPerFrameLimit);
         for (const Candidate& cand : candidates_) {
-            if (static_cast<int>(jobs_.size()) >= budget) break;
+            const bool isLodSwap = (cand.priority == -1);
+            if (!isLodSwap && static_cast<int>(jobs_.size()) >= budget) break;
+            if (static_cast<int>(jobs_.size()) >= kMaxChunksPerFrameLimit) break;
             const auto& coord = ctx.registry.get<const ChunkCoordComponent>(cand.entity);
 
             culler_.Query(coord.coord, cullIdx_);
@@ -447,6 +504,8 @@ private:
         if (jobs_.empty()) return;
 
         uploadRingIdx_ = (uploadRingIdx_ + 1) % kUploadRingSize;
+        gpu::GpuBuffer& frameUbo   = paramsUboRing_[uploadRingIdx_];
+        gpu::GpuBuffer& frameEdges = chunkEdgesRing_[uploadRingIdx_];
 
         if (!chunkEdgeScratch_.empty()) {
             frameEdges.Upload(chunkEdgeScratch_.data(),
@@ -505,6 +564,12 @@ private:
     }
 
     gpu::ShaderProgram* computeTerrain_ = nullptr;
+    gpu::ShaderProgram* horizonProg_    = nullptr;
+    gpu::Texture2D      horizonMacroTex_;
+    glm::ivec2          horizonCenterChunk_{999999, 999999};
+    std::uint32_t       horizonParamsEpoch_ = 0;
+    std::uint32_t       horizonShaderGen_   = 0;
+    bool                horizonValid_       = false;
     WorldGenParams      params_;
 
     std::uint32_t paramsEpoch_     = 1;

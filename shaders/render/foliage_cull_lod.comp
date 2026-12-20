@@ -1,0 +1,141 @@
+#version 460 core
+// =============================================================================
+//  shaders/render/foliage_cull_lod.comp                               [DEV 2]
+//  Culling frustum & tri LOD PAR INSTANCE sur GPU (zéro bascule par chunk) :
+//    * Buckets globaux SSBO_Dev2Scratch (7 DrawElementsIndirectCommand) :
+//        0 = Conifer LOD0   1 = Broad LOD0
+//        2 = Conifer LOD1   3 = Broad LOD1
+//        4 = Shrub          5 = Rock
+//        6 = Tree LOD2 (imposteur hémi-octaédrique 8 sommets, 4 espèces)
+//    * Émission simultanée dans les zones de recouvrement pour cross-fade Bayer
+// =============================================================================
+#include "common/global_ubo.glsl"
+
+layout(local_size_x = 64, local_size_y = 1, local_size_z = 1) in;
+
+layout(std430, binding = SSBO_FoliageInstances) readonly buffer SrcFoliageInstances {
+    FoliageInstance srcInstances[];
+};
+
+layout(std430, binding = SSBO_FoliageIndirectCmds) readonly buffer SrcIndirectCmds {
+    DrawElementsIndirectCommand srcCmds[];
+};
+
+layout(std430, binding = SSBO_FoliageVisible) writeonly buffer DstVisibleInstances {
+    FoliageInstance dstInstances[];
+};
+
+layout(std430, binding = SSBO_Dev2Scratch) buffer DstVisibleCmds {
+    DrawElementsIndirectCommand dstCmds[];
+};
+
+layout(binding = TEX_CloudDetailNoise) uniform sampler2D uTerrainHiz;
+
+uniform vec3  uChunkOffset;
+uniform vec4  uFrustumPlanes[5];  // normalisés côté CPU
+uniform vec4  uLodRanges;         // x=lod0End, y=lod1Start, z=lod1End, w=lod2Start
+uniform vec4  uMaxDists;          // x=shrubMax, y=rockMax, z=treeMax, w=0
+uniform uint  uBucketBase[7];
+uniform uint  uBucketCap[7];
+uniform int   uFirstArch;         // 1 (Shrub+Tree+Rock) ou 2 (Tree seul)
+uniform int   uUseHiz;
+uniform vec2  uHizSize;
+uniform int   uHizMaxMip;
+
+bool IsOccludedByTerrainHiz(vec3 basePos, float radiusXZ, float heightY) {
+    vec3 bMin = basePos + vec3(-radiusXZ, -1.0, -radiusXZ);
+    vec3 bMax = basePos + vec3( radiusXZ, heightY, radiusXZ);
+    vec2 uvMin = vec2(1.0);
+    vec2 uvMax = vec2(0.0);
+    float maxReverseZ = 0.0;
+
+    for (int i = 0; i < 8; ++i) {
+        vec3 corner = vec3(
+            ((i & 1) != 0) ? bMax.x : bMin.x,
+            ((i & 2) != 0) ? bMax.y : bMin.y,
+            ((i & 4) != 0) ? bMax.z : bMin.z
+        );
+        vec4 clip = uEnv.viewProj * vec4(corner, 1.0);
+        if (clip.w <= 0.1) return false;
+        vec3 ndc = clip.xyz / clip.w;
+        vec2 uv  = ndc.xy * 0.5 + 0.5;
+        uvMin = min(uvMin, uv);
+        uvMax = max(uvMax, uv);
+        maxReverseZ = max(maxReverseZ, ndc.z);
+    }
+
+    if (uvMax.x < 0.0 || uvMax.y < 0.0 || uvMin.x > 1.0 || uvMin.y > 1.0) return false;
+    uvMin = clamp(uvMin, vec2(0.0), vec2(1.0));
+    uvMax = clamp(uvMax, vec2(0.0), vec2(1.0));
+
+    vec2  spanPx = (uvMax - uvMin) * uHizSize;
+    float mip    = clamp(ceil(log2(max(max(spanPx.x, spanPx.y), 1.0))), 0.0, float(uHizMaxMip));
+    float d00    = textureLod(uTerrainHiz, vec2(uvMin.x, uvMin.y), mip).r;
+    float d10    = textureLod(uTerrainHiz, vec2(uvMax.x, uvMin.y), mip).r;
+    float d01    = textureLod(uTerrainHiz, vec2(uvMin.x, uvMax.y), mip).r;
+    float d11    = textureLod(uTerrainHiz, vec2(uvMax.x, uvMax.y), mip).r;
+    float occZ   = min(min(d00, d10), min(d01, d11));
+    return (occZ > 0.0) && (maxReverseZ < occZ * 0.985 - 1e-6);
+}
+
+bool SphereInFrustum(vec3 center, float radius) {
+    for (int i = 0; i < 5; ++i) {
+        if (dot(uFrustumPlanes[i].xyz, center) + uFrustumPlanes[i].w < -radius) {
+            return false;
+        }
+    }
+    return true;
+}
+
+void EmitInstance(uint bucket, FoliageInstance inst, vec3 relPos) {
+    uint slot = atomicAdd(dstCmds[bucket].instanceCount, 1u);
+    if (slot < uBucketCap[bucket]) {
+        inst.positionScale.xyz = relPos;
+        dstInstances[uBucketBase[bucket] + slot] = inst;
+    }
+}
+
+void main() {
+    uint arch = uint(uFirstArch) + gl_WorkGroupID.y;
+    if (arch < 1u || arch >= 4u) return;
+
+    DrawElementsIndirectCommand sc = srcCmds[arch];
+    uint idx = gl_GlobalInvocationID.x;
+    if (idx >= sc.instanceCount) return;
+
+    FoliageInstance inst = srcInstances[sc.baseInstance + idx];
+    vec3 relPos = uChunkOffset + inst.positionScale.xyz;
+
+    float radius = (arch == 2u) ? 18.0 : 3.0;
+    if (!SphereInFrustum(relPos + vec3(0.0, (arch == 2u) ? 9.0 : 1.5, 0.0), radius)) return;
+
+    float d = length(relPos - envCameraPosition());
+    if (uUseHiz != 0 && d > 60.0) {
+        float sc       = max(inst.positionScale.w, 0.5);
+        float radiusXZ = (arch == 2u) ? (7.5 * sc) : 2.5;
+        float heightY  = (arch == 2u) ? (22.0 * sc) : 3.5;
+        if (IsOccludedByTerrainHiz(relPos, radiusXZ, heightY)) return;
+    }
+
+    if (arch == 2u) {
+        if (d > uMaxDists.z) return;
+        bool isConifer = (int(inst.params.z + 0.5) == 0);
+        if (d <= uLodRanges.x) {
+            EmitInstance(isConifer ? 0u : 1u, inst, relPos);
+        }
+        if (d >= uLodRanges.y && d <= uLodRanges.z) {
+            EmitInstance(isConifer ? 2u : 3u, inst, relPos);
+        }
+        if (d >= uLodRanges.w) {
+            EmitInstance(6u, inst, relPos);
+        }
+    } else if (arch == 1u) {
+        if (d <= uMaxDists.x) {
+            EmitInstance(4u, inst, relPos);
+        }
+    } else if (arch == 3u) {
+        if (d <= uMaxDists.y) {
+            EmitInstance(5u, inst, relPos);
+        }
+    }
+}

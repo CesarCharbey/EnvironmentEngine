@@ -25,6 +25,11 @@ uniform float uWindStrength;         // multiplicateur global du vent
 uniform vec4  uArchetypeHeights;     // hauteurs de référence des 4 meshes
 uniform vec4  uFoliageFade;          // x=grassStart, y=grassEnd, z=farStart, w=farEnd
 uniform uvec4 uArchetypeFromAsset;   // 1 si .obj custom chargé, 0 sinon
+uniform int   uIsImpostor;           // 1 = imposteur hémi-octaédrique LOD2 (enveloppe convexe 8 sommets)
+uniform int   uImpostorGridSize;
+uniform vec4  uImpostorBounds[4];    // x=halfW, y=halfH, z=centerY, w=0
+uniform vec2  uImpostorHulls[32];    // 4 variantes × 8 sommets normalisés [0, 1]^2
+uniform uint  uBucketCap;            // garde anti-débordement si > 0
 
 out VS_OUT {
     vec3       normal;
@@ -34,12 +39,27 @@ out VS_OUT {
     float      leafMask;
     float      worldY;
     vec2       worldXZ;
+    float      distCam;
     vec4       clipCurr;
     vec4       clipPrev;
     flat int   archetype;
     flat int   variant;
     flat float variation;
+    flat vec2  impCell0;
+    flat vec2  impCell1;
+    flat vec2  impCell2;
+    flat vec3  impWeights;
+    flat float impYaw;
+    flat float impDistCam;
 } vsOut;
+
+vec2 HemiOctEncode(vec3 d) {
+    d.y = max(d.y, 0.0);
+    float len = length(d);
+    d = (len > 1e-6) ? (d / len) : vec3(0.0, 1.0, 0.0);
+    vec3 p = d / max(abs(d.x) + abs(d.y) + abs(d.z), 1e-6);
+    return vec2(p.x + p.z, p.x - p.z) * 0.5 + 0.5;
+}
 
 void EvaluateWind(vec3 localPos, vec2 stableXZ, vec3 localNormal, int archetype, float scale,
                   float instRand, float windWeight, float leafMask, float t,
@@ -75,7 +95,7 @@ void EvaluateWind(vec3 localPos, vec2 stableXZ, vec3 localNormal, int archetype,
     if (archetype == FOLIAGE_SHRUB) {
         primaryAmp = 0.032; branchAmp = 0.018; flutterAmp = 0.028; oscFreq = 2.1;
     } else if (archetype == FOLIAGE_TREE) {
-        primaryAmp = 0.016; branchAmp = 0.024; flutterAmp = 0.042; oscFreq = 1.05;
+        primaryAmp = 0.016; branchAmp = 0.024; flutterAmp = 0.022; oscFreq = 1.05;
     }
 
     float instPhase = instRand * 6.2831853 + dot(stableXZ, vec2(0.07, 0.11));
@@ -87,14 +107,16 @@ void EvaluateWind(vec3 localPos, vec2 stableXZ, vec3 localNormal, int archetype,
     float bendMag   = effWind * primaryAmp * heightRef * windWeight * waveMacro * gustPulse * trunkOsc;
     vec2  bendXZ    = windDir * bendMag + windPerp * (effWind * primaryAmp * 0.45 * heightRef * windWeight * latOsc);
 
-    // 3. Balancement des branches (phase spatialisée sur les sommets du houppier)
-    float branchPhase = dot(localPos.xz, vec2(1.7, 2.3)) + instPhase * 1.3;
-    float branchWave  = sin(t * (2.3 + turb * 1.6 + speed * 0.16) + branchPhase);
-    float branchMag   = effWind * branchAmp * leafMask * windWeight * (0.6 + 0.6 * gustPulse) * branchWave;
-    vec3  branchDisp  = vec3(windDir.x * 0.7 + windPerp.x * 0.5, 0.35, windDir.y * 0.7 + windPerp.y * 0.5) * branchMag;
+    // 3. Balancement des branches (phase adoucie sur arbres pour éviter la torsion des cartes)
+    vec2  branchFreqXZ = (archetype == FOLIAGE_TREE) ? vec2(0.45, 0.55) : vec2(1.7, 2.3);
+    float branchPhase  = dot(localPos.xz, branchFreqXZ) + instPhase * 1.3;
+    float branchWave   = sin(t * (2.3 + turb * 1.6 + speed * 0.16) + branchPhase);
+    float branchMag    = effWind * branchAmp * leafMask * windWeight * (0.6 + 0.6 * gustPulse) * branchWave;
+    vec3  branchDisp   = vec3(windDir.x * 0.7 + windPerp.x * 0.5, 0.35, windDir.y * 0.7 + windPerp.y * 0.5) * branchMag;
 
     // 4. Bruissement haute fréquence des pointes / feuilles
-    float leafPhase   = dot(localPos, vec3(7.1, 5.3, 6.7)) + instPhase * 2.9;
+    vec3  leafFreq    = (archetype == FOLIAGE_TREE) ? vec3(1.8, 1.4, 1.7) : vec3(7.1, 5.3, 6.7);
+    float leafPhase   = dot(localPos, leafFreq) + instPhase * 2.9;
     float leafWave    = sin(t * (5.8 + turb * 4.2 + speed * 0.30) + leafPhase);
     float leafMag     = effWind * flutterAmp * (0.30 + 0.85 * turb) * leafMask * windWeight * gustPulse * leafWave;
     vec3  flutterDisp = (localNormal * 0.65 + vec3(windPerp.x, 0.35, windPerp.y) * 0.35) * leafMag;
@@ -108,6 +130,11 @@ void EvaluateWind(vec3 localPos, vec2 stableXZ, vec3 localNormal, int archetype,
 }
 
 void main() {
+    if (uBucketCap > 0u && uint(gl_InstanceID) >= uBucketCap) {
+        gl_Position = vec4(2.0, 2.0, 2.0, 1.0);
+        return;
+    }
+
     FoliageInstance inst = instances[gl_BaseInstance + gl_InstanceID];
     int   archetype = clamp(int(inst.params.y + 0.5), 0, 3);
     int   variant   = int(inst.params.z + 0.5);
@@ -119,7 +146,9 @@ void main() {
     if (archetype == FOLIAGE_GRASS) {
         distFade = 1.0 - smoothstep(uFoliageFade.x, uFoliageFade.y, distCam);
     } else if (archetype == FOLIAGE_SHRUB) {
-        distFade = 1.0 - smoothstep(320.0, 460.0, distCam);
+        distFade = 1.0 - smoothstep(260.0, 340.0, distCam);
+    } else if (archetype == FOLIAGE_ROCK) {
+        distFade = 1.0 - smoothstep(420.0, 500.0, distCam);
     }
     if (distFade <= 0.002) {
         gl_Position = vec4(2.0, 2.0, 2.0, 1.0);
@@ -130,21 +159,117 @@ void main() {
     vec3  local = aPos;
     vec3  n     = normalize(aNormal);
 
-    // Subtile morphologie par variante sur l'arbre procédural (laisse intacts les .obj custom)
-    if (archetype == FOLIAGE_TREE && uArchetypeFromAsset[2] == 0u) {
-        if (variant == 0) {         // conifère alpin/boréal : plus élancé
-            local.xz *= 0.80;
-            local.y  *= 1.12;
-        } else if (variant == 1) {  // feuillu tempéré : houppier plus large
-            float canopyMul = mix(1.0, 1.24, smoothstep(2.0, 5.5, local.y));
-            local.xz *= canopyMul;
-            local.y  *= 0.96;
+    // Imposteur hémi-octaédrique LOD2 (coque convexe serrée 8 sommets, 6 tris/arbre)
+    if (uIsImpostor != 0) {
+        int  vIdx       = clamp(variant, 0, 3);
+        int  k          = clamp(int(aPos.z + 0.5), 0, 7);
+        vec4 b          = uImpostorBounds[vIdx];
+        vec2 hullUv     = uImpostorHulls[vIdx * 8 + k];
+        vec3 treeCenter = basePos + vec3(0.0, b.z * scale, 0.0);
+        vec3 toCamWS    = envCameraPosition() - treeCenter;
+        float tcLen     = length(toCamWS);
+        toCamWS         = (tcLen > 1e-4) ? (toCamWS / tcLen) : vec3(0.0, 0.0, 1.0);
+
+        // Repère billboard aligné sur camera_basis() de scripts/bake_tree_impostors.py
+        vec3 billFwd   = normalize(vec3(toCamWS.x, max(toCamWS.y, 0.0), toCamWS.z));
+        vec3 upRef     = (abs(billFwd.y) > 0.995) ? vec3(0.0, 0.0, -1.0) : vec3(0.0, 1.0, 0.0);
+        vec3 billRight = normalize(cross(upRef, billFwd));
+        vec3 billUp    = cross(billFwd, billRight);
+
+        // Direction caméra en espace local de l'arbre (-yaw) -> coordonnée hémi-octaédrique + 3 cellules barycentriques
+        float cy = cos(inst.params.x);
+        float sy = sin(inst.params.x);
+        vec3  viewLocal = vec3(cy * toCamWS.x + sy * toCamWS.z, toCamWS.y, -sy * toCamWS.x + cy * toCamWS.z);
+        vec2  oct       = HemiOctEncode(viewLocal);
+        float gMax      = float(max(uImpostorGridSize - 1, 1));
+        vec2  gPos      = clamp(oct, 0.0, 1.0) * gMax;
+        vec2  baseCell  = min(floor(gPos), vec2(max(gMax - 1.0, 0.0)));
+        vec2  f         = clamp(gPos - baseCell, 0.0, 1.0);
+
+        vec2 c0 = baseCell;
+        vec2 c1, c2;
+        vec3 w;
+        if (f.x >= f.y) {
+            c1 = baseCell + vec2(1.0, 0.0);
+            c2 = baseCell + vec2(1.0, 1.0);
+            w  = vec3(1.0 - f.x, f.x - f.y, f.y);
+        } else {
+            c1 = baseCell + vec2(1.0, 1.0);
+            c2 = baseCell + vec2(0.0, 1.0);
+            w  = vec3(1.0 - f.y, f.x, f.y - f.x);
+        }
+
+        vec2 localXY = (hullUv * 2.0 - 1.0) * b.xy;
+        vec3 posCurr = treeCenter + billRight * (localXY.x * scale) + billUp * (localXY.y * scale);
+        vec3 posPrev = posCurr;
+
+        float impWindFade = 1.0 - smoothstep(200.0, 450.0, distCam);
+        float windSpeed   = envWindSpeed();
+        if (impWindFade > 0.001 && windSpeed > 0.001 && uWindStrength > 0.0001) {
+            vec2  windRaw = envWindDirection();
+            float wLen    = length(windRaw);
+            vec2  windDir = (wLen > 1e-4) ? (windRaw / wLen) : vec2(1.0, 0.0);
+            vec2  windPerp = vec2(-windDir.y, windDir.x);
+            vec2  stableXZ = mod(basePos.xz + vec2(uEnv.originChunk.xy) * CHUNK_SIZE_METERS, 4096.0);
+            float phase    = dot(stableXZ, windDir) * 0.042 + instRand * 6.2831853 + dot(stableXZ, vec2(0.07, 0.11));
+            float swayAmp  = windSpeed * uWindStrength * 0.022 * (b.y * 2.0 * scale) * (hullUv.y * hullUv.y) * impWindFade;
+            float tCurr    = envTime();
+            float wCurr    = sin(tCurr * (1.05 + windSpeed * 0.12) + phase) * 0.65
+                           + sin(tCurr * (1.45 + windSpeed * 0.10) + phase * 1.3 + 0.7) * 0.35;
+            vec2  dCurr    = windDir * (swayAmp * wCurr) + windPerp * (swayAmp * 0.35 * sin(tCurr * 1.5 + phase * 1.7));
+            posCurr.xz    += dCurr;
+            if (distCam < 280.0) {
+                float tPrev = tCurr - clamp(envDeltaTime(), 0.0, 0.1);
+                float wPrev = sin(tPrev * (1.05 + windSpeed * 0.12) + phase) * 0.65
+                            + sin(tPrev * (1.45 + windSpeed * 0.10) + phase * 1.3 + 0.7) * 0.35;
+                vec2  dPrev = windDir * (swayAmp * wPrev) + windPerp * (swayAmp * 0.35 * sin(tPrev * 1.5 + phase * 1.7));
+                posPrev.xz += dPrev;
+            } else {
+                posPrev = posCurr;
+            }
+        }
+
+        vsOut.normal      = normalize(vec3(0.0, 0.55, 0.0) + billFwd * 0.45);
+        vsOut.uv          = hullUv;
+        vsOut.vertexColor = aColorWind.rgb;
+        vsOut.ao          = mix(0.68, 1.0, hullUv.y);
+        vsOut.leafMask    = 1.0;
+        vsOut.worldY      = posCurr.y;
+        vsOut.worldXZ     = posCurr.xz;
+        vsOut.distCam     = distCam;
+        vsOut.archetype   = archetype;
+        vsOut.variant     = vIdx;
+        vsOut.variation   = instRand;
+        vsOut.impCell0    = c0;
+        vsOut.impCell1    = c1;
+        vsOut.impCell2    = c2;
+        vsOut.impWeights  = w;
+        vsOut.impYaw      = inst.params.x;
+        vsOut.impDistCam  = distCam;
+        vsOut.clipCurr    = uEnv.viewProj * vec4(posCurr, 1.0);
+        vsOut.clipPrev    = uEnv.prevViewProj * vec4(posPrev, 1.0);
+        gl_Position       = vsOut.clipCurr;
+        return;
+    }
+
+    // Subtile morphologie par variante (les conifères utilisent désormais leur propre mesh tree_conifer.obj)
+    if (archetype == FOLIAGE_TREE) {
+        if (variant == 0) {
+            if (uArchetypeFromAsset[2] == 0u) {
+                local.xz *= 0.80;
+                local.y  *= 1.10;
+            }
+        } else if (variant == 1) {  // feuillu tempéré
+            if (uArchetypeFromAsset[2] == 0u) {
+                local.xz *= mix(1.0, 1.24, smoothstep(2.0, 5.5, local.y));
+                local.y  *= 0.98;
+            }
         } else if (variant == 2) {  // jungle : géant large et haut
-            local.xz *= 1.24;
-            local.y  *= 1.22;
+            local.xz *= (uArchetypeFromAsset[2] == 0u) ? 1.24 : 1.16;
+            local.y  *= 1.16;
         } else {                    // marais / bayou : port étalé bas
-            local.xz *= 1.22;
-            local.y  *= 0.88;
+            local.xz *= (uArchetypeFromAsset[2] == 0u) ? 1.22 : 1.15;
+            local.y  *= 0.92;
         }
     } else if (archetype == FOLIAGE_ROCK && uArchetypeFromAsset[3] == 0u) {
         float flatScale = (variant == 1) ? 0.72 : (variant == 2 ? 1.25 : 1.0);
@@ -186,6 +311,7 @@ void main() {
     vsOut.leafMask    = leafMask;
     vsOut.worldY      = posCurr.y;
     vsOut.worldXZ     = posCurr.xz;
+    vsOut.distCam     = distCam;
     vsOut.archetype   = archetype;
     vsOut.variant     = variant;
     vsOut.variation   = instRand;

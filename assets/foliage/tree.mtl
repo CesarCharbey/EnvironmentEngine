@@ -1,0 +1,5 @@
+newmtl bark_mat
+Kd 1.0000 1.0000 1.0000
+
+newmtl leaf_mat
+Kd 1.0000 1.0000 1.0000

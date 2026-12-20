@@ -267,11 +267,10 @@ public:
             prevValid_     = false;
             finePrevValid_ = false;
         }
-        const bool structuralDirty =
+        const bool hardStructuralDirty =
             !cacheEnabled_ || !prevValid_ || forceRebuild_ ||
-            currentAbs_ != prevAbs_ || (fineEnabled_ && fineCurrentAbs_ != finePrevAbs_) ||
             fineEnabled_ != lastFineEnabled_ ||
-            chunksHash != lastChunksHash_ || atmoAvailable_ != lastAtmoAvailable_ ||
+            atmoAvailable_ != lastAtmoAvailable_ ||
             injectFoliage_ != lastInjectFoliage_ ||
             std::abs(foliageDensity_ - lastFoliageDensity_) > 1e-3f ||
             std::abs(multiBounce_ - lastMultiBounce_) > 1e-3f ||
@@ -279,15 +278,34 @@ public:
             progGen != lastProgGen_ || mipGen != lastMipGen_ ||
             glm::any(glm::greaterThan(glm::abs(weatherNow - lastWeather_), glm::vec4(0.01f))) ||
             glm::any(glm::greaterThan(glm::abs(surfaceWeatherNow - lastSurfaceWeather_), glm::vec3(0.01f)));
+        const bool clipmapShifted =
+            prevValid_ && (currentAbs_ != prevAbs_ || (fineEnabled_ && fineCurrentAbs_ != finePrevAbs_));
+        const bool hashOnlyDirty = prevValid_ && (chunksHash != lastChunksHash_);
+        if (hashOnlyDirty && !hardStructuralDirty && !clipmapShifted) {
+            pendingHashRebuild_ = true;
+        }
+        const bool throttledHashDirty =
+            pendingHashRebuild_ && (ctx.time.frameIndex >= lastHashRebuildFrame_ + 12u);
+
         const bool lightDirty =
             glm::length(sunNow - lastSunDir_) > sunTol ||
             glm::length(moonNow - lastMoonDir_) > sunTol ||
             std::abs(sunLum - lastSunLum_) > 0.02f * std::max(1.0f, lastSunLum_) ||
             std::abs(moonLum - lastMoonLum_) > 0.02f * std::max(1e-3f, lastMoonLum_);
-        if (structuralDirty || lightDirty) {
-            rebuildPasses_      = structuralDirty ? 3 : std::max(rebuildPasses_, 1);
+        if (hardStructuralDirty || clipmapShifted || throttledHashDirty || lightDirty) {
+            if (hardStructuralDirty) {
+                rebuildPasses_ = 3;
+            } else if (clipmapShifted) {
+                rebuildPasses_ = std::max(rebuildPasses_, 2);
+            } else {
+                rebuildPasses_ = std::max(rebuildPasses_, 1);
+            }
+            if (hardStructuralDirty || clipmapShifted || throttledHashDirty) {
+                lastChunksHash_       = chunksHash;
+                lastHashRebuildFrame_ = ctx.time.frameIndex;
+                pendingHashRebuild_   = false;
+            }
             forceRebuild_       = false;
-            lastChunksHash_     = chunksHash;
             lastAtmoAvailable_  = atmoAvailable_;
             lastInjectFoliage_  = injectFoliage_;
             lastFoliageDensity_ = foliageDensity_;
@@ -400,7 +418,7 @@ public:
             p.Set("uClipLevel", clipLevel);
             p.Set("uPass", 0);
             const GLuint pid            = p.Id();
-            const GLint  locChunkOffset = glGetUniformLocation(pid, "uChunkOffset");
+            const GLint  locChunkOffset = p.UniformLocation("uChunkOffset");
             outChunks = 0;
             for (const ChunkItem& item : list) {
                 const ChunkGpuResources* res   = Resources(ctx, item);
@@ -601,6 +619,8 @@ private:
     bool                     forceRebuild_            = false;
     int                      rebuildPasses_           = 2;
     std::uint64_t            lastChunksHash_          = 0;
+    std::uint64_t            lastHashRebuildFrame_    = 0;
+    bool                     pendingHashRebuild_      = false;
     bool                     lastAtmoAvailable_       = false;
     bool                     lastInjectFoliage_       = true;
     float                    lastFoliageDensity_      = -1.0f;

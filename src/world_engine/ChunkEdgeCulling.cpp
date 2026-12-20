@@ -23,7 +23,7 @@ void ChunkEdgeCuller::Build(const std::vector<MacroEdge>& edges, const WorldGenP
     //  - méandres : |perlin| <= ~1 par axe -> déplacement <= 1.5 * min(meanderStrength, 32 m) ;
     //  - halo de normales : 1 texel (<= 4 m au LOD le plus grossier) + sécurité.
     const float safeMeander = std::min(p.meanderStrength, 40.0f);
-    const float margin      = 296.0f + std::max(0.0f, p.bankWidth * 0.75f - 4.5f) + 1.5f * safeMeander + 8.0f;
+    const float margin      = 296.0f + std::max(0.0f, p.bankWidth - 4.5f) + 1.5f * safeMeander + 8.0f;
 
     for (std::uint32_t i = 0; i < edges.size(); ++i) {
         const MacroEdge& e   = edges[i];

@@ -56,6 +56,38 @@ vec2 AcrossDirection(vec2 local) {
     return vec2(cos(a), sin(a));
 }
 
+// Échantillonnage anisotrope des berges dans un repère (axisAlong, axisAcross)
+void SampleBankAxis(vec2 local, vec2 axisAlong, vec2 axisAcross, float sigmaC, float stepC, float bandHalf,
+                    out float swL, out float shL, out float swR, out float shR) {
+    swL = 0.0; shL = 0.0; swR = 0.0; shR = 0.0;
+    for (int j = -2; j <= 2; ++j) {
+        float da = float(j) * 2.0;
+        float ga = exp(-0.5 * da * da / (kSigmaAlong * kSigmaAlong));
+        for (int i = -12; i <= 12; ++i) {
+            float dc  = float(i) * stepC;
+            vec2  uvp = ChunkUv(local + axisAlong * da + axisAcross * dc);
+            float sdf = textureLod(uBiomeHydro, uvp, 0.0).g;
+            if (sdf >= 500.0 || sdf <= -1.5 || sdf >= 4.0 + bandHalf) continue;
+            float dBank = (sdf - 1.0) / bandHalf;
+            float bank  = exp(-0.5 * dBank * dBank);
+            float w     = bank * ga * exp(-0.5 * dc * dc / (sigmaC * sigmaC));
+            float hr    = textureLod(uHeightNormal, uvp, 0.0).r;
+            if (i < 0) {
+                swL += w;
+                shL += w * hr;
+            } else if (i > 0) {
+                swR += w;
+                shR += w * hr;
+            } else {
+                swL += 0.5 * w;
+                shL += 0.5 * w * hr;
+                swR += 0.5 * w;
+                shR += 0.5 * w * hr;
+            }
+        }
+    }
+}
+
 void main() {
     ivec2 v      = ivec2(gl_GlobalInvocationID.xy);
     bool  inside = v.x < kVerts && v.y < kVerts;
@@ -72,36 +104,32 @@ void main() {
         if (bh.g < 14.0) {  // loin de toute rivière : rien à chercher
             across = AcrossDirection(local);
             vec2 along = vec2(-across.y, across.x);
-            // Noyau anisotrope échantillonné dans le repère du lit : 5 rangées le long (±4 m) × 25 taps en
-            // travers, sur ±2,5 σ. bandHalf s'adapte à stepC pour ne jamais sauter la bande de berge sur
-            // les rivières larges, et l'accumulation séparée gauche/droite évite les nappes flottantes sur
-            // pentes raides grâce au minimum doux des deux rives.
             float sigmaC   = max(kSigmaAcrossMin, 1.2 * max(-bh.g, 0.0));
             float stepC    = 2.5 * sigmaC / 12.0;
             float bandHalf = max(2.0, 0.75 * stepC);
-            for (int j = -2; j <= 2; ++j) {
-                float da = float(j) * 2.0;
-                float ga = exp(-0.5 * da * da / (kSigmaAlong * kSigmaAlong));
-                for (int i = -12; i <= 12; ++i) {
-                    float dc  = float(i) * stepC;
-                    vec2  uvp = ChunkUv(local + along * da + across * dc);
-                    float sdf = textureLod(uBiomeHydro, uvp, 0.0).g;
-                    if (sdf >= 500.0 || sdf <= -1.5 || sdf >= 4.0 + bandHalf) continue;
-                    float dBank = (sdf - 1.0) / bandHalf;
-                    float bank  = exp(-0.5 * dBank * dBank);
-                    float w     = bank * ga * exp(-0.5 * dc * dc / (sigmaC * sigmaC));
-                    float hr    = textureLod(uHeightNormal, uvp, 0.0).r;
-                    if (i < 0) {
-                        swL += w;
-                        shL += w * hr;
-                    } else if (i > 0) {
-                        swR += w;
-                        shR += w * hr;
-                    } else {
-                        swL += 0.5 * w;
-                        shL += 0.5 * w * hr;
-                        swR += 0.5 * w;
-                        shR += 0.5 * w * hr;
+            SampleBankAxis(local, along, across, sigmaC, stepC, bandHalf, swL, shL, swR, shR);
+
+            // Repli 1 : balayage orthogonal si AcrossDirection a pivoté de 90° (pli / bord de chunk)
+            if (bh.g < 6.0 && swL <= 1e-4 && swR <= 1e-4) {
+                SampleBankAxis(local, across, along, sigmaC, stepC, bandHalf, swL, shL, swR, shR);
+            }
+
+            // Repli 2 : recherche radiale 16 directions pour trouver les berges les plus proches
+            if (bh.g < 6.0 && swL <= 1e-4 && swR <= 1e-4) {
+                float maxR = max(42.0, 2.5 * max(-bh.g, 0.0) + 14.0);
+                for (int d = 0; d < 16; ++d) {
+                    float ang = float(d) * 0.39269908;  // 2*pi / 16
+                    vec2  dir = vec2(cos(ang), sin(ang));
+                    for (int s = 1; s <= 12; ++s) {
+                        float r   = maxR * (float(s) / 12.0);
+                        vec2  uvp = ChunkUv(local + dir * r);
+                        float sdf = textureLod(uBiomeHydro, uvp, 0.0).g;
+                        if (sdf >= 500.0 || sdf <= -1.5 || sdf >= 4.0 + bandHalf) continue;
+                        float hr = textureLod(uHeightNormal, uvp, 0.0).r;
+                        float w  = 1.0 / (1.0 + 0.1 * r);
+                        if (d < 8) { swL += w; shL += w * hr; }
+                        else       { swR += w; shR += w * hr; }
+                        break;
                     }
                 }
             }
@@ -114,6 +142,9 @@ void main() {
         } else if (swL > 1e-4 || swR > 1e-4) {
             float hOne = (swL > 1e-4) ? (shL / swL) : (shR / swR);
             level      = min(hOne - kFreeboard, hv + 6.0);
+        } else if (bh.g < 0.0) {
+            // Repli 3 : sommet strictement immergé dans un coin de chunk sans aucune berge visible
+            level = hv + 3.4 - kFreeboard;
         }
         if (level > kNoRiver * 0.5) {
             level = min(level, hv + 14.0);
@@ -125,7 +156,7 @@ void main() {
         return;
     }
 
-    // --- uPass 1 : lissage 3×3 léger + écoulement + détection d'eau utile pour glDrawElementsIndirect ---
+    // --- uPass 1 : lissage 3×3 léger + bouche-trou 5×5 + écoulement + détection d'eau indirecte ---
     if (gl_LocalInvocationIndex == 0u) sGroupHasWater = 0u;
     barrier();
 
@@ -150,6 +181,24 @@ void main() {
                 }
             }
             level = hSum / wSum;
+        } else if (sdfs.x < 4.0) {
+            // Bouchage des cassures isolées par moyenne pondérée des voisins valides (5×5)
+            float wSum = 0.0;
+            float hSum = 0.0;
+            for (int dy = -2; dy <= 2; ++dy) {
+                for (int dx = -2; dx <= 2; ++dx) {
+                    if (dx == 0 && dy == 0) continue;
+                    ivec2 nb = clamp(v + ivec2(dx, dy), ivec2(0), ivec2(kVerts - 1));
+                    float nh = riverData[uSrcBase + uint(nb.y * kVerts + nb.x)].x;
+                    if (nh > kNoRiver * 0.5) {
+                        float d2 = float(dx * dx + dy * dy);
+                        float w  = 1.0 / d2;
+                        wSum += w;
+                        hSum += w * nh;
+                    }
+                }
+            }
+            if (wSum > 0.0) level = hSum / wSum;
         }
 
         float oceanLevel = envOceanLevel();

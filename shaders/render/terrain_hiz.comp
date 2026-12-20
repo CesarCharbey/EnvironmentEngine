@@ -1,0 +1,46 @@
+#version 460 core
+// =============================================================================
+//  shaders/render/terrain_hiz.comp                                    [DEV 2]
+//  Pyramide Hi-Z conservatrice (R32F, MIN Reverse-Z) construite dans la même
+//  frame après Terrain + Cavernes et avant foliage_cull_lod.comp :
+//    * En Reverse-Z (0 = ciel/infini, 1 = proche), prendre le min garantit
+//      zéro faux positif d'occlusion (aucun popping derrière les crêtes).
+// =============================================================================
+#include "common/global_ubo.glsl"
+
+layout(local_size_x = 8, local_size_y = 8, local_size_z = 1) in;
+
+layout(binding = TEX_GBufferDepth)     uniform sampler2D uGDepth;
+layout(binding = TEX_CloudDetailNoise) uniform sampler2D uSrcHiz;
+layout(binding = IMG_AtmoLutOut, r32f) uniform writeonly image2D uOutHiz;
+
+uniform int   uPass;
+uniform int   uSrcLevel;
+uniform ivec2 uSrcSize;
+uniform ivec2 uDstSize;
+
+void main() {
+    ivec2 p = ivec2(gl_GlobalInvocationID.xy);
+    if (any(greaterThanEqual(p, uDstSize))) return;
+
+    if (uPass == 0) {
+        vec2  scale = vec2(uSrcSize) / vec2(uDstSize);
+        ivec2 sMin  = clamp(ivec2(floor(vec2(p) * scale)), ivec2(0), uSrcSize - ivec2(1));
+        ivec2 sMax  = clamp(ivec2(ceil(vec2(p + ivec2(1)) * scale)) - ivec2(1), sMin, uSrcSize - ivec2(1));
+        float minZ  = 1.0;
+        for (int y = sMin.y; y <= sMax.y; ++y) {
+            for (int x = sMin.x; x <= sMax.x; ++x) {
+                minZ = min(minZ, texelFetch(uGDepth, ivec2(x, y), 0).r);
+            }
+        }
+        imageStore(uOutHiz, p, vec4(minZ, 0.0, 0.0, 0.0));
+        return;
+    }
+
+    ivec2 sp = p * 2;
+    float d0 = texelFetch(uSrcHiz, clamp(sp + ivec2(0, 0), ivec2(0), uSrcSize - ivec2(1)), uSrcLevel).r;
+    float d1 = texelFetch(uSrcHiz, clamp(sp + ivec2(1, 0), ivec2(0), uSrcSize - ivec2(1)), uSrcLevel).r;
+    float d2 = texelFetch(uSrcHiz, clamp(sp + ivec2(0, 1), ivec2(0), uSrcSize - ivec2(1)), uSrcLevel).r;
+    float d3 = texelFetch(uSrcHiz, clamp(sp + ivec2(1, 1), ivec2(0), uSrcSize - ivec2(1)), uSrcLevel).r;
+    imageStore(uOutHiz, p, vec4(min(min(d0, d1), min(d2, d3)), 0.0, 0.0, 0.0));
+}

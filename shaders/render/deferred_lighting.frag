@@ -205,8 +205,10 @@ void main() {
         s.N         = normalize(gNormalRaw);
         s.roughness = gM.r;
         s.metal     = gM.g;
-        int  matId     = int(gM.a * 255.0 + 0.5);
-        bool isFoliage = (matId >= 16 && matId <= 18);  // herbe, buisson, arbre (translucidite SSS)
+        int  matId      = int(gM.a * 255.0 + 0.5);
+        bool isGrass    = (matId == 16);
+        bool isImpostor = (matId == 20);
+        bool isFoliage  = (matId >= 16 && matId <= 18) || isImpostor;  // herbe, buisson, arbre, imposteur (translucidite SSS)
 
         // --- Météo de surface ---
         // L'humidité (albédo assombri, rugosité, flaques, ondes) et la neige sont déjà dans le G-Buffer :
@@ -240,9 +242,18 @@ void main() {
         int   csmCascade  = -1;
         float sunShadow   = 0.0;
         if (sunLit && caveDirectVis > 0.001 && (sunCloud > 0.001 || uDebugView == 9 || uDebugView == 12)) {
-            if (uCsmAvailable && dot(sunDir, uCsmLightDir) > 0.99) {
+            if (isImpostor) {
+                // Les imposteurs LOD2 (plans 2D) ne doivent pas s'auto-ombrer contre le volume 3D CSM.
+                sunShadow = TerrainMacroShadow(P + shSunN * 1.5, sunDir, uTerrainShadowTexel * 0.45);
+                if (sunShadow > 0.001 && !(uTerrainShadowAvailable && uTerrainShadows)) {
+                    sunShadow = min(sunShadow, VoxelShadow(P, shSunN, sunDir, shadowNoise));
+                }
+            } else if (uCsmAvailable && dot(sunDir, uCsmLightDir) > 0.99) {
                 sunShadow = CascadedShadow(P, shSunN, sunDir, dist, shadowNoise, csmCascade);
-                if (sunShadow > 0.001) sunShadow = min(sunShadow, ContactShadow(P, shSunN, sunDir, dist, shadowNoise));
+                if (sunShadow > 0.001) {
+                    float cs = ContactShadow(P, shSunN, sunDir, dist, shadowNoise);
+                    sunShadow = min(sunShadow, isGrass ? mix(1.0, cs, 0.30) : cs);
+                }
                 if (sunShadow > 0.001) sunShadow = min(sunShadow, TerrainMacroShadow(P + shSunN * 1.5, sunDir, uTerrainShadowTexel * 0.45));
                 if (sunShadow > 0.001 && !(uTerrainShadowAvailable && uTerrainShadows) &&
                     (csmCascade < 0 || dist > uLight.csmSplits.z * 0.85)) {
@@ -262,11 +273,19 @@ void main() {
         bool  moonRelevant = moonLit && caveDirectVis > 0.001 && (sunDir.y < 0.05 || uDebugView == 9 || uDebugView == 12) &&
                              (moonCloud > 0.001 || uDebugView == 9 || uDebugView == 12);
         if (moonRelevant) {
-            if (uCsmAvailable && dot(moonDir, uCsmLightDir) > 0.99) {
+            if (isImpostor) {
+                moonShadow = TerrainMacroShadow(P + shMoonN * 1.5, moonDir, uTerrainShadowTexel * 0.45);
+                if (moonShadow > 0.001 && !(uTerrainShadowAvailable && uTerrainShadows)) {
+                    moonShadow = min(moonShadow, VoxelShadow(P, shMoonN, moonDir, shadowNoise));
+                }
+            } else if (uCsmAvailable && dot(moonDir, uCsmLightDir) > 0.99) {
                 int mCas = -1;
                 moonShadow = CascadedShadow(P, shMoonN, moonDir, dist, shadowNoise, mCas);
                 if (csmCascade < 0) csmCascade = mCas;
-                if (moonShadow > 0.001) moonShadow = min(moonShadow, ContactShadow(P, shMoonN, moonDir, dist, shadowNoise));
+                if (moonShadow > 0.001) {
+                    float cs = ContactShadow(P, shMoonN, moonDir, dist, shadowNoise);
+                    moonShadow = min(moonShadow, isGrass ? mix(1.0, cs, 0.30) : cs);
+                }
                 if (moonShadow > 0.001) moonShadow = min(moonShadow, TerrainMacroShadow(P + shMoonN * 1.5, moonDir, uTerrainShadowTexel * 0.45));
                 if (moonShadow > 0.001 && !(uTerrainShadowAvailable && uTerrainShadows) && mCas < 0) {
                     moonShadow = min(moonShadow, VoxelShadow(P, shMoonN, moonDir, shadowNoise));

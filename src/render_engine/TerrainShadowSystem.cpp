@@ -165,22 +165,33 @@ public:
         const std::uint32_t mosaicGen   = mosaicProg_   ? mosaicProg_->Generation()   : 0u;
         const std::uint32_t sweepGen    = sweepProg_    ? sweepProg_->Generation()    : 0u;
         const std::uint32_t resampleGen = resampleProg_ ? resampleProg_->Generation() : 0u;
-        constexpr float     kLightTol   = 1e-5f;
+        constexpr float     kLightTol   = 4e-4f;
 
-        mosaicDirty_ = !mosaicValid_ || forceRebuild_ || chunksHash != lastChunksHash_ ||
-                       originChunk_ != lastOriginChunk_ || texelsPerChunk_ != lastTexelsPerChunk_ ||
-                       mosaicGen != lastMosaicGen_;
+        const bool immediateMosaic = !mosaicValid_ || forceRebuild_ ||
+                                     originChunk_ != lastOriginChunk_ ||
+                                     texelsPerChunk_ != lastTexelsPerChunk_ ||
+                                     mosaicGen != lastMosaicGen_;
+        const bool streamChanged = (chunksHash != lastChunksHash_);
+        if (streamChanged && !immediateMosaic) {
+            pendingMosaicRefresh_ = true;
+        }
+        const bool throttledRefresh =
+            pendingMosaicRefresh_ && (ctx.time.frameIndex >= lastMosaicRebuildFrame_ + 8u);
+
+        mosaicDirty_ = immediateMosaic || throttledRefresh;
 
         sweepDirty_ = mosaicDirty_ || !sweepValid_ ||
                       (lightActive_ && (!lastLightActive_ || glm::length(lightDir_ - lastLightDir_) > kLightTol)) ||
                       sweepGen != lastSweepGen_ || resampleGen != lastResampleGen_;
 
         if (mosaicDirty_) {
-            lastChunksHash_     = chunksHash;
-            lastOriginChunk_    = originChunk_;
-            lastTexelsPerChunk_ = texelsPerChunk_;
-            lastMosaicGen_      = mosaicGen;
-            forceRebuild_       = false;
+            lastChunksHash_         = chunksHash;
+            lastOriginChunk_        = originChunk_;
+            lastTexelsPerChunk_     = texelsPerChunk_;
+            lastMosaicGen_          = mosaicGen;
+            lastMosaicRebuildFrame_ = ctx.time.frameIndex;
+            pendingMosaicRefresh_   = false;
+            forceRebuild_           = false;
         }
         if (sweepDirty_) {
             lastLightActive_ = lightActive_;
@@ -209,7 +220,7 @@ public:
             mp.Set("uTexelsPerChunk", texelsPerChunk_);
             mp.Set("uMosaicSize", kMosaicSize);
             const GLuint pid       = mp.Id();
-            const GLint  locOffset = glGetUniformLocation(pid, "uDstOffset");
+            const GLint  locOffset = mp.UniformLocation("uDstOffset");
             const GLuint groups    = gpu::ShaderProgram::GroupCount(static_cast<std::uint32_t>(texelsPerChunk_), 8);
 
             chunksInjected_ = 0;
@@ -312,7 +323,9 @@ private:
     glm::vec3              lightDir_{0.0f, 1.0f, 0.0f};
     bool                   lightActive_    = false;
 
-    std::uint64_t lastChunksHash_     = 0;
+    std::uint64_t lastChunksHash_         = 0;
+    std::uint64_t lastMosaicRebuildFrame_ = 0;
+    bool          pendingMosaicRefresh_   = false;
     glm::ivec2    lastOriginChunk_{0};
     int           lastTexelsPerChunk_ = 0;
     std::uint32_t lastMosaicGen_      = 0;

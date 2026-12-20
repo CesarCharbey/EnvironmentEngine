@@ -72,7 +72,7 @@ void main() {
     imageStore(uHeightNormalOut, texelCoord, vec4(h, normal));
 
     float slope          = 1.0 - normal.y;
-    int   biome          = (holeMask > 0.5) ? -1 : pickDominantBiome(c, h, slope);
+    int   biome          = (holeMask > 0.5) ? -1 : pickDominantBiome(c, worldPos, h, slope, riverSDF);
     float swampZoneSdf   = (0.38 - c.swamp) * 60.0;
     float waterEdgeSdf   = (h - (uSwampLevel + 0.05)) * 8.0;
     float marshSDF       = clamp(max(swampZoneSdf, waterEdgeSdf), -RIVER_SDF_FAR, RIVER_SDF_FAR);

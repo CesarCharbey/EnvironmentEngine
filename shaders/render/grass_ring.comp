@@ -1,0 +1,239 @@
+#version 460 core
+// =============================================================================
+//  shaders/render/grass_ring.comp                                     [DEV 2]
+//  Anneau d'herbe dynamique centré caméra (2 LODs, zéro discard, Early-Z) :
+//    * Dispatch sur sous-boîte de cellules découpée par chunk prêt
+//    * Coordonnées entières stables monde (zéro nage/pop en déplaçant la caméra)
+//    * Frustum culling 5 plans + rejets trou/océan/rivière/marais/pente/treeline
+//    * Compaction en mémoire partagée (1 seul atomicAdd global par workgroup)
+// =============================================================================
+#include "common/global_ubo.glsl"
+
+layout(local_size_x = 8, local_size_y = 8, local_size_z = 1) in;
+
+layout(binding = TEX_HeightNormal) uniform sampler2D uHeightNormal;
+layout(binding = TEX_BiomeHydro)   uniform sampler2D uBiomeHydro;
+
+layout(std430, binding = SSBO_FoliageInstances) writeonly buffer GrassRingInstancesOut {
+    FoliageInstance instances[];
+};
+
+layout(std430, binding = SSBO_FoliageIndirectCmds) buffer GrassRingCmdsOut {
+    DrawElementsIndirectCommand cmds[];
+};
+
+uniform ivec2 uChunkCoord;
+uniform vec3  uChunkOffset;
+uniform ivec2 uCellMin;
+uniform ivec2 uCellMax;
+uniform int   uCellsPerChunk;
+uniform int   uLod;
+uniform uint  uBucketBase[5];
+uniform uint  uBucketCap[5];
+uniform vec4  uRingParams;       // x = lod0Radius, y = lod1Radius, z = densityMul, w = highMountainHeight
+uniform vec4  uFrustumPlanes[5];
+
+shared uint sCount[5];
+shared uint sBase[5];
+
+uint HashU32(uint x) {
+    x ^= x >> 16u;
+    x *= 0x7feb352du;
+    x ^= x >> 15u;
+    x *= 0x846ca68bu;
+    x ^= x >> 16u;
+    return x;
+}
+
+uint CellSeedHash(ivec2 worldCell, uint salt) {
+    uint h = 0x9e3779b9u ^ (salt * 0x85ebca6bu);
+    h ^= uint(worldCell.x) * 0x27d4eb2du;
+    h  = HashU32(h);
+    h ^= uint(worldCell.y) * 0x165667b1u;
+    return HashU32(h);
+}
+
+float Hash01(uint h) {
+    return float(h & 0x00FFFFFFu) * (1.0 / 16777216.0);
+}
+
+float ValueNoise2D(vec2 p) {
+    vec2  i  = floor(p);
+    vec2  f  = fract(p);
+    vec2  u  = f * f * (3.0 - 2.0 * f);
+    ivec2 ci = ivec2(i);
+    float a  = Hash01(CellSeedHash(ci + ivec2(0, 0), 701u));
+    float b  = Hash01(CellSeedHash(ci + ivec2(1, 0), 701u));
+    float c  = Hash01(CellSeedHash(ci + ivec2(0, 1), 701u));
+    float d  = Hash01(CellSeedHash(ci + ivec2(1, 1), 701u));
+    return mix(mix(a, b, u.x), mix(c, d, u.x), u.y);
+}
+
+float GrassBiomeDensity(int biome) {
+    if (biome == BIOME_PLAINS)        return 1.00;
+    if (biome == BIOME_FOREST)        return 0.92;
+    if (biome == BIOME_JUNGLE)        return 0.95;
+    if (biome == BIOME_SWAMP)         return 0.90;
+    if (biome == BIOME_HIGH_MOUNTAIN) return 0.22;
+    if (biome == BIOME_DESERT)        return 0.08;
+    if (biome == BIOME_BEACH)         return 0.14;
+    return 0.0;
+}
+
+bool SphereInFrustum(vec3 center, float radius) {
+    for (int i = 0; i < 5; ++i) {
+        if (dot(uFrustumPlanes[i].xyz, center) + uFrustumPlanes[i].w < -radius) {
+            return false;
+        }
+    }
+    return true;
+}
+
+void main() {
+    if (gl_LocalInvocationIndex < 5u) {
+        sCount[gl_LocalInvocationIndex] = 0u;
+        sBase[gl_LocalInvocationIndex]  = 0u;
+    }
+    barrier();
+
+    bool            spawn  = false;
+    uint            bucket = 4u;
+    FoliageInstance inst;
+
+    ivec2 localCell = uCellMin + ivec2(gl_GlobalInvocationID.xy);
+    if (localCell.x < uCellMax.x && localCell.y < uCellMax.y) {
+        ivec2 worldCell = uChunkCoord * uCellsPerChunk + localCell;
+        uint  salt      = (uLod == 0) ? 101u : 211u;
+        uint  h0        = CellSeedHash(worldCell, salt);
+        uint  h1        = HashU32(h0 ^ 0x9e3779b9u);
+        uint  h2        = HashU32(h1 ^ 0x517cc1b7u);
+        uint  h3        = HashU32(h2 ^ 0x2c1b3c6du);
+        uint  h4        = HashU32(h3 ^ 0x6c8e9cf5u);
+
+        float cellSize = CHUNK_SIZE_METERS / float(uCellsPerChunk);
+        vec2  jitter   = mix(vec2(0.12), vec2(0.88), vec2(Hash01(h0), Hash01(h1)));
+        vec2  localXZ  = (vec2(localCell) + jitter) * cellSize;
+        localXZ        = clamp(localXZ, vec2(0.15), vec2(CHUNK_SIZE_METERS - 0.15));
+
+        vec2  relXZ    = uChunkOffset.xz + localXZ;
+        vec3  camPos   = envCameraPosition();
+        float distXZ   = length(relXZ - camPos.xz);
+
+        vec2  worldXZ   = vec2(uChunkCoord) * CHUNK_SIZE_METERS + localXZ;
+        float edgeNoise = ValueNoise2D(worldXZ * 0.022);
+
+        float lod0R       = uRingParams.x;
+        float lod1R       = uRingParams.y;
+        float instRand    = Hash01(h2);
+        float lod1InStart = lod0R * 0.50;
+        float maxD        = (uLod == 0)
+            ? mix(lod0R * 0.62, lod0R * 1.15, instRand * 0.65 + edgeNoise * 0.35)
+            : mix(lod1R * 0.55, lod1R * 1.12, instRand * 0.55 + edgeNoise * 0.45);
+
+        // Rejet rapide 2D avant lecture texture, puis test exact 3D identique à gbuffer_grass_ring.vert
+        if (distXZ <= maxD) {
+            vec2 uv = localXZ / CHUNK_SIZE_METERS;
+            vec4 hn = textureLod(uHeightNormal, uv, 0.0);
+            float h = hn.r;
+            vec3  N = normalize(hn.gba);
+
+            vec3  relPos  = vec3(relXZ.x, h, relXZ.y);
+            float distCam = length(relPos - camPos);
+            bool  inRing  = (uLod == 0)
+                ? (distCam <= maxD)
+                : (distCam >= lod1InStart && distCam <= maxD);
+
+            if (inRing && SphereInFrustum(relPos + vec3(0.0, 0.35, 0.0), 6.5)) {
+                vec4  bh       = textureLod(uBiomeHydro, uv, 0.0);
+                float biomeF   = bh.r;
+                float riverSDF = bh.g;
+                float marshSDF = bh.b;
+                float wetness  = bh.a;
+
+                float oceanLevel = envOceanLevel();
+                float swampLevel = envSwampLevel();
+                float highMtnH   = max(uRingParams.w, 100.0);
+                float altNorm    = clamp((h - oceanLevel) / highMtnH, 0.0, 2.0);
+
+                if (biomeF >= -0.5 &&
+                    h >= oceanLevel + 0.22 &&
+                    riverSDF >= 0.45 &&
+                    marshSDF >= 0.25 &&
+                    N.y >= 0.58 &&
+                    altNorm <= 0.68) {
+                    int biome = clamp(int(round(biomeF)), 0, 7);
+                    if (!(biome == BIOME_SWAMP && h < swampLevel + 0.10)) {
+                        float baseDens  = GrassBiomeDensity(biome);
+                        float grove     = mix(0.72, 1.18, ValueNoise2D(worldXZ * 0.032));
+                        float slopeFade = smoothstep(0.58, 0.74, N.y);
+                        float altFade   = 1.0 - smoothstep(0.54, 0.68, altNorm);
+                        float prob      = clamp(baseDens * grove * slopeFade * altFade * uRingParams.z, 0.0, 0.98);
+
+                        if (Hash01(h3) < prob) {
+                            int variant = 0;
+                            if (biome == BIOME_SWAMP || (wetness > 0.68 && riverSDF < 18.0)) {
+                                variant = 2;
+                            } else if (biome == BIOME_BEACH || biome == BIOME_DESERT || biome == BIOME_HIGH_MOUNTAIN) {
+                                variant = 1;
+                            }
+
+                            float scale = mix(0.74, 1.34, Hash01(h4));
+                            if (biome == BIOME_DESERT || biome == BIOME_BEACH) scale *= 0.78;
+                            else if (biome == BIOME_SWAMP || biome == BIOME_JUNGLE) scale *= 1.18;
+                            else if (biome == BIOME_PLAINS) scale *= 1.08;
+
+                            // Sélection écologique d'espèce pour LOD0 (0=Fétuque, 1=Avoine, 2=Trèfle/Fleurs, 3=Laîche/Roseaux)
+                            if (uLod == 0) {
+                                float spRand      = Hash01(HashU32(h4 ^ 0x3c6ef372u));
+                                float patchN      = ValueNoise2D(worldXZ * 0.045);
+                                float flowerPatch = ValueNoise2D(worldXZ * 0.065 + vec2(43.1, -27.9));
+                                if (biome == BIOME_SWAMP || (riverSDF < 14.0 && wetness > 0.55)) {
+                                    bucket = (spRand < 0.65) ? 3u : ((spRand < 0.90) ? 0u : 2u);
+                                } else if (biome == BIOME_FOREST || biome == BIOME_JUNGLE) {
+                                    bucket = (spRand < 0.38) ? 0u : ((spRand < 0.70) ? 3u : ((spRand < 0.92) ? 2u : 1u));
+                                } else if (biome == BIOME_HIGH_MOUNTAIN || biome == BIOME_DESERT || biome == BIOME_BEACH) {
+                                    bucket = (spRand < 0.52) ? 3u : ((spRand < 0.82) ? 1u : 0u);
+                                } else {
+                                    if (flowerPatch > 0.62 && spRand < 0.35) {
+                                        bucket = 2u;
+                                    } else if (patchN > 0.54 && spRand < 0.40) {
+                                        bucket = 1u;
+                                    } else {
+                                        bucket = (spRand < 0.82) ? 0u : 3u;
+                                    }
+                                }
+                            } else {
+                                bucket = 4u;
+                            }
+
+                            float yaw = Hash01(HashU32(h4 ^ 0xa5a5a5a5u)) * 6.2831853;
+
+                            inst.positionScale = vec4(relPos.x, h, relPos.z, scale);
+                            inst.params        = vec4(yaw, maxD, float(biome * 4 + variant), instRand);
+                            spawn              = true;
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    uint localSlot = 0u;
+    if (spawn) {
+        localSlot = atomicAdd(sCount[bucket], 1u);
+    }
+    barrier();
+
+    if (gl_LocalInvocationIndex < 5u && sCount[gl_LocalInvocationIndex] > 0u) {
+        sBase[gl_LocalInvocationIndex] = atomicAdd(cmds[gl_LocalInvocationIndex].instanceCount,
+                                                   sCount[gl_LocalInvocationIndex]);
+    }
+    barrier();
+
+    if (spawn) {
+        uint outIdx = sBase[bucket] + localSlot;
+        if (outIdx < uBucketCap[bucket]) {
+            instances[uBucketBase[bucket] + outIdx] = inst;
+        }
+    }
+}

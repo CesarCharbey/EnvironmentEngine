@@ -24,9 +24,12 @@ vec3 getSignedRiverInfo(vec2 worldPos, float mtnFactor,
     }
 
     float minSdf     = RIVER_SDF_FAR;
+    float secSdf     = RIVER_SDF_FAR;
     float bestAlt    = 0.0;
+    float secAlt     = 0.0;
     float bestWidth  = 0.0;
     float bestTunnel = 0.0;
+    float secTunnel  = 0.0;
     float bestVaultH = 0.0;
     float bestIsLake = 0.0;
     float altNum     = 0.0;
@@ -57,12 +60,19 @@ vec3 getSignedRiverInfo(vec2 worldPos, float mtnFactor,
             vh  = mix(e.vaultH0, e.vaultH1, t);
         }
         if (d < minSdf) {
+            secSdf     = minSdf;
+            secAlt     = bestAlt;
+            secTunnel  = bestTunnel;
             minSdf     = d;
             bestAlt    = alt;
             bestWidth  = w;
             bestTunnel = tun;
             bestVaultH = vh;
             bestIsLake = isLakeEdge ? 1.0 : 0.0;
+        } else if (d < secSdf) {
+            secSdf    = d;
+            secAlt    = alt;
+            secTunnel = tun;
         }
         float distPos = max(d, 0.0);
         if (distPos < 280.0) {
@@ -72,9 +82,18 @@ vec3 getSignedRiverInfo(vec2 worldPos, float mtnFactor,
             altDen += wt;
         }
     }
+    // Fusion C1 des confluences : lisse la crête brune en V et unifie l'altitude de façon symétrique
+    if (minSdf < 6.0 && secSdf < 12.0) {
+        const float kS = 6.0;
+        float hS       = max(kS - (secSdf - minSdf), 0.0) / kS;
+        minSdf        -= hS * hS * kS * 0.25;
+        float overlapW = 0.5 * (1.0 - smoothstep(0.0, 14.0, secSdf - minSdf)) * smoothstep(10.0, 0.0, minSdf);
+        bestAlt        = mix(bestAlt, secAlt, overlapW);
+        bestTunnel     = mix(bestTunnel, secTunnel, overlapW);
+    }
     float smoothAlt = (altDen > 1e-6) ? (altNum / altDen) : bestAlt;
     float smoothTun = (altDen > 1e-6) ? (tunNum / altDen) : bestTunnel;
-    float altBlend  = smoothstep(4.5, 28.0, minSdf);
+    float altBlend  = smoothstep(10.0, 34.0, minSdf);
     float finalAlt  = mix(bestAlt, smoothAlt, altBlend);
     outBestTunnel   = bestTunnel;
     outSmoothTunnel = mix(bestTunnel, smoothTun, altBlend);
@@ -98,11 +117,14 @@ float applySwampBasin(vec2 worldPos, float h, ClimateData c, float riverSDF) {
                       + perlin(worldPos / 26.0 + vec2(8.4, 21.7)) * 0.35;
     float microBump   = perlin(worldPos / 11.0 + vec2(2.7, 13.9)) * 0.16;
     float islandH     = waterBase + 0.38 + macroIsland * 1.15 + microBump - channel * 1.15;
-    islandH           = max(islandH, uOceanLevel + 0.25);
+    islandH           = smoothMax(islandH, uOceanLevel + 0.25, 0.35);
 
-    // Garde le chenal fluvial principal ouvert et légèrement plus profond au travers du marais
-    float riverKeep   = 1.0 - smoothstep(-1.5, 3.0, riverSDF);
-    float bayouTarget = mix(islandH, min(h, waterBase - 1.5), riverKeep);
+    // Garde le chenal fluvial principal ouvert et empêche les buttes de tourbe de rehausser les berges
+    float riverBedKeep  = 1.0 - smoothstep(-1.5, 1.5, riverSDF);
+    float riverBankKeep = 1.0 - smoothstep(1.5, 8.5, riverSDF);
+    float bankH         = min(islandH, max(h, waterBase + 0.15));
+    float swampH        = mix(islandH, bankH, riverBankKeep);
+    float bayouTarget   = mix(swampH, min(h, waterBase - 1.5), riverBedKeep);
     return mix(h, bayouTarget, basinBlend);
 }
 
@@ -128,27 +150,28 @@ float applyDrainageValleyAndRiver(vec2 worldPos, float hMacro, float hDetail, Cl
     float swampCarveDamp = 1.0 - 0.55 * smoothstep(0.30, 0.65, c.swamp);
     float intensity     = oceanFade * sourceFade;
 
-    float carveKeep     = 1.0 - smoothstep(0.08, 0.68, smoothTunnel);
-    float valleyInt     = intensity * carveKeep * swampCarveDamp;
-    float carveInt      = intensity * carveKeep;
-
     float maxPush = uRiverHalfWidth + uBankWidth + 20.0;
     float sdf     = clamp(rawSdf + (1.0 - intensity) * maxPush, -RIVER_SDF_FAR, RIVER_SDF_FAR);
 
     float widthNorm     = clamp((localWidth - 1.2) / max(uRiverHalfWidth - 1.2, 1.0), 0.0, 1.0);
-    float bankFlat      = (bestIsLake > 0.5) ? max(uBankWidth, 6.0) : max(uBankWidth * 0.75, 4.5);
+    float bankFlat      = (bestIsLake > 0.5) ? max(uBankWidth, 7.5) : max(uBankWidth, 5.5 + 0.18 * localWidth);
     float macroOver     = max(0.0, hMacro - (riverAlt + 0.35));
     float wallJitter    = 1.0 + perlin(worldPos / 75.0 + vec2(4.2, 11.7)) * 0.14 * mtnFactor;
     float detailValleyW = clamp(mix(mix(44.0, 92.0, widthNorm), mix(52.0, 180.0, widthNorm), mtnFactor) * wallJitter,
                                 40.0, 210.0) * headScale;
     float macroValleyW  = clamp(max(detailValleyW, (44.0 + macroOver * 2.2) * headScale), detailValleyW, 255.0);
 
-    float dBank    = max(sdf - bankFlat, 0.0);
-    float dMask    = smoothstep(0.0, detailValleyW, dBank);
-    dMask          = mix(dMask, dMask * dMask, 0.35 + 0.40 * widthNorm);
-    float mMask    = smoothstep(0.0, macroValleyW, dBank);
-    float effDMask = mix(1.0, dMask, valleyInt);
-    float effMMask = mix(1.0, mMask, valleyInt);
+    float dBank         = max(sdf - bankFlat, 0.0);
+    float channelTunnel = mix(bestTunnel, smoothTunnel, smoothstep(6.0, 24.0, dBank));
+    float carveKeep     = 1.0 - smoothstep(0.18, 0.65, channelTunnel);
+    float carveInt      = intensity * carveKeep;
+    float outerDamp     = mix(1.0, swampCarveDamp, smoothstep(0.0, 12.0, dBank));
+    float valleyInt     = intensity * carveKeep * outerDamp;
+    float dMask         = smoothstep(0.0, detailValleyW, dBank);
+    dMask               = mix(dMask, dMask * dMask, 0.35 + 0.40 * widthNorm);
+    float mMask         = smoothstep(0.0, macroValleyW, dBank);
+    float effDMask      = mix(1.0, dMask, valleyInt);
+    float effMMask      = mix(1.0, mMask, valleyInt);
 
     float h = mix(riverAlt + 0.35, hMacro, effMMask) + hDetail * effDMask;
 
@@ -158,9 +181,8 @@ float applyDrainageValleyAndRiver(vec2 worldPos, float hMacro, float hDetail, Cl
     float effectiveDepth = max(uRiverDepth * 0.85, 2.4) + lakeExtra;
     h -= effectiveDepth * bedBlend * carveInt;
 
-    // Coupe la rivière à ciel ouvert à l'entrée du tunnel (le ruban 3D souterrain prend le relais)
-    float openRiverFade = 1.0 - smoothstep(0.10, 0.22, bestTunnel);
-    outRiverSDF = clamp(rawSdf + (1.0 - intensity * openRiverFade) * maxPush, -RIVER_SDF_FAR, RIVER_SDF_FAR);
+    // Transition douce sous la voûte (évite une discontinuité brutale dans river_surface.comp / foliage)
+    outRiverSDF = mix(sdf, RIVER_SDF_FAR, smoothstep(0.18, 0.45, bestTunnel));
 
     // Masque de portail : perce le terrain intact aux embouchures sur toute la section du tunnel (pas de seuil en Y)
     float dAxis    = rawSdf + localWidth;

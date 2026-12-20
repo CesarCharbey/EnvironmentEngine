@@ -1,0 +1,175 @@
+#version 460 core
+// =============================================================================
+//  shaders/render/taa_resolve.comp                                    [DEV 2]
+//  Temporal Anti-Aliasing (TAA) + Contrast-Adaptive Sharpening (CAS) :
+//    * Dilatation de vélocité 3x3 sur la profondeur la plus proche (Reverse-Z)
+//    * Reprojection exacte opaque (gbuffer.velocity), eau (sceneDepth) & ciel
+//    * Clipping de variance 3x3 en espace YCoCg (anti-ghosting)
+//    * Filtrage d'historique Catmull-Rom 5 taps
+//    * Affinage adaptatif au contraste (CAS) borné à [cMin, cMax] (zéro halo)
+// =============================================================================
+#include "common/global_ubo.glsl"
+
+layout(local_size_x = 8, local_size_y = 8, local_size_z = 1) in;
+
+layout(binding = TEX_SceneColor)      uniform sampler2D uCurrentColor;
+layout(binding = TEX_CloudWeatherMap) uniform sampler2D uHistoryColor;
+layout(binding = TEX_GBufferVelocity) uniform sampler2D uVelocity;
+layout(binding = TEX_SceneDepth)      uniform sampler2D uSceneDepth;
+layout(binding = TEX_GBufferDepth)    uniform sampler2D uGBufferDepth;
+
+layout(rgba8, binding = IMG_VolumetricOut) writeonly uniform image2D uOutputColor;
+
+uniform bool  uHistoryValid;
+uniform float uBaseBlend;
+uniform float uSharpenStrength;
+
+vec3 RgbToYCoCg(vec3 c) {
+    return vec3(
+         0.25 * c.r + 0.50 * c.g + 0.25 * c.b,
+         0.50 * c.r              - 0.50 * c.b,
+        -0.25 * c.r + 0.50 * c.g - 0.25 * c.b
+    );
+}
+
+vec3 YCoCgToRgb(vec3 ycc) {
+    float tmp = ycc.x - ycc.z;
+    return vec3(tmp + ycc.y, ycc.x + ycc.z, tmp - ycc.y);
+}
+
+vec3 SampleHistoryCatmullRom(sampler2D tex, vec2 uv, vec2 texSize) {
+    vec2  invSize   = 1.0 / texSize;
+    vec2  samplePos = uv * texSize;
+    vec2  tc        = floor(samplePos - 0.5) + 0.5;
+    vec2  f         = samplePos - tc;
+    vec2  f2        = f * f;
+    vec2  f3        = f2 * f;
+
+    vec2  w0  = f2 - 0.5 * (f3 + f);
+    vec2  w1  = 1.5 * f3 - 2.5 * f2 + 1.0;
+    vec2  w3  = 0.5 * (f3 - f2);
+    vec2  w2  = 1.0 - w0 - w1 - w3;
+
+    vec2  w12  = w1 + w2;
+    vec2  tc0  = (tc - 1.0) * invSize;
+    vec2  tc12 = (tc + w2 / max(w12, vec2(1e-5))) * invSize;
+    vec2  tc3  = (tc + 2.0) * invSize;
+
+    vec2  maxUv = vec2(1.0) - 0.5 * invSize;
+    vec2  minUv = 0.5 * invSize;
+    tc0  = clamp(tc0,  minUv, maxUv);
+    tc12 = clamp(tc12, minUv, maxUv);
+    tc3  = clamp(tc3,  minUv, maxUv);
+
+    vec3 result =
+        textureLod(tex, vec2(tc12.x, tc0.y),  0.0).rgb * (w12.x * w0.y) +
+        textureLod(tex, vec2(tc0.x,  tc12.y), 0.0).rgb * (w0.x  * w12.y) +
+        textureLod(tex, vec2(tc12.x, tc12.y), 0.0).rgb * (w12.x * w12.y) +
+        textureLod(tex, vec2(tc3.x,  tc12.y), 0.0).rgb * (w3.x  * w12.y) +
+        textureLod(tex, vec2(tc12.x, tc3.y),  0.0).rgb * (w12.x * w3.y);
+
+    float wSum = w12.x * w0.y + w0.x * w12.y + w12.x * w12.y + w3.x * w12.y + w12.x * w3.y;
+    return clamp(result / max(wSum, 1e-4), 0.0, 1.0);
+}
+
+void main() {
+    ivec2 imgSize = imageSize(uOutputColor);
+    ivec2 px      = ivec2(gl_GlobalInvocationID.xy);
+    if (px.x >= imgSize.x || px.y >= imgSize.y) return;
+
+    vec2 fSize = vec2(imgSize);
+    vec2 uv    = (vec2(px) + 0.5) / fSize;
+
+    // 1. Dilatation de vélocité croix 5 taps sur la géométrie la plus proche (Reverse-Z : max = near)
+    //    Coordonnées mises à l'échelle pour supporter resolutionScale_ < 1.0 sans dépassement.
+    ivec2 gSize        = textureSize(uGBufferDepth, 0);
+    ivec2 sSize        = textureSize(uSceneDepth, 0);
+    ivec2 gPx          = clamp(ivec2(uv * vec2(gSize)), ivec2(0), gSize - 1);
+    ivec2 sPx          = clamp(ivec2(uv * vec2(sSize)), ivec2(0), sSize - 1);
+    ivec2 bestPx       = gPx;
+    float closestDepth = texelFetch(uGBufferDepth, gPx, 0).r;
+    const ivec2 kCross[4] = ivec2[4](ivec2(-1, 0), ivec2(1, 0), ivec2(0, -1), ivec2(0, 1));
+    for (int i = 0; i < 4; ++i) {
+        ivec2 q = clamp(gPx + kCross[i], ivec2(0), gSize - 1);
+        float d = texelFetch(uGBufferDepth, q, 0).r;
+        if (d > closestDepth) {
+            closestDepth = d;
+            bestPx       = q;
+        }
+    }
+
+    // 2. Reprojection exacte : ciel / eau / géométrie opaque
+    float sceneDepth = texelFetch(uSceneDepth, sPx, 0).r;
+    float gbufDepth  = texelFetch(uGBufferDepth, gPx, 0).r;
+    bool  isSky      = envIsSky(sceneDepth);
+    vec2  uvPrev     = uv;
+    if (isSky) {
+        vec3 farPos = envCameraPosition() + envViewRayWorld(uv) * 1.0e5;
+        vec4 prevC  = uEnv.prevViewProj * vec4(farPos, 1.0);
+        if (prevC.w > 1e-4) uvPrev = (prevC.xy / prevC.w) * 0.5 + 0.5;
+    } else if (sceneDepth > gbufDepth + 1e-5) {
+        vec3 wPos  = envWorldPosFromDepth(uv, sceneDepth);
+        vec4 prevC = uEnv.prevViewProj * vec4(wPos, 1.0);
+        if (prevC.w > 1e-4) uvPrev = (prevC.xy / prevC.w) * 0.5 + 0.5;
+    } else {
+        vec2 vel = texelFetch(uVelocity, bestPx, 0).rg;
+        uvPrev   = uv - vel * 0.5;
+    }
+
+    // 3. Moments croix 5 taps en espace YCoCg (2x plus rapide à 3376x1737)
+    vec3 currRgb = texelFetch(uCurrentColor, px, 0).rgb;
+    vec3 currYcc = RgbToYCoCg(currRgb);
+    vec3 m1      = currYcc;
+    vec3 m2      = currYcc * currYcc;
+    vec3 cMin    = currRgb;
+    vec3 cMax    = currRgb;
+    vec3 nSum    = vec3(0.0);
+
+    for (int i = 0; i < 4; ++i) {
+        ivec2 q   = clamp(px + kCross[i], ivec2(0), imgSize - 1);
+        vec3  rgb = texelFetch(uCurrentColor, q, 0).rgb;
+        vec3  ycc = RgbToYCoCg(rgb);
+        m1   += ycc;
+        m2   += ycc * ycc;
+        cMin  = min(cMin, rgb);
+        cMax  = max(cMax, rgb);
+        nSum += rgb;
+    }
+    m1 *= 0.2;
+    m2 *= 0.2;
+    vec3 sigma = sqrt(max(m2 - m1 * m1, vec3(0.0)));
+
+    float pxVel = length((uv - uvPrev) * fSize);
+    float gamma = mix(1.25, 0.92, clamp(pxVel / 12.0, 0.0, 1.0));
+    vec3  yMin  = m1 - gamma * sigma;
+    vec3  yMax  = m1 + gamma * sigma;
+
+    // 4. Blend adaptatif (1-tap bilinéaire au repos, Catmull-Rom 5 taps en mouvement)
+    bool histOk = uHistoryValid &&
+                  (uEnv.frameInfo.z & 1u) == 0u &&
+                  all(greaterThanEqual(uvPrev, vec2(0.0))) &&
+                  all(lessThanEqual(uvPrev, vec2(1.0)));
+
+    vec3 resolved = currRgb;
+    if (histOk) {
+        vec3 histRgb = (pxVel < 0.35)
+            ? textureLod(uHistoryColor, uvPrev, 0.0).rgb
+            : SampleHistoryCatmullRom(uHistoryColor, uvPrev, fSize);
+        vec3 histYcc  = clamp(RgbToYCoCg(histRgb), yMin, yMax);
+        vec3 clipRgb  = clamp(YCoCgToRgb(histYcc), 0.0, 1.0);
+        float alpha   = isSky
+            ? max(uBaseBlend, 0.35)
+            : clamp(mix(uBaseBlend, 0.32, clamp(pxVel / 16.0, 0.0, 1.0)), uBaseBlend, 0.45);
+        resolved = mix(clipRgb, currRgb, alpha);
+    }
+
+    // 5. Affinage adaptatif au contraste (CAS) borné à [cMin, cMax] (zéro halo)
+    if (uSharpenStrength > 0.001) {
+        vec3  avgN     = nSum * 0.25;
+        vec3  contrast = cMax - cMin;
+        float wCas     = uSharpenStrength * 0.5 * (1.0 - 0.5 * clamp(max(contrast.r, max(contrast.g, contrast.b)), 0.0, 1.0));
+        resolved       = clamp(resolved + (currRgb - avgN) * wCas, cMin, cMax);
+    }
+
+    imageStore(uOutputColor, px, vec4(clamp(resolved, 0.0, 1.0), 1.0));
+}

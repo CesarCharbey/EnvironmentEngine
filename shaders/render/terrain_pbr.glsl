@@ -216,31 +216,60 @@ PbrSample SampleTriplanarFixedScale(sampler2DArray texArr, int matId, vec3 absPo
 }
 
 /// Échantillon PBR triplanaire dual-scale (mélange deux échelles fixes sans déformation UV,
-/// puis axe dominant unique au-delà de 420 m).
+/// puis fondu continu vers l'axe dominant unique entre 320 m et 480 m avec normale décodée).
 PbrSample SampleTriplanarPbr(sampler2DArray texArr, int matId, vec3 absPos, vec3 dPosX, vec3 dPosY,
                              vec3 surfN, float tileSize, float distMeters, float normalStrength) {
-    float nrmFade = normalStrength * (1.0 - 0.50 * smoothstep(90.0, 420.0, distMeters));
-    if (distMeters > 420.0) {
+    float nrmFade = normalStrength * mix(1.0, 0.22, smoothstep(90.0, 500.0, distMeters));
+
+    if (distMeters > 320.0) {
         float layerA  = float(matId * 2);
         float layerN  = float(matId * 2 + 1);
         float invTile = 1.0 / max(tileSize * 3.4, 0.5);
         vec3  an      = abs(surfN);
         vec2  uv, dx, dy;
+        int   axis;
         if (an.x >= an.y && an.x >= an.z) {
             uv = absPos.zy * invTile; dx = dPosX.zy * invTile; dy = dPosY.zy * invTile;
+            axis = 0;
         } else if (an.y >= an.z) {
             uv = absPos.xz * invTile; dx = dPosX.xz * invTile; dy = dPosY.xz * invTile;
+            axis = 1;
         } else {
             uv = absPos.xy * invTile; dx = dPosX.xy * invTile; dy = dPosY.xy * invTile;
+            axis = 2;
         }
-        vec4 c = textureGrad(texArr, vec3(uv, layerA), dx, dy);
-        vec4 n = textureGrad(texArr, vec3(uv, layerN), dx, dy);
+        vec4 c  = textureGrad(texArr, vec3(uv, layerA), dx, dy);
+        vec4 n  = textureGrad(texArr, vec3(uv, layerN), dx, dy);
+        vec3 tn = DecodeTangentNormal(n.rg, nrmFade);
+        vec3 domN;
+        if (axis == 0) {
+            domN = vec3(tn.z * surfN.x, tn.y + surfN.y, tn.x + surfN.z);
+        } else if (axis == 1) {
+            domN = vec3(tn.x + surfN.x, tn.z * surfN.y, tn.y + surfN.z);
+        } else {
+            domN = vec3(tn.x + surfN.x, tn.y + surfN.y, tn.z * surfN.z);
+        }
+        float domLen2 = dot(domN, domN);
+        domN = (domLen2 > 1e-6) ? (domN * inversesqrt(domLen2)) : surfN;
+
+        PbrSample domS;
+        domS.albedo      = PbrSrgbToLinear(c.rgb);
+        domS.worldNormal = domN;
+        domS.roughness   = clamp(n.b, 0.08, 1.0);
+        domS.height      = c.a;
+        domS.ao          = clamp(n.a, 0.35, 1.0);
+
+        if (distMeters >= 480.0) {
+            return domS;
+        }
+        float domT = smoothstep(320.0, 480.0, distMeters);
+        PbrSample triS = SampleTriplanarFixedScale(texArr, matId, absPos, dPosX, dPosY, surfN, tileSize * 3.4, nrmFade);
         PbrSample res;
-        res.albedo      = PbrSrgbToLinear(c.rgb);
-        res.worldNormal = surfN;
-        res.roughness   = clamp(n.b, 0.08, 1.0);
-        res.height      = c.a;
-        res.ao          = clamp(n.a, 0.35, 1.0);
+        res.albedo      = mix(triS.albedo, domS.albedo, domT);
+        res.worldNormal = normalize(mix(triS.worldNormal, domS.worldNormal, domT));
+        res.roughness   = mix(triS.roughness, domS.roughness, domT);
+        res.height      = mix(triS.height, domS.height, domT);
+        res.ao          = mix(triS.ao, domS.ao, domT);
         return res;
     }
 
@@ -290,10 +319,18 @@ PbrSample BlendPbrHeight(PbrSample a, PbrSample b, float mask, float blendDepth)
     return r;
 }
 
-/// Sélection du matériau de sol PBR associé à un biome.
+/// Sélection du matériau de sol PBR associé à un biome (équilibré prairies verdoyantes / savane safari).
+float TerrainLushFactor(vec2 absXZ, float riverSdf) {
+    float n0   = PbrValueNoise(absXZ * 0.00055 + vec2(13.7, -41.2));
+    float n1   = PbrValueNoise(absXZ * 0.00145 + vec2(-29.1, 7.4));
+    float base = smoothstep(0.26, 0.66, n0 * 0.70 + n1 * 0.30);
+    float rip  = (1.0 - smoothstep(10.0, 75.0, riverSdf)) * 0.45;
+    return clamp(base + rip, 0.0, 1.0);
+}
+
 PbrSample SampleBiomeGroundPbr(sampler2DArray texArr, int biome, vec2 absXZ, vec2 dPosX_xz, vec2 dPosY_xz,
                                vec3 surfN, float tileSize, float distMeters, float normalStrength, float macro,
-                               float detailFade) {
+                               float lush) {
     if (biome == BIOME_OCEAN) {
         PbrSample s = SamplePlanarPbr(texArr, MAT_SAND, absXZ, dPosX_xz, dPosY_xz, surfN, tileSize, distMeters, normalStrength);
         s.albedo *= vec3(0.45, 0.44, 0.38);
@@ -311,61 +348,68 @@ PbrSample SampleBiomeGroundPbr(sampler2DArray texArr, int biome, vec2 absXZ, vec
     }
     if (biome == BIOME_FOREST) {
         PbrSample f = SamplePlanarPbr(texArr, MAT_FOREST, absXZ, dPosX_xz, dPosY_xz, surfN, tileSize, distMeters, normalStrength);
-        float leafPatch = smoothstep(0.45, 0.78, macro) * detailFade;
+        f.albedo *= mix(vec3(0.86, 0.92, 0.72), vec3(0.60, 1.06, 0.44), lush);
+        float leafPatch = smoothstep(0.34, 0.78, macro) * 0.58;
         if (leafPatch > 0.04) {
             PbrSample l = SamplePlanarPbr(texArr, MAT_LEAVES, absXZ, dPosX_xz, dPosY_xz, surfN, tileSize * 0.85, distMeters, normalStrength);
-            f = BlendPbrHeight(f, l, leafPatch * 0.75, 0.25);
+            l.albedo *= vec3(0.56, 0.66, 0.40);
+            f = BlendPbrHeight(f, l, leafPatch, 0.25);
         }
-        if (distMeters > 340.0) {
-            float canopyT = smoothstep(340.0, 660.0, distMeters) * (1.0 - smoothstep(0.26, 0.46, 1.0 - surfN.y));
+        // Ombre ambiante naturelle sous la canopée dense (type Chlorophyll Engine)
+        float canopyShade = smoothstep(0.28, 0.76, PbrValueNoise(absXZ * 0.011) * 0.68 + PbrValueNoise(absXZ * 0.029 + vec2(37.2, -19.4)) * 0.32);
+        f.albedo *= mix(1.0, 0.62, canopyShade * 0.85);
+        // Micro-grain herbe/mousse lointain (80..450 m) pour fondre la transition de l'anneau d'herbe
+        float turfFade = smoothstep(80.0, 220.0, distMeters) * (1.0 - smoothstep(380.0, 520.0, distMeters));
+        if (turfFade > 0.01) {
+            float gGrain = PbrValueNoise(absXZ * 0.42) * 0.6 + PbrValueNoise(absXZ * 1.15) * 0.4;
+            f.albedo *= mix(1.0, mix(0.84, 1.12, gGrain), turfFade * 0.55);
+        }
+        // Tapis de canopée lointain (1550-2450 m) calibré sur les conifères/feuillus profonds
+        if (distMeters > 1550.0) {
+            float canopyT = smoothstep(1550.0, 2450.0, distMeters) * (1.0 - smoothstep(0.26, 0.46, 1.0 - surfN.y));
             if (canopyT > 0.01) {
-                float crown   = PbrValueNoise(absXZ * 0.11);
-                float grove   = PbrValueNoise(absXZ * 0.022 + vec2(11.3, -7.1));
-                float cluster = smoothstep(0.22, 0.72, grove * 0.65 + crown * 0.35) * canopyT;
-                vec3  canCol  = mix(vec3(0.032, 0.088, 0.036), vec3(0.068, 0.145, 0.044), crown);
-                float gx      = PbrValueNoise(absXZ * 0.11 + vec2(0.35, 0.0)) - crown;
-                float gz      = PbrValueNoise(absXZ * 0.11 + vec2(0.0, 0.35)) - crown;
+                float crown   = PbrValueNoise(absXZ * 0.065);
+                float grove   = PbrValueNoise(absXZ * 0.015 + vec2(11.3, -7.1));
+                float cluster = smoothstep(0.22, 0.72, grove * 0.65 + crown * 0.35) * canopyT * 0.60;
+                vec3  canBase = mix(vec3(0.044, 0.078, 0.020), vec3(0.076, 0.125, 0.030), crown);
+                vec3  canCol  = canBase * mix(vec3(1.06, 0.96, 0.82), vec3(0.82, 1.08, 0.78), lush);
                 f.albedo      = mix(f.albedo, canCol, cluster);
                 f.roughness   = mix(f.roughness, 0.88, cluster);
-                f.ao          = mix(f.ao, mix(0.55, 0.95, crown), cluster);
-                f.worldNormal = normalize(f.worldNormal - vec3(gx, 0.0, gz) * (2.8 * cluster));
             }
         }
         return f;
     }
     if (biome == BIOME_JUNGLE) {
         PbrSample f = SamplePlanarPbr(texArr, MAT_FOREST, absXZ, dPosX_xz, dPosY_xz, surfN, tileSize, distMeters, normalStrength);
-        float leafW = (0.35 + 0.45 * macro) * detailFade;
+        f.albedo *= mix(vec3(0.76, 0.98, 0.68), vec3(0.54, 1.12, 0.44), lush);
+        float leafW = smoothstep(0.32, 0.78, macro) * 0.56;
         if (leafW > 0.04) {
             PbrSample l = SamplePlanarPbr(texArr, MAT_LEAVES, absXZ, dPosX_xz, dPosY_xz, surfN, tileSize * 0.9, distMeters, normalStrength);
-            l.albedo *= vec3(0.78, 1.05, 0.72);
+            l.albedo *= vec3(0.54, 0.72, 0.42);
             f = BlendPbrHeight(f, l, leafW, 0.28);
-        } else {
-            f.albedo *= vec3(0.86, 1.02, 0.80);
         }
-        if (distMeters > 340.0) {
-            float canopyT = smoothstep(340.0, 660.0, distMeters) * (1.0 - smoothstep(0.26, 0.46, 1.0 - surfN.y));
+        float canopyShadeJ = smoothstep(0.24, 0.74, PbrValueNoise(absXZ * 0.011) * 0.68 + PbrValueNoise(absXZ * 0.029 + vec2(37.2, -19.4)) * 0.32);
+        f.albedo *= mix(1.0, 0.60, canopyShadeJ * 0.85);
+        if (distMeters > 1550.0) {
+            float canopyT = smoothstep(1550.0, 2450.0, distMeters) * (1.0 - smoothstep(0.26, 0.46, 1.0 - surfN.y));
             if (canopyT > 0.01) {
-                float crown   = PbrValueNoise(absXZ * 0.11);
-                float grove   = PbrValueNoise(absXZ * 0.022 + vec2(11.3, -7.1));
-                float cluster = smoothstep(0.18, 0.68, grove * 0.60 + crown * 0.40) * canopyT;
-                vec3  canCol  = mix(vec3(0.028, 0.105, 0.034), vec3(0.065, 0.175, 0.045), crown);
-                float gx      = PbrValueNoise(absXZ * 0.11 + vec2(0.35, 0.0)) - crown;
-                float gz      = PbrValueNoise(absXZ * 0.11 + vec2(0.0, 0.35)) - crown;
+                float crown   = PbrValueNoise(absXZ * 0.065);
+                float grove   = PbrValueNoise(absXZ * 0.015 + vec2(11.3, -7.1));
+                float cluster = smoothstep(0.20, 0.70, grove * 0.60 + crown * 0.40) * canopyT * 0.60;
+                vec3  canBase = mix(vec3(0.042, 0.086, 0.022), vec3(0.074, 0.135, 0.034), crown);
+                vec3  canCol  = canBase * mix(vec3(1.06, 0.98, 0.82), vec3(0.80, 1.10, 0.78), lush);
                 f.albedo      = mix(f.albedo, canCol, cluster);
                 f.roughness   = mix(f.roughness, 0.86, cluster);
-                f.ao          = mix(f.ao, mix(0.55, 0.95, crown), cluster);
-                f.worldNormal = normalize(f.worldNormal - vec3(gx, 0.0, gz) * (2.8 * cluster));
             }
         }
         return f;
     }
     if (biome == BIOME_SWAMP) {
         PbrSample mud = SamplePlanarPbr(texArr, MAT_MUD, absXZ, dPosX_xz, dPosY_xz, surfN, tileSize * 0.9, distMeters, normalStrength);
-        float grsW    = (0.25 + 0.50 * macro) * detailFade;
+        float grsW    = 0.25 + 0.50 * macro;
         if (grsW > 0.04) {
             PbrSample grs = SamplePlanarPbr(texArr, MAT_GRASS, absXZ, dPosX_xz, dPosY_xz, surfN, tileSize, distMeters, normalStrength);
-            grs.albedo *= vec3(0.75, 0.82, 0.58);
+            grs.albedo *= vec3(0.70, 0.84, 0.52);
             return BlendPbrHeight(mud, grs, grsW, 0.25);
         }
         return mud;
@@ -374,10 +418,17 @@ PbrSample SampleBiomeGroundPbr(sampler2DArray texArr, int biome, vec2 absXZ, vec
         PbrSample scree = SamplePlanarPbr(texArr, MAT_ROCK_SCREE, absXZ, dPosX_xz, dPosY_xz, surfN, tileSize * 1.25, distMeters, normalStrength);
         return scree;
     }
-    // Plains (et défaut) : prairie verte nuancée de zones plus sèches
-    PbrSample gr = SamplePlanarPbr(texArr, MAT_GRASS, absXZ, dPosX_xz, dPosY_xz, surfN, tileSize, distMeters, normalStrength);
-    vec3 dryTint = mix(vec3(0.86, 0.92, 0.78), vec3(1.06, 0.94, 0.68), smoothstep(0.55, 0.88, macro));
-    gr.albedo *= dryTint;
+    // Plains : équilibre organique entre prairies verdoyantes (Europe) et savane safari dorée
+    PbrSample gr    = SamplePlanarPbr(texArr, MAT_GRASS, absXZ, dPosX_xz, dPosY_xz, surfN, tileSize, distMeters, normalStrength);
+    vec3 safariTint = mix(vec3(0.96, 0.90, 0.68), vec3(1.08, 0.94, 0.62), smoothstep(0.42, 0.85, macro));
+    vec3 lushTint   = mix(vec3(0.56, 1.08, 0.38), vec3(0.68, 1.16, 0.46), smoothstep(0.30, 0.78, macro));
+    gr.albedo *= mix(safariTint, lushTint, lush);
+    // Micro-grain herbe lointain (80..450 m) pour fondre la bordure de l'anneau d'herbe 3D
+    float grTurfFade = smoothstep(80.0, 220.0, distMeters) * (1.0 - smoothstep(380.0, 520.0, distMeters));
+    if (grTurfFade > 0.01) {
+        float gGrain = PbrValueNoise(absXZ * 0.45) * 0.6 + PbrValueNoise(absXZ * 1.20) * 0.4;
+        gr.albedo *= mix(1.0, mix(0.86, 1.12, gGrain), grTurfFade * 0.52);
+    }
     return gr;
 }
 
@@ -411,14 +462,14 @@ TerrainMaterial EvaluateTerrainPbr(sampler2DArray texArr, sampler2D heightNormal
     }
 
     // 2. Sol de biome (voie rapide sur 95% des pixels si les 4 texels voisins sont identiques)
-    float detailFade = 1.0 - smoothstep(140.0, 240.0, distMeters);
     vec4  g  = textureGather(biomeHydro, uv, 0);
     int   b0 = clamp(int(floor(g.w + 0.5)), 0, 7);
     int   b1 = clamp(int(floor(g.z + 0.5)), 0, 7);
     int   b2 = clamp(int(floor(g.x + 0.5)), 0, 7);
     int   b3 = clamp(int(floor(g.y + 0.5)), 0, 7);
 
-    PbrSample ground = SampleBiomeGroundPbr(texArr, b0, absPos.xz, dPosX.xz, dPosY.xz, N, tileSize, distMeters, normalStrength, macro, detailFade);
+    float lush       = TerrainLushFactor(absPos.xz, min(riverSdf, marshSdf));
+    PbrSample ground = SampleBiomeGroundPbr(texArr, b0, absPos.xz, dPosX.xz, dPosY.xz, N, tileSize, distMeters, normalStrength, macro, lush);
     if (b1 != b0 || b2 != b0 || b3 != b0) {
         vec2 f = fract(uv * vec2(textureSize(biomeHydro, 0)) - 0.5);
         int  secBiome = b0;
@@ -430,7 +481,7 @@ TerrainMaterial EvaluateTerrainPbr(sampler2DArray texArr, sampler2D heightNormal
         if (b2 != b0 && w2 > secW) { secBiome = b2; secW = w2; }
         if (b3 != b0 && w3 > secW) { secBiome = b3; secW = w3; }
         if (secW > 0.02) {
-            PbrSample alt = SampleBiomeGroundPbr(texArr, secBiome, absPos.xz, dPosX.xz, dPosY.xz, N, tileSize, distMeters, normalStrength, macro, detailFade);
+            PbrSample alt = SampleBiomeGroundPbr(texArr, secBiome, absPos.xz, dPosX.xz, dPosY.xz, N, tileSize, distMeters, normalStrength, macro, lush);
             ground = BlendPbrHeight(ground, alt, secW, heightBlendDepth);
         }
     }
@@ -442,7 +493,7 @@ TerrainMaterial EvaluateTerrainPbr(sampler2DArray texArr, sampler2D heightNormal
     int   warpBiome    = BiomeAt(biomeHydro, ivec2(biomeUvWarp * vec2(textureSize(biomeHydro, 0))));
     if (warpBiome >= 0 && warpBiome != b0 && warpBiome != b1 && warpBiome != b2 && warpBiome != b3) {
         PbrSample warpAlt = SampleBiomeGroundPbr(texArr, warpBiome, absPos.xz, dPosX.xz, dPosY.xz,
-                                                 N, tileSize, distMeters, normalStrength, macro, detailFade);
+                                                 N, tileSize, distMeters, normalStrength, macro, lush);
         ground = BlendPbrHeight(ground, warpAlt, 0.45, heightBlendDepth);
     }
 
@@ -453,7 +504,7 @@ TerrainMaterial EvaluateTerrainPbr(sampler2DArray texArr, sampler2D heightNormal
     float macroBig   = PbrValueNoise(absPos.xz * 0.0045 + vec2(5.1, -11.7));
     float macroMid   = PbrValueNoise(absPos.xz * 0.015  + vec2(-17.3, 23.9));
     float macroMix   = macroBig * 0.62 + macroMid * 0.38;
-    float macroBoost = mix(0.65, 1.0, smoothstep(80.0, 260.0, distMeters));
+    float macroBoost = 0.85;
     vec3  macroTint  = mix(vec3(0.84, 0.88, 0.86), vec3(1.14, 1.10, 0.96), macroMix);
     ground.albedo   *= mix(vec3(1.0), macroTint, macroBoost);
     if (distMeters > 80.0 && N.y > 0.72) {
@@ -463,10 +514,9 @@ TerrainMaterial EvaluateTerrainPbr(sampler2DArray texArr, sampler2D heightNormal
         ground.worldNormal = normalize(ground.worldNormal - vec3(mgx, 0.0, mgz) * (0.45 * hillW));
     }
 
-    // 3. Pentes intermédiaires & arêtes -> sol rocailleux (rocky_terrain_02, proche/moyen uniquement)
-    float slope     = 1.0 - N.y;
-    float soilScale = 1.0 - smoothstep(180.0, 260.0, distMeters);
-    float soilMask  = clamp(smoothstep(0.14, 0.30, slope) + 0.25 * ridgeMask, 0.0, 1.0) * soilScale;
+    // 3. Pentes intermédiaires & arêtes -> vraie texture PBR MAT_ROCKY_SOIL à toutes distances
+    float slope    = 1.0 - N.y;
+    float soilMask = clamp(smoothstep(0.14, 0.30, slope) + 0.25 * ridgeMask, 0.0, 1.0);
     if (soilMask > 0.02 && centerBiome != BIOME_HIGH_MOUNTAIN) {
         PbrSample rSoil = SamplePlanarPbr(texArr, MAT_ROCKY_SOIL, absPos.xz, dPosX.xz, dPosY.xz, N, tileSize * 1.15, distMeters, normalStrength);
         ground = BlendPbrHeight(ground, rSoil, soilMask, heightBlendDepth);
@@ -480,18 +530,13 @@ TerrainMaterial EvaluateTerrainPbr(sampler2DArray texArr, sampler2D heightNormal
         ground = BlendPbrHeight(ground, cliff, cliffMask, heightBlendDepth);
     }
 
-    // 5. Hydrologie : lit boueux / caillouteux & berges humides
+    // 5. Hydrologie : lit boueux / caillouteux & berges humides (vraie texture PBR à toutes distances)
     float waterSdf = min(riverSdf, marshSdf);
     float bedMask  = 1.0 - smoothstep(-0.5, 1.1, waterSdf);
     if (bedMask > 0.02) {
-        if (distMeters < 280.0) {
-            int       bedMat = (centerBiome == BIOME_HIGH_MOUNTAIN || slope > 0.18) ? MAT_ROCK_SCREE : MAT_MUD;
-            PbrSample bedPbr = SamplePlanarPbr(texArr, bedMat, absPos.xz, dPosX.xz, dPosY.xz, N, tileSize * 0.85, distMeters, normalStrength);
-            ground = BlendPbrHeight(ground, bedPbr, bedMask, heightBlendDepth * 0.8);
-        } else {
-            ground.albedo    *= mix(vec3(1.0), vec3(0.55, 0.52, 0.46), bedMask);
-            ground.roughness  = mix(ground.roughness, 0.45, bedMask);
-        }
+        int       bedMat = (centerBiome == BIOME_HIGH_MOUNTAIN || slope > 0.18) ? MAT_ROCK_SCREE : MAT_MUD;
+        PbrSample bedPbr = SamplePlanarPbr(texArr, bedMat, absPos.xz, dPosX.xz, dPosY.xz, N, tileSize * 0.85, distMeters, normalStrength);
+        ground = BlendPbrHeight(ground, bedPbr, bedMask, heightBlendDepth * 0.8);
     }
 
     // 6. Réponse d'humidité & pluie (Lagarde 2013)

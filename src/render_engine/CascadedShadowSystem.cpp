@@ -102,10 +102,12 @@ public:
     void Init(EngineContext& ctx) override {
         terrainProg_      = &ctx.shaders.LoadGraphics("render.csm_terrain", "render/csm_terrain.vert",
                                                         "render/csm_depth.frag");
-        foliageProg_      = &ctx.shaders.LoadGraphics("render.csm_foliage", "render/csm_foliage.vert",
-                                                        "render/csm_depth.frag");
-        foliagePatchProg_ = &ctx.shaders.LoadCompute("render.foliage_indirect_patch",
-                                                       "render/foliage_indirect_patch.comp");
+        foliageProg_       = &ctx.shaders.LoadGraphics("render.csm_foliage", "render/csm_foliage.vert",
+                                                         "render/csm_foliage.frag");
+        foliageOpaqueProg_ = &ctx.shaders.LoadGraphics("render.csm_foliage_opaque", "render/csm_foliage.vert",
+                                                         "render/csm_depth.frag");
+        foliagePatchProg_  = &ctx.shaders.LoadCompute("render.foliage_indirect_patch",
+                                                        "render/foliage_indirect_patch.comp");
 
         static constexpr std::array<int, kCascadeCount>   kGridRes   = {128, 64, 64};
         static constexpr std::array<const char*, 3>       kGridNames = {"csm.grid0", "csm.grid1", "csm.grid2"};
@@ -114,8 +116,9 @@ public:
                              kGridNames[static_cast<std::size_t>(c)]);
         }
 
+        // 4 régions : [0] C0 feuillu+buisson+rocher, [1] C0 conifère, [2] C1/C2 feuillu proxy+rocher, [3] C1/C2 conifère proxy
         foliagePatchedCmds_.Create(
-            static_cast<GLsizeiptr>(2u * kMaxFoliageChunksPerFrame * kFoliageArchetypeCount *
+            static_cast<GLsizeiptr>(4u * kMaxFoliageChunksPerFrame * kFoliageArchetypeCount *
                                     sizeof(DrawElementsIndirectCommand)),
             0, nullptr, "csm.foliagePatchedCmds");
 
@@ -133,6 +136,7 @@ public:
 
         glCreateFramebuffers(kCascadeCount, fbos_.data());
         for (int c = 0; c < kCascadeCount; ++c) {
+            if (c == 2 && !c2RebuiltThisFrame_) continue;
             const GLuint fbo = fbos_[static_cast<std::size_t>(c)];
             glNamedFramebufferTextureLayer(fbo, GL_DEPTH_ATTACHMENT, shadowArray_, 0, c);
             glNamedFramebufferDrawBuffer(fbo, GL_NONE);
@@ -253,6 +257,23 @@ public:
             sh.csmViewProj[static_cast<std::size_t>(c)] = lightProj * lightView;
 
             // Culling SAT exact dans le plan (lightRight, lightUp) : capture aussi les sommets/arbres en amont
+            if (c == 2) {
+                const bool needC2 = !c2CacheEnabled_ || !c2Valid_ || ctx.renderOriginShifted ||
+                                    glm::length(lightDir_ - c2LastLightDir_) > 0.002f ||
+                                    glm::length(snappedAbs - c2LastCenterAbs_) > 24.0 ||
+                                    (ctx.time.frameIndex >= c2LastFrame_ + 4u);
+                if (!needC2) {
+                    sh.csmViewProj[2]   = c2CachedViewProj_;
+                    c2RebuiltThisFrame_ = false;
+                    continue;
+                }
+                c2CachedViewProj_   = sh.csmViewProj[2];
+                c2LastLightDir_     = lightDir_;
+                c2LastCenterAbs_    = snappedAbs;
+                c2LastFrame_        = ctx.time.frameIndex;
+                c2Valid_            = true;
+                c2RebuiltThisFrame_ = true;
+            }
             auto& outList = cascadeChunks_[static_cast<std::size_t>(c)];
             const float bound = radius + 4.0f;
             for (std::uint32_t i = 0; i < chunks_.size(); ++i) {
@@ -277,19 +298,24 @@ public:
         }
 
         const GLuint tPid          = terrainProg_->Id();
-        const GLint  tLocMvp       = glGetUniformLocation(tPid, "uLightViewProj");
-        const GLint  tLocOffset    = glGetUniformLocation(tPid, "uChunkOffset");
-        const GLint  tLocSkirt     = glGetUniformLocation(tPid, "uSkirtDepth");
+        const GLint  tLocMvp       = terrainProg_->UniformLocation("uLightViewProj");
+        const GLint  tLocOffset    = terrainProg_->UniformLocation("uChunkOffset");
+        const GLint  tLocSkirt     = terrainProg_->UniformLocation("uSkirtDepth");
 
-        const GLuint fPid          = foliageProg_->Id();
-        const GLint  fLocMvp       = glGetUniformLocation(fPid, "uLightViewProj");
-        const GLint  fLocOffset    = glGetUniformLocation(fPid, "uChunkOffset");
-        const GLint  fLocWind      = glGetUniformLocation(fPid, "uWindStrength");
-        const GLint  fLocHeights   = glGetUniformLocation(fPid, "uArchetypeHeights");
-        const GLint  fLocFromAsset = glGetUniformLocation(fPid, "uArchetypeFromAsset");
-        const GLint  fLocFade      = glGetUniformLocation(fPid, "uFoliageFade");
+        const GLint  fLocMvp       = foliageProg_->UniformLocation("uLightViewProj");
+        const GLint  fLocOffset    = foliageProg_->UniformLocation("uChunkOffset");
+        const GLint  fLocWind      = foliageProg_->UniformLocation("uWindStrength");
+        const GLint  fLocHeights   = foliageProg_->UniformLocation("uArchetypeHeights");
+        const GLint  fLocFromAsset = foliageProg_->UniformLocation("uArchetypeFromAsset");
+        const GLint  fLocFade      = foliageProg_->UniformLocation("uFoliageFade");
+        const GLint  fLocSpecies   = foliageProg_->UniformLocation("uSpeciesFilter");
 
-        // Patch des commandes indirectes de végétation sur SSBO_FoliageVisible : LOD0 en cascade 0, LOD1 en cascades 1-2.
+        const bool   useOpaqueProxies = opaqueProxies_ && foliageOpaqueProg_ && foliageOpaqueProg_->IsValid() &&
+                                        sh.foliageMeshes.coniferProxyIndexCount > 0u &&
+                                        sh.foliageMeshes.broadProxyIndexCount > 0u;
+        const bool   hasConiferLod0   = sh.foliageMeshes.coniferLod0IndexCount > 0u;
+
+        // Patch des commandes indirectes de végétation sur SSBO_FoliageVisible.
         chunkLod0Slot_.assign(chunks_.size(), ~0u);
         chunkLod1Slot_.assign(chunks_.size(), ~0u);
         uniqueLod0_.clear();
@@ -314,7 +340,7 @@ public:
                 }
             };
             collectChunks(0, 0, chunkLod0Slot_, uniqueLod0_, 0u);
-            collectChunks(1, 2, chunkLod1Slot_, uniqueLod1_, static_cast<std::uint32_t>(kMaxFoliageChunksPerFrame));
+            collectChunks(1, 2, chunkLod1Slot_, uniqueLod1_, 2u * static_cast<std::uint32_t>(kMaxFoliageChunksPerFrame));
 
             if (!uniqueLod0_.empty() || !uniqueLod1_.empty()) {
                 foliagePatchProg_->Use();
@@ -350,11 +376,39 @@ public:
                         glDispatchCompute(1u, 1u, 1u);
                     }
                 };
+                const std::uint32_t kMaxC = static_cast<std::uint32_t>(kMaxFoliageChunksPerFrame);
                 dispatchLodPatch(uniqueLod0_, 0u, sh.foliageMeshes.indexCounts, sh.foliageMeshes.firstIndices,
                                  sh.foliageMeshes.baseVertices);
-                dispatchLodPatch(uniqueLod1_, static_cast<std::uint32_t>(kMaxFoliageChunksPerFrame),
-                                 sh.foliageMeshes.indexCountsLod1, sh.foliageMeshes.firstIndicesLod1,
-                                 sh.foliageMeshes.baseVerticesLod1);
+                if (hasConiferLod0) {
+                    glm::uvec4 cCounts = sh.foliageMeshes.indexCounts;
+                    glm::uvec4 cFirsts = sh.foliageMeshes.firstIndices;
+                    glm::ivec4 cBases  = sh.foliageMeshes.baseVertices;
+                    cCounts[2] = sh.foliageMeshes.coniferLod0IndexCount;
+                    cFirsts[2] = sh.foliageMeshes.coniferLod0FirstIndex;
+                    cBases[2]  = sh.foliageMeshes.coniferLod0BaseVertex;
+                    dispatchLodPatch(uniqueLod0_, kMaxC, cCounts, cFirsts, cBases);
+                }
+
+                if (useOpaqueProxies) {
+                    glm::uvec4 bCounts = sh.foliageMeshes.indexCountsLod1;
+                    glm::uvec4 bFirsts = sh.foliageMeshes.firstIndicesLod1;
+                    glm::ivec4 bBases  = sh.foliageMeshes.baseVerticesLod1;
+                    bCounts[2] = sh.foliageMeshes.broadProxyIndexCount;
+                    bFirsts[2] = sh.foliageMeshes.broadProxyFirstIndex;
+                    bBases[2]  = sh.foliageMeshes.broadProxyBaseVertex;
+                    dispatchLodPatch(uniqueLod1_, 2u * kMaxC, bCounts, bFirsts, bBases);
+
+                    glm::uvec4 cCounts = sh.foliageMeshes.indexCountsLod1;
+                    glm::uvec4 cFirsts = sh.foliageMeshes.firstIndicesLod1;
+                    glm::ivec4 cBases  = sh.foliageMeshes.baseVerticesLod1;
+                    cCounts[2] = sh.foliageMeshes.coniferProxyIndexCount;
+                    cFirsts[2] = sh.foliageMeshes.coniferProxyFirstIndex;
+                    cBases[2]  = sh.foliageMeshes.coniferProxyBaseVertex;
+                    dispatchLodPatch(uniqueLod1_, 3u * kMaxC, cCounts, cFirsts, cBases);
+                } else {
+                    dispatchLodPatch(uniqueLod1_, 2u * kMaxC, sh.foliageMeshes.indexCountsLod1,
+                                     sh.foliageMeshes.firstIndicesLod1, sh.foliageMeshes.baseVerticesLod1);
+                }
                 glMemoryBarrier(GL_COMMAND_BARRIER_BIT);
             }
         }
@@ -369,6 +423,7 @@ public:
         constexpr float kClearOne = 1.0f;
 
         for (int c = 0; c < kCascadeCount; ++c) {
+            if (c == 2 && !c2RebuiltThisFrame_) continue;
             const GLuint fbo = fbos_[static_cast<std::size_t>(c)];
             glBindFramebuffer(GL_FRAMEBUFFER, fbo);
             glClearNamedFramebufferfv(fbo, GL_DEPTH, 0, &kClearOne);
@@ -395,33 +450,51 @@ public:
                 glDrawElements(GL_TRIANGLES, grid.indexCount, GL_UNSIGNED_INT, nullptr);
             }
 
-            // 2) Végétation de la cascade (LOD0 en C0, LOD1 sans herbe ni vent en C1-C2)
+            // 2) Végétation de la cascade (LOD0 alpha-test en C0 avec conifères, proxies opaques en C1-C2)
             const auto& slotMap    = (c == 0) ? chunkLod0Slot_ : chunkLod1Slot_;
             const bool  hasFoliage = (c == 0) ? !uniqueLod0_.empty() : !uniqueLod1_.empty();
             if (hasFoliage) {
+                const bool useOpaqueHere = (c >= 1 && useOpaqueProxies);
+                gpu::ShaderProgram* activeProg = useOpaqueHere ? foliageOpaqueProg_ : foliageProg_;
+                const GLuint aPid       = activeProg->Id();
+                const GLint  aLocMvp    = useOpaqueHere ? activeProg->UniformLocation("uLightViewProj") : fLocMvp;
+                const GLint  aLocOffset = useOpaqueHere ? activeProg->UniformLocation("uChunkOffset") : fLocOffset;
+                const GLint  aLocWind   = useOpaqueHere ? activeProg->UniformLocation("uWindStrength") : fLocWind;
+                const GLint  aLocH      = useOpaqueHere ? activeProg->UniformLocation("uArchetypeHeights") : fLocHeights;
+                const GLint  aLocFromA  = useOpaqueHere ? activeProg->UniformLocation("uArchetypeFromAsset") : fLocFromAsset;
+                const GLint  aLocFade   = useOpaqueHere ? activeProg->UniformLocation("uFoliageFade") : fLocFade;
+                const GLint  aLocSpec   = useOpaqueHere ? activeProg->UniformLocation("uSpeciesFilter") : fLocSpecies;
+
                 glDisable(GL_CULL_FACE);
                 glDisable(GL_POLYGON_OFFSET_FILL);
-                foliageProg_->Use();
-                if (fLocMvp >= 0) glProgramUniformMatrix4fv(fPid, fLocMvp, 1, GL_FALSE, &mvp[0][0]);
-                if (fLocWind >= 0) glProgramUniform1f(fPid, fLocWind, (c < 2) ? windStrength_ : 0.0f);
-                if (fLocHeights >= 0) glProgramUniform4fv(fPid, fLocHeights, 1, &sh.foliageMeshes.archHeights.x);
-                if (fLocFromAsset >= 0) glProgramUniform4uiv(fPid, fLocFromAsset, 1, &sh.foliageMeshes.fromAsset.x);
-                if (fLocFade >= 0) glProgramUniform4fv(fPid, fLocFade, 1, &sh.foliageMeshes.fadeDistances.x);
+                activeProg->Use();
+                if (aLocMvp >= 0) glProgramUniformMatrix4fv(aPid, aLocMvp, 1, GL_FALSE, &mvp[0][0]);
+                if (aLocWind >= 0) glProgramUniform1f(aPid, aLocWind, (c < 2) ? windStrength_ : 0.0f);
+                if (aLocH >= 0) glProgramUniform4fv(aPid, aLocH, 1, &sh.foliageMeshes.archHeights.x);
+                if (aLocFromA >= 0) glProgramUniform4uiv(aPid, aLocFromA, 1, &sh.foliageMeshes.fromAsset.x);
+                if (aLocFade >= 0) glProgramUniform4fv(aPid, aLocFade, 1, &sh.foliageMeshes.fadeDistances.x);
 
+                if (!useOpaqueHere && sh.foliageMeshes.albedoAtlasTex != 0) {
+                    glBindTextureUnit(env::bind::tex::FoliageAlbedoAtlas, sh.foliageMeshes.albedoAtlasTex);
+                }
                 glBindVertexArray(sh.foliageMeshes.vao);
                 foliagePatchedCmds_.Bind(GL_DRAW_INDIRECT_BUFFER);
 
                 const bool        skipGrass = (c > 0 || !grassShadows_);
-                const std::size_t firstArch = skipGrass ? 1u : 0u;
-                const GLsizei     drawCount = static_cast<GLsizei>(kFoliageArchetypeCount - firstArch);
+                const std::size_t firstArch = useOpaqueHere ? 2u : ((c >= 2) ? 2u : (skipGrass ? 1u : 0u));
+                const GLsizei     drawCount = (c >= 2) ? 1 : static_cast<GLsizei>(kFoliageArchetypeCount - firstArch);
+                const std::uint32_t kMaxC   = static_cast<std::uint32_t>(kMaxFoliageChunksPerFrame);
 
+                // Passe A : feuillus (+ buissons/rochers selon cascade)
+                const bool splitSpecies = (c == 0 && hasConiferLod0) || useOpaqueHere;
+                if (aLocSpec >= 0) glProgramUniform1i(aPid, aLocSpec, splitSpecies ? 1 : -1);
                 for (const std::uint32_t idx : list) {
                     const std::uint32_t slot = slotMap[idx];
                     if (slot == ~0u) continue;
                     const ChunkItem& item = chunks_[idx];
                     const auto*      res  = ctx.registry.try_get<ChunkGpuResources>(item.entity);
                     if (!res || res->foliageInstanceSSBO == 0) continue;
-                    if (fLocOffset >= 0) glProgramUniform3fv(fPid, fLocOffset, 1, &item.offset.x);
+                    if (aLocOffset >= 0) glProgramUniform3fv(aPid, aLocOffset, 1, &item.offset.x);
                     glBindBufferBase(GL_SHADER_STORAGE_BUFFER, env::bind::ssbo::FoliageInstances,
                                      res->foliageInstanceSSBO);
                     const auto byteOffset = static_cast<std::uintptr_t>(
@@ -429,6 +502,26 @@ public:
                         sizeof(DrawElementsIndirectCommand));
                     glMultiDrawElementsIndirect(GL_TRIANGLES, GL_UNSIGNED_INT,
                                                 reinterpret_cast<const void*>(byteOffset), drawCount, 0);
+                }
+
+                // Passe B : conifères dédiés (archétype 2 seul)
+                if (splitSpecies) {
+                    if (aLocSpec >= 0) glProgramUniform1i(aPid, aLocSpec, 0);
+                    for (const std::uint32_t idx : list) {
+                        const std::uint32_t slot = slotMap[idx];
+                        if (slot == ~0u) continue;
+                        const ChunkItem& item = chunks_[idx];
+                        const auto*      res  = ctx.registry.try_get<ChunkGpuResources>(item.entity);
+                        if (!res || res->foliageInstanceSSBO == 0) continue;
+                        if (aLocOffset >= 0) glProgramUniform3fv(aPid, aLocOffset, 1, &item.offset.x);
+                        glBindBufferBase(GL_SHADER_STORAGE_BUFFER, env::bind::ssbo::FoliageInstances,
+                                         res->foliageInstanceSSBO);
+                        const auto byteOffset = static_cast<std::uintptr_t>(
+                            (static_cast<std::size_t>(slot + kMaxC) * kFoliageArchetypeCount + 2u) *
+                            sizeof(DrawElementsIndirectCommand));
+                        glMultiDrawElementsIndirect(GL_TRIANGLES, GL_UNSIGNED_INT,
+                                                    reinterpret_cast<const void*>(byteOffset), 1, 0);
+                    }
                 }
             }
         }
@@ -459,17 +552,20 @@ public:
         }
         for (TerrainGrid& g : terrainGrids_) g = TerrainGrid{};
         foliagePatchedCmds_.Destroy();
-        terrainProg_ = foliageProg_ = foliagePatchProg_ = nullptr;
+        terrainProg_ = foliageProg_ = foliageOpaqueProg_ = foliagePatchProg_ = nullptr;
 
         LightingShared& sh = SharedLighting();
         sh.csmValid        = false;
         sh.csmShadowTex    = 0;
+        c2Valid_           = false;
     }
 
     void OnGui(EngineContext&) override {
         LightingShared& sh = SharedLighting();
         ImGui::Checkbox("Activer CSM (2048x3)", &sh.csmEnabled);
         ImGui::Checkbox("Ombres herbe (cascade 0)", &grassShadows_);
+        ImGui::Checkbox("Proxies opaques CSM C1-C2", &opaqueProxies_);
+        ImGui::Checkbox("Cache CSM C2 (1/4 frames)", &c2CacheEnabled_);
         ImGui::DragFloat3("Distances cascades (m)", &splits_.x, 2.0f, 10.0f, 1200.0f, "%.0f m");
         ImGui::SliderFloat("Douceur PCF", &softness_, 0.25f, 3.0f, "x%.2f");
         ImGui::SliderFloat("Force vent (ombres)", &windStrength_, 0.0f, 4.0f, "%.2f");
@@ -491,9 +587,10 @@ private:
         bool         hasFoliage = false;
     };
 
-    gpu::ShaderProgram*                   terrainProg_      = nullptr;
-    gpu::ShaderProgram*                   foliageProg_      = nullptr;
-    gpu::ShaderProgram*                   foliagePatchProg_ = nullptr;
+    gpu::ShaderProgram*                   terrainProg_       = nullptr;
+    gpu::ShaderProgram*                   foliageProg_       = nullptr;
+    gpu::ShaderProgram*                   foliageOpaqueProg_ = nullptr;
+    gpu::ShaderProgram*                   foliagePatchProg_  = nullptr;
     std::array<TerrainGrid, kCascadeCount> terrainGrids_;
     gpu::GpuBuffer                        foliagePatchedCmds_;
     GLuint                                shadowArray_ = 0;
@@ -513,7 +610,15 @@ private:
     float     windStrength_   = 1.0f;
     float     slopeScaleBias_ = 1.25f;
     float     constantBias_   = 2.0f;
-    bool      grassShadows_   = false;
+    bool      grassShadows_       = false;
+    bool      opaqueProxies_      = true;
+    bool      c2CacheEnabled_     = true;
+    bool      c2Valid_            = false;
+    bool      c2RebuiltThisFrame_ = true;
+    std::uint64_t c2LastFrame_    = 0;
+    glm::vec3     c2LastLightDir_{0.0f, 1.0f, 0.0f};
+    glm::dvec3    c2LastCenterAbs_{0.0};
+    glm::mat4     c2CachedViewProj_{1.0f};
 };
 
 }  // namespace

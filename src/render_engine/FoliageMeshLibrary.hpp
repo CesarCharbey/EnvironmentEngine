@@ -66,6 +66,9 @@ public:
 
     const gpu::VertexArray& Vao() const noexcept { return vao_; }
     void BindAlbedoAtlas(GLuint texUnit) const { albedoAtlas_.BindUnit(texUnit); }
+    void BindImpostorAtlas(GLuint texUnit) const { impostorAtlas_.BindUnit(texUnit); }
+    void BindImpostorNormalAtlas(GLuint texUnit) const { impostorNormalAtlas_.BindUnit(texUnit); }
+    GLuint AlbedoAtlasId() const noexcept { return albedoAtlas_.Id(); }
 
     const FoliageMeshRange& Range(FoliageArchetype archetype) const noexcept {
         return ranges_[static_cast<std::size_t>(archetype)];
@@ -73,20 +76,52 @@ public:
     const FoliageMeshRange& RangeLod1(FoliageArchetype archetype) const noexcept {
         return rangesLod1_[static_cast<std::size_t>(archetype)];
     }
+    const FoliageMeshRange& RangeLod2(FoliageArchetype archetype) const noexcept {
+        return rangesLod2_[static_cast<std::size_t>(archetype)];
+    }
+    static constexpr std::size_t kGrassRingSpeciesCount = 4;
+    static constexpr std::size_t kGrassRingBucketCount  = 5;  ///< 4 espèces LOD0 + 1 LOD1
+
+    const FoliageMeshRange& ConiferLod0() const noexcept { return coniferLod0_; }
+    const FoliageMeshRange& ConiferLod1() const noexcept { return coniferLod1_; }
+    const FoliageMeshRange& ConiferShadowProxy() const noexcept { return coniferShadowProxy_; }
+    const FoliageMeshRange& BroadShadowProxy() const noexcept { return broadShadowProxy_; }
+    const FoliageMeshRange& GrassRingBucket(std::size_t idx) const noexcept { return grassRingBuckets_[idx]; }
+    const FoliageMeshRange& GrassRingLod0() const noexcept { return grassRingBuckets_[0]; }
+    const FoliageMeshRange& GrassRingLod1() const noexcept { return grassRingBuckets_[4]; }
 
     const std::filesystem::path& AssetDir() const noexcept { return assetDir_; }
     bool                         HasCustomAtlas() const noexcept { return hasCustomAtlas_; }
+    bool                         HasImpostorAtlas() const noexcept { return hasImpostorAtlas_; }
+    bool                         HasOctahedralImpostor() const noexcept { return hasOctahedralImpostor_; }
+    int                          ImpostorGridSize() const noexcept { return impostorGridSize_; }
+    const std::array<glm::vec4, 4>&  ImpostorBounds() const noexcept { return impostorBounds_; }
+    const std::array<glm::vec2, 32>& ImpostorHulls() const noexcept { return impostorHulls_; }
     const std::string&           LastStatusMessage() const noexcept { return statusMessage_; }
 
 private:
     std::filesystem::path                                    assetDir_;
     std::array<FoliageMeshRange, kFoliageArchetypeCount>     ranges_{};
     std::array<FoliageMeshRange, kFoliageArchetypeCount>     rangesLod1_{};
+    std::array<FoliageMeshRange, kFoliageArchetypeCount>     rangesLod2_{};
+    FoliageMeshRange                                         coniferLod0_{};
+    FoliageMeshRange                                         coniferLod1_{};
+    FoliageMeshRange                                         coniferShadowProxy_{};
+    FoliageMeshRange                                         broadShadowProxy_{};
+    std::array<FoliageMeshRange, kGrassRingBucketCount>      grassRingBuckets_{};
     gpu::GpuBuffer                                           vbo_;
     gpu::GpuBuffer                                           ibo_;
     gpu::VertexArray                                         vao_;
     gpu::Texture2D                                           albedoAtlas_;
-    bool                                                     hasCustomAtlas_ = false;
+    gpu::Texture2D                                           impostorAtlas_;
+    gpu::Texture2D                                           impostorNormalAtlas_;
+    std::array<glm::vec4, 4>                                 impostorBounds_{};
+    std::array<glm::vec2, 32>                                impostorHulls_{};
+    int                                                      impostorGridSize_       = 8;
+    bool                                                     hasCustomAtlas_         = false;
+    bool                                                     hasImpostorAtlas_       = false;
+    bool                                                     hasImpostorNormalAtlas_ = false;
+    bool                                                     hasOctahedralImpostor_  = false;
     std::string                                              statusMessage_;
 };
 

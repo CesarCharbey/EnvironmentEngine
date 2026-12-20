@@ -35,8 +35,9 @@ layout(std430, binding = SSBO_FoliageIndirectCmds) buffer FoliageCmdsOut {
 };
 
 layout(std430, binding = SSBO_FoliageCounters) buffer FoliageCountersOut {
-    uint attemptCounters[4];  // remis a zero avant chaque chunk
-    uint totalCounters[4];    // statistiques cumulees de la session / blackboard
+    uint legacyAttempts[4];      // [0..3] conservé pour compatibilité
+    uint totalCounters[4];       // [4..7] statistiques cumulées de la session / blackboard
+    uint dispatchAttempts[128];  // [8..135] 32 dispatches max x 4 archétypes (zéro race GPU)
 };
 
 // -----------------------------------------------------------------------------
@@ -91,6 +92,7 @@ float BiomeDensity(int biome, int archetype) {
 }
 
 void TrySpawn(int archetype, ivec2 cellIdx, vec2 cellOriginLocal, float cellSize, uint salt, float probBase) {
+    if (uFoliage.partCap[archetype] == 0u) return;
     int   seed      = uFoliage.chunkInfo.z;
     // Coordonnées de cellule continues à travers les frontières de chunks (éviter toute couture)
     int   cellsPerAxis = max(1, int(round(CHUNK_SIZE_METERS / cellSize)));
@@ -111,8 +113,10 @@ void TrySpawn(int archetype, ivec2 cellIdx, vec2 cellOriginLocal, float cellSize
     float h = hn.r;
     vec3 N  = normalize(hn.gba);
 
-    vec4 bh       = texture(uBiomeHydro, uv);
-    float biomeF  = bh.r;
+    ivec2 bhSize   = textureSize(uBiomeHydro, 0);
+    ivec2 bhTexel  = clamp(ivec2(uv * vec2(bhSize)), ivec2(0), bhSize - 1);
+    float biomeF   = texelFetch(uBiomeHydro, bhTexel, 0).r;
+    vec4  bh       = texture(uBiomeHydro, uv);
     float riverSDF = bh.g;
     float marshSDF = bh.b;
     float wetness  = bh.a;
@@ -141,13 +145,15 @@ void TrySpawn(int archetype, ivec2 cellIdx, vec2 cellOriginLocal, float cellSize
         if (h < oceanLevel + 0.22) return;
     }
 
-    // 3. Rivières et berges
-    if (archetype == FOLIAGE_TREE || archetype == FOLIAGE_SHRUB) {
+    // 3. Rivières et berges (arbustes/fougères & rochers habillent les talus)
+    if (archetype == FOLIAGE_TREE) {
         if (riverSDF < bankMargin) return;
+    } else if (archetype == FOLIAGE_SHRUB) {
+        if (riverSDF < 1.0) return;
     } else if (archetype == FOLIAGE_GRASS) {
         if (riverSDF < max(0.35, bankMargin * 0.35)) return;
     } else {
-        if (riverSDF < -0.35) return;  // rochers autorisés juste sur les berges / gués
+        if (riverSDF < -0.40) return;  // rochers autorisés juste sur les berges / gués
     }
 
     // 4. Marais / bayou : chenaux en eau interdits, îlots émergés végétalisés
@@ -163,8 +169,27 @@ void TrySpawn(int archetype, ivec2 cellIdx, vec2 cellOriginLocal, float cellSize
         if (N.y < landSlope) return;
     }
 
-    // 6. Densité biome + modulation spatiale continue + treeline alpine
+    // 6. Densité biome lissée sur un voisinage ±12 m (écotone progressif de la végétation)
     float bDens = BiomeDensity(biome, archetype);
+    if (biome != BIOME_OCEAN && biome != BIOME_BEACH) {
+        const float tapUv = 12.0 / CHUNK_SIZE_METERS;
+        const vec2  offs[4] = vec2[4](
+            vec2( tapUv, 0.0), vec2(-tapUv, 0.0),
+            vec2(0.0,  tapUv), vec2(0.0, -tapUv)
+        );
+        float wSum = 0.36;
+        float dSum = bDens * 0.36;
+        for (int k = 0; k < 4; ++k) {
+            ivec2 nbTex = clamp(ivec2(clamp(uv + offs[k], vec2(0.002), vec2(0.998)) * vec2(bhSize)), ivec2(0), bhSize - 1);
+            float nbF   = texelFetch(uBiomeHydro, nbTex, 0).r;
+            if (nbF < -0.5) continue;
+            int nb = clamp(int(round(nbF)), 0, 7);
+            if (nb == BIOME_OCEAN || nb == BIOME_BEACH) continue;
+            dSum += BiomeDensity(nb, archetype) * 0.16;
+            wSum += 0.16;
+        }
+        bDens = dSum / wSum;
+    }
     if (bDens <= 0.0001 || globalDens <= 0.0001) return;
 
     vec2  worldXZ   = vec2(uFoliage.chunkInfo.xy) * CHUNK_SIZE_METERS + localXZ;
@@ -177,14 +202,18 @@ void TrySpawn(int archetype, ivec2 cellIdx, vec2 cellOriginLocal, float cellSize
     if (altFactor <= 0.005) return;
 
     float clusterMod = 1.0;
-    if (archetype == FOLIAGE_TREE)  clusterMod = mix(0.28, 1.38, smoothstep(0.22, 0.78, grove));
-    if (archetype == FOLIAGE_SHRUB) clusterMod = mix(0.38, 1.32, smoothstep(0.20, 0.80, grove));
+    if (archetype == FOLIAGE_TREE)  clusterMod = mix(0.24, 1.48, smoothstep(0.20, 0.76, grove)) * uFoliage.placement2.z;
+    if (archetype == FOLIAGE_SHRUB) clusterMod = mix(0.35, 1.38, smoothstep(0.18, 0.78, grove));
     if (archetype == FOLIAGE_GRASS) clusterMod = mix(0.35, 1.40, smoothstep(0.18, 0.82, grove)) * grassScale;
     if (archetype == FOLIAGE_ROCK)  clusterMod = mix(0.55, 1.45, clamp((1.0 - N.y) * 2.2, 0.0, 1.0));
 
-    // Effet ripisylve doux : un peu plus d'arbres/buissons juste au-delà de la berge
-    if (riverSDF > bankMargin && riverSDF < bankMargin + 14.0 && archetype != FOLIAGE_ROCK) {
-        clusterMod *= 1.18;
+    // Habillage naturel des berges (casse les talus nus)
+    if (archetype == FOLIAGE_ROCK && riverSDF >= -0.40 && riverSDF <= 5.5) {
+        clusterMod *= 3.2;
+    } else if (archetype == FOLIAGE_SHRUB && riverSDF >= 1.0 && riverSDF <= 12.0) {
+        clusterMod *= 2.0;
+    } else if (archetype == FOLIAGE_TREE && riverSDF >= 2.2 && riverSDF <= 16.0) {
+        clusterMod *= 1.5;
     }
 
     float prob = clamp(bDens * (globalDens / 6.0) * probBase * clusterMod * altFactor, 0.0, 0.94);
@@ -199,8 +228,9 @@ void TrySpawn(int archetype, ivec2 cellIdx, vec2 cellOriginLocal, float cellSize
 
     float scale = mix(minScale, maxScale, rScale);
     if (archetype == FOLIAGE_TREE) {
-        float mtnShrink = mix(1.0, 0.62, smoothstep(0.30, 0.56, altNorm));
-        if (biome == BIOME_JUNGLE) scale *= 1.18;
+        scale = mix(0.88, 1.48, rScale);
+        float mtnShrink = mix(1.0, 0.68, smoothstep(0.30, 0.56, altNorm));
+        if (biome == BIOME_JUNGLE) scale *= 1.12;
         else if (biome == BIOME_SWAMP) scale *= 0.94;
         scale *= mtnShrink;
     } else if (archetype == FOLIAGE_GRASS) {
@@ -210,17 +240,19 @@ void TrySpawn(int archetype, ivec2 cellIdx, vec2 cellOriginLocal, float cellSize
 
     float variant = 0.0;
     if (archetype == FOLIAGE_TREE) {
-        // 0 = conifere alpin/boreal, 1 = feuillu tempere, 2 = arbre jungle, 3 = cyprès/saule marais
-        if (biome == BIOME_HIGH_MOUNTAIN || altNorm > 0.30) {
+        // 0 = conifere alpin/spruce (16.5 m), 1 = feuillu chene/hetre (13.5 m), 2 = jungle, 3 = marais
+        if (biome == BIOME_HIGH_MOUNTAIN || altNorm > 0.24) {
             variant = 0.0;
         } else if (biome == BIOME_SWAMP) {
             variant = 3.0;
         } else if (biome == BIOME_JUNGLE) {
-            variant = (rRand < 0.72) ? 2.0 : 1.0;
+            variant = (rRand < 0.75) ? 2.0 : 1.0;
         } else if (biome == BIOME_FOREST) {
-            variant = (rRand < 0.42) ? 0.0 : 1.0;
+            float spMix = ValueNoise2D(worldXZ * 0.0045 + vec2(-19.3, 41.7), seed + 53);
+            variant = (spMix * 0.72 + rRand * 0.28 < 0.60) ? 0.0 : 1.0;
         } else {
-            variant = 1.0;
+            // Plains : 25% conifères, 75% feuillus en bosquets
+            variant = (rRand < 0.25) ? 0.0 : 1.0;
         }
     } else if (archetype == FOLIAGE_GRASS) {
         // 0 = herbe prairie/foret, 1 = touffe seche sable/desert/montagne, 2 = roseau/herbe humide
@@ -235,8 +267,9 @@ void TrySpawn(int archetype, ivec2 cellIdx, vec2 cellOriginLocal, float cellSize
         variant = floor(rRand * 3.0);
     }
 
-    // 8. Ajout atomique borné par partition
-    uint slot = atomicAdd(attemptCounters[archetype], 1u);
+    // 8. Ajout atomique borné par partition (slot de compteur indépendant par dispatch)
+    uint slotIdx = clamp(uint(uFoliage.chunkInfo.w), 0u, 31u) * 4u + uint(archetype);
+    uint slot    = atomicAdd(dispatchAttempts[slotIdx], 1u);
     if (slot < uFoliage.partCap[archetype]) {
         FoliageInstance inst;
         inst.positionScale = vec4(localXZ.x, h, localXZ.y, scale);
@@ -254,14 +287,14 @@ void main() {
     // 1. Herbe : grille 2 m (128 x 128)
     TrySpawn(FOLIAGE_GRASS, cell, vec2(cell) * 2.0, 2.0, 11u, 0.72);
 
-    // 2. Buissons : super-cellule 4 m (64 x 64)
+    // 2. Buissons / fougères de sous-bois : super-cellule 4 m (64 x 64)
     if ((cell.x & 1) == 0 && (cell.y & 1) == 0) {
-        TrySpawn(FOLIAGE_SHRUB, cell >> 1, vec2(cell) * 2.0, 4.0, 23u, 0.28);
+        TrySpawn(FOLIAGE_SHRUB, cell >> 1, vec2(cell) * 2.0, 4.0, 23u, 0.42);
     }
 
-    // 3. Arbres : super-cellule 8 m (32 x 32)
-    if ((cell.x & 3) == 0 && (cell.y & 3) == 0) {
-        TrySpawn(FOLIAGE_TREE, cell >> 2, vec2(cell) * 2.0, 8.0, 37u, 0.64);
+    // 3. Arbres : super-cellule 4 m (64 x 64) — forêts denses continues sans troncature atomique
+    if ((cell.x & 1) == 0 && (cell.y & 1) == 0) {
+        TrySpawn(FOLIAGE_TREE, cell >> 1, vec2(cell) * 2.0, 4.0, 37u, 0.30);
     }
 
     // 4. Rochers : super-cellule 8 m décalée de (2, 2) par rapport aux arbres

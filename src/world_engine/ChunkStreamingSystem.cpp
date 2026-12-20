@@ -67,6 +67,15 @@ public:
     }
 
     void Update(EngineContext& ctx) override {
+        // Drainer l'anneau de retraite différée (3 frames) : aucune texture encore lue par le GPU n'est réécrite.
+        retireSlot_ = (retireSlot_ + 1) % retiredPools_.size();
+        for (std::size_t lod = 0; lod < kLodCount; ++lod) {
+            auto& dst = pools_[lod];
+            auto& src = retiredPools_[retireSlot_][lod];
+            for (PooledChunk& pc : src) dst.push_back(std::move(pc));
+            src.clear();
+        }
+
         if (freezeStreaming_) {
             UpdateFocus(ctx);
             return;
@@ -90,7 +99,7 @@ public:
             auto it = activeResources_.find(entity);
             if (it != activeResources_.end()) {
                 const std::uint8_t lod = it->second.lod;
-                pools_[lod].push_back(std::move(it->second));
+                retiredPools_[retireSlot_][lod].push_back(std::move(it->second));
                 activeResources_.erase(it);
             }
             ctx.registry.remove<ChunkGpuResources>(entity);
@@ -116,9 +125,11 @@ public:
             if (state.state == ChunkState::Evicting) continue;
 
             activePerLod_[std::min<std::size_t>(coord.lod, kLodCount - 1)]++;
-            const float        dist    = glm::length(glm::vec2(coord.coord) + 0.5f - camChunkF);
-            const std::uint8_t desired = DesiredLod(dist, coord.lod);
-            if (desired != coord.lod) lodSwapCandidates_.push_back({entity, desired, dist});
+            if ((state.readyMask & ChunkReady::HeightNormal) != 0 && state.state == ChunkState::GpuReady) {
+                const float        dist    = glm::length(glm::vec2(coord.coord) + 0.5f - camChunkF);
+                const std::uint8_t desired = DesiredLod(dist, coord.lod);
+                if (desired != coord.lod) lodSwapCandidates_.push_back({entity, desired, dist});
+            }
         }
 
         // 2b. Transitions de LOD (les plus proches d'abord), limitées par frame
@@ -143,9 +154,11 @@ public:
             gpuRes.heightNormalTex = fresh.heightNormalTex.Id();
             gpuRes.biomeHydroTex   = fresh.biomeHydroTex.Id();
             ctx.registry.get<ChunkCoordComponent>(cand.entity).lod = cand.lod;
+            auto& st = ctx.registry.get<ChunkStateComponent>(cand.entity);
+            st.readyMask &= ~(ChunkReady::HeightNormal | ChunkReady::BiomeHydro);
 
             resIt->second = std::move(fresh);
-            pools_[old.lod].push_back(std::move(old));
+            retiredPools_[retireSlot_][old.lod].push_back(std::move(old));
             ++swapsThisFrame_;
             ++totalSwaps_;
             // activePerLod_ n'est qu'un indicateur : recalculé à la frame suivante
@@ -235,6 +248,9 @@ public:
 
         activeResources_.clear();
         for (auto& pool : pools_) pool.clear();
+        for (auto& ring : retiredPools_) {
+            for (auto& pool : ring) pool.clear();
+        }
         chunkMap_.clear();
     }
 
@@ -348,15 +364,15 @@ private:
 
     static constexpr int kMaxAllocPerFrame = 32;
 
-    int   viewRadiusChunks_     = 16;
-    int   unloadRadiusChunks_   = 18;
+    int   viewRadiusChunks_     = 14;
+    int   unloadRadiusChunks_   = 16;
     int   maxRequestsPerFrame_  = 14;
     int   maxEvictionsPerFrame_ = 18;
     bool  freezeStreaming_      = false;
 
     // LOD : seuils en chunks (distance caméra -> centre du chunk) : LOD 0 < [0] <= LOD 1 < [1] <= LOD 2
     bool  lodEnabled_           = true;
-    float lodDistances_[kLodCount - 1] = {8.0f, 14.0f};
+    float lodDistances_[kLodCount - 1] = {7.0f, 11.5f};
     float lodHysteresis_        = 1.0f;
     int   maxLodSwapsPerFrame_  = 4;
     int   maxFreeSlotsPerLod_   = 96;
@@ -366,7 +382,9 @@ private:
     int                        swapsThisFrame_ = 0;
     std::uint64_t              totalSwaps_     = 0;
 
-    std::array<std::vector<PooledChunk>, kLodCount> pools_;
+    std::array<std::vector<PooledChunk>, kLodCount>                  pools_;
+    std::array<std::array<std::vector<PooledChunk>, kLodCount>, 3>   retiredPools_;
+    std::size_t                                                      retireSlot_ = 0;
     std::vector<LodSwap> lodSwapCandidates_;
     std::unordered_map<entt::entity, PooledChunk> activeResources_;
     std::unordered_map<glm::ivec2, entt::entity, IVec2Hash> chunkMap_;

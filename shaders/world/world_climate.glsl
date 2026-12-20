@@ -71,8 +71,31 @@ ClimateData evalClimate(vec2 worldPos) {
         return c;
     }
 
-    float tempRaw = perlin(climatePos / (uMoistureScale * 1.3) + vec2(71.3, 29.8));
-    c.temp = clamp(tempRaw * 1.15 + 0.5, 0.0, 1.0);
+    // Domain warp organique multi-échelles dédié aux frontières climatiques / végétales
+    // (casse les isolignes rectilignes du Perlin 4.5 km).
+    vec2 vegWarp = vec2(
+        perlin(climatePos / 900.0 + vec2(12.4, 51.8)) * 0.68
+        + perlin(climatePos / 260.0 + vec2(43.1, 7.9)) * 0.32,
+        perlin(climatePos / 900.0 + vec2(67.2, 23.5)) * 0.68
+        + perlin(climatePos / 260.0 + vec2(19.8, 84.3)) * 0.32
+    ) * 620.0;
+    vec2 vegPos = climatePos + vegWarp;
+
+    // Bassin désertique super-macro : déserts rares mais très vastes (5-10+ km),
+    // entourés naturellement d'une ceinture de plaines sèches / steppe.
+    float desertScale = max(uMoistureScale * 4.2, 18500.0);
+    float desertRaw   = perlin(vegPos / desertScale + vec2(43.7, 19.3)) * 0.80
+                      + perlin(vegPos / (desertScale * 0.46) + vec2(88.1, 12.6)) * 0.20;
+    float desertZone  = clamp(desertRaw * 1.25 + 0.5, 0.0, 1.0);
+    float desertHeat  = smoothstep(0.52, 0.72, desertZone);
+
+    float vegMoistRaw = perlin(vegPos / uMoistureScale) * 0.70
+                      + perlin(vegPos / (uMoistureScale * 0.48) + vec2(31.4, 17.2)) * 0.30;
+    c.moisture = clamp(vegMoistRaw * 1.18 + 0.5 - 0.55 * desertHeat, 0.0, 1.0);
+
+    float tempRaw = perlin(vegPos / (uMoistureScale * 2.4) + vec2(71.3, 29.8)) * 0.78
+                  + perlin(vegPos / (uMoistureScale * 0.95) + vec2(15.2, 63.4)) * 0.22;
+    c.temp = clamp(tempRaw * 1.15 + 0.5 + 0.22 * desertHeat, 0.0, 1.0);
 
     float coastStyle = clamp(perlin(worldPos / (uContinentScale * 0.25) + vec2(4.2, 8.9)) * 1.4 + 0.5, 0.0, 1.0);
     c.beachAllow = smoothstep(0.35, 0.65, coastStyle);
@@ -99,10 +122,14 @@ ClimateData evalClimate(vec2 worldPos) {
     float noMtn     = 1.0 - smoothstep(0.0, 0.18, max(c.plateauMask, c.alpineMask));
     c.swamp         = nearCoast * aboveSea * flatCoast * lowRelief * noMtn * smoothstep(0.50, 0.76, c.moisture);
 
-    // Répartition climatique des biomes végétaux
-    float desertMask = smoothstep(0.42, 0.24, c.moisture) * smoothstep(0.42, 0.62, c.temp);
-    float jungleMask = smoothstep(0.62, 0.78, c.moisture) * smoothstep(0.52, 0.72, c.temp);
-    float forestMask = smoothstep(0.44, 0.62, c.moisture) * (1.0 - jungleMask);
+    // Répartition climatique des biomes végétaux (déserts rares/vastes + transitions larges)
+    float noSwamp    = 1.0 - smoothstep(0.05, 0.35, c.swamp);
+    float desertMask = smoothstep(0.60, 0.72, desertZone)
+                     * smoothstep(0.30, 0.50, c.temp)
+                     * smoothstep(0.60, 0.30, c.moisture)
+                     * noSwamp;
+    float jungleMask = smoothstep(0.58, 0.80, c.moisture) * smoothstep(0.48, 0.72, c.temp) * (1.0 - desertMask);
+    float forestMask = smoothstep(0.38, 0.66, c.moisture) * (1.0 - jungleMask) * (1.0 - desertMask);
 
     c.desert = desertMask;
     c.jungle = jungleMask;
@@ -118,26 +145,42 @@ ClimateData evalClimate(vec2 worldPos) {
     return c;
 }
 
-int pickDominantBiome(ClimateData c, float h, float slope) {
+int pickDominantBiome(ClimateData c, vec2 worldPos, float h, float slope, float riverSDF) {
     if (h < uOceanLevel) return B_OCEAN;
 
+    // Bruit d'écotone organique multi-échelles (longueur d'onde >= 18-22 m : aucun bruit haute fréquence)
+    float ecoNoise = perlin(worldPos / 180.0 + vec2(11.3, 47.2)) * 0.48
+                   + perlin(worldPos / 62.0  + vec2(73.9, 19.6)) * 0.34
+                   + perlin(worldPos / 22.0  + vec2(31.4, 83.1)) * 0.18;
+    float ecoAlt   = perlin(worldPos / 145.0 + vec2(91.7, 28.4)) * 0.55
+                   + perlin(worldPos / 48.0  + vec2(14.2, 66.8)) * 0.30
+                   + perlin(worldPos / 18.0  + vec2(52.1, 39.5)) * 0.15;
+
     // Tester les marais avant la plage lorsque swampLevel est proche du niveau de la mer
-    if (c.swamp > 0.42 && h < uSwampLevel + 2.5) return B_SWAMP;
+    if (c.swamp > 0.42 + ecoNoise * 0.12 && h < uSwampLevel + 2.5) return B_SWAMP;
 
     // Plage strictement côtière (jamais à l'intérieur du continent)
-    if (h < uOceanLevel + uBeachMaxHeight && c.continentalness < 0.42 && c.beachAllow > 0.45 && slope < 0.25) {
+    if (h < uOceanLevel + uBeachMaxHeight + ecoNoise * 3.0 && c.continentalness < 0.42 && c.beachAllow > 0.45 && slope < 0.25) {
         return B_BEACH;
     }
 
-    if (h > uHighMountainHeight || (h > uHighMountainHeight * 0.65 && slope > 0.22)) {
+    if (h > uHighMountainHeight + ecoNoise * 160.0 ||
+        (h > uHighMountainHeight * 0.65 + ecoAlt * 120.0 && slope > 0.22 + ecoNoise * 0.05)) {
         return B_HIGHMOUNTAIN;
     }
 
+    // Corridor ripisylve / oasis le long des rivières traversant des zones sèches
+    float oasis   = 1.0 - smoothstep(4.0, 38.0, riverSDF);
+    float wPlains = c.plains + 0.35 * oasis + ecoNoise * 0.42 * smoothstep(0.02, 0.24, c.plains);
+    float wDesert = c.desert * (1.0 - 0.65 * oasis) + ecoAlt * 0.44 * smoothstep(0.02, 0.24, c.desert);
+    float wForest = c.forest + 0.16 * oasis - ecoNoise * 0.44 * smoothstep(0.02, 0.24, c.forest);
+    float wJungle = c.jungle + ecoAlt * 0.40 * smoothstep(0.02, 0.24, c.jungle);
+
     int   bestId = B_PLAINS;
-    float bestW  = c.plains;
-    if (c.desert > bestW && h < uHighMountainHeight * 0.65) { bestW = c.desert; bestId = B_DESERT; }
-    if (c.forest > bestW) { bestW = c.forest; bestId = B_FOREST; }
-    if (c.jungle > bestW && h < uHighMountainHeight * 0.50) { bestW = c.jungle; bestId = B_JUNGLE; }
+    float bestW  = wPlains;
+    if (wDesert > bestW && h < uHighMountainHeight * 0.65 + ecoAlt * 90.0) { bestW = wDesert; bestId = B_DESERT; }
+    if (wForest > bestW) { bestW = wForest; bestId = B_FOREST; }
+    if (wJungle > bestW && h < uHighMountainHeight * 0.50 + ecoNoise * 80.0) { bestW = wJungle; bestId = B_JUNGLE; }
 
     return bestId;
 }
