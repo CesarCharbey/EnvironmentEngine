@@ -265,7 +265,7 @@ public:
         lodDistances_[1] = std::max(lodDistances_[1], lodDistances_[0] + 1.0f);
         ImGui::SliderFloat("Seuil LOD 2 (chunks)", &lodDistances_[1], lodDistances_[0] + 1.0f, 40.0f, "%.1f");
         ImGui::SliderFloat("Hysteresis (chunks)", &lodHysteresis_, 0.0f, 4.0f, "%.2f");
-        ImGui::SliderInt("Transitions LOD max / frame", &maxLodSwapsPerFrame_, 1, 32);
+        ImGui::SliderInt("Transitions LOD max / frame", &maxLodSwapsPerFrame_, 1, 16);
         ImGui::SliderInt("Slots libres max / LOD", &maxFreeSlotsPerLod_, 8, 512);
 
         double activeMb = 0.0, poolMb = 0.0;

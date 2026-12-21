@@ -58,13 +58,12 @@ ClimateData evalClimate(vec2 worldPos) {
     float innerCont = clamp(contRaw * 1.10 + 0.52, 0.34, 0.96);
     c.continentalness = mix(0.08, innerCont, plateLandMask);
 
-    float moistRaw = perlin(climatePos / uMoistureScale) * 0.70
-                   + perlin(climatePos / (uMoistureScale * 0.48) + vec2(31.4, 17.2)) * 0.30;
-    c.moisture = clamp(moistRaw * 1.18 + 0.5, 0.0, 1.0);
-
     // Océan profond : landMask, landFactor, inlandMask, swamp et carving valent exactement 0 ici.
     // On ne garde que continentalness + moisture (humidité de surface du fond) et on saute le reste.
     if (c.continentalness < OCEAN_EARLY_OUT) {
+        float moistRaw = perlin(climatePos / uMoistureScale) * 0.70
+                       + perlin(climatePos / (uMoistureScale * 0.48) + vec2(31.4, 17.2)) * 0.30;
+        c.moisture = clamp(moistRaw * 1.18 + 0.5, 0.0, 1.0);
         c.temp = 0.0; c.tectonic = 0.0; c.beachAllow = 0.0; c.swamp = 0.0;
         c.desert = 0.0; c.plains = 0.0; c.forest = 0.0; c.jungle = 0.0;
         c.plateauMask = 0.0; c.alpineMask = 0.0;

@@ -4,10 +4,14 @@
 #ifndef ENV_WORLD_HYDROLOGY_GLSL
 #define ENV_WORLD_HYDROLOGY_GLSL
 
-// Parcourt uniquement les segments de rivière et lobes de lacs retenus pour ce chunk (culling spatial CPU).
-vec3 getSignedRiverInfo(vec2 worldPos, float mtnFactor,
+#if defined(ENV_HYDRO_SHARED_EDGES) || defined(ENV_HORIZON_TILE_EDGES)
+shared MacroEdge sEdges[64];
+#endif
+
+// Parcourt uniquement les segments de rivière et lobes de lacs retenus pour ce chunk / tuile.
+vec3 getSignedRiverInfo(vec2 worldPos, float mtnFactor, int edgeOffset, int edgeCount,
                         out float outBestTunnel, out float outSmoothTunnel, out float outVaultH, out float outIsLake) {
-    if (uChunkEdgeCount <= 0) {
+    if (edgeCount <= 0) {
         outBestTunnel   = 0.0;
         outSmoothTunnel = 0.0;
         outVaultH       = 0.0;
@@ -32,12 +36,20 @@ vec3 getSignedRiverInfo(vec2 worldPos, float mtnFactor,
     float secTunnel  = 0.0;
     float bestVaultH = 0.0;
     float bestIsLake = 0.0;
-    float altNum     = 0.0;
-    float tunNum     = 0.0;
-    float altDen     = 0.0;
+    float altNum         = 0.0;
+    float tunNum         = 0.0;
+    float altDen         = 0.0;
+    bool  hasShoreNoise  = false;
+    float shoreNoiseBase = 0.0;
 
-    for (int i = 0; i < uChunkEdgeCount; ++i) {
-        MacroEdge e          = uMacroEdges[uChunkEdgeOffset + i];
+    for (int i = 0; i < edgeCount; ++i) {
+#if defined(ENV_HYDRO_SHARED_EDGES)
+        MacroEdge e          = (i < 64) ? sEdges[i] : uMacroEdges[edgeOffset + i];
+#elif defined(ENV_HORIZON_TILE_EDGES)
+        MacroEdge e          = (i < 64) ? sEdges[i] : uMacroEdges[uHorizonGrid[uint(edgeOffset + i)]];
+#else
+        MacroEdge e          = uMacroEdges[edgeOffset + i];
+#endif
         bool      isLakeEdge = (e.w1 < 0.0);
         vec2      pa         = (isLakeEdge ? worldPos : meanderPos) - e.p0;
         vec2      ba         = e.p1 - e.p0;
@@ -45,9 +57,12 @@ vec3 getSignedRiverInfo(vec2 worldPos, float mtnFactor,
         float     t          = (ba2 > 1e-4) ? clamp(dot(pa, ba) / ba2, 0.0, 1.0) : 0.0;
         float     w, d, alt, tun, vh;
         if (isLakeEdge) {
-            float shoreNoise = perlin(worldPos / 32.0 + vec2(9.3, 4.7)) * 0.22 * e.w0
-                             + perlin(worldPos / 14.0 + vec2(2.1, 13.4)) * 0.07 * e.w0;
-            w   = max(e.w0 + shoreNoise, 4.0);
+            if (!hasShoreNoise) {
+                shoreNoiseBase = perlin(worldPos / 32.0 + vec2(9.3, 4.7)) * 0.22
+                               + perlin(worldPos / 14.0 + vec2(2.1, 13.4)) * 0.07;
+                hasShoreNoise = true;
+            }
+            w   = max(e.w0 * (1.0 + shoreNoiseBase), 4.0);
             d   = length(pa - ba * t) - w;
             alt = e.h0;
             tun = 0.0;
@@ -130,8 +145,9 @@ float applySwampBasin(vec2 worldPos, float h, ClimateData c, float riverSDF) {
 
 // Option 1 + Option 2 (cavernes 3D) + Sources réalistes (lacs de cirque, mares, têtes progressives, résurgences)
 float applyDrainageValleyAndRiver(vec2 worldPos, float hMacro, float hDetail, ClimateData c,
+                                  int edgeOffset, int edgeCount,
                                   out float outRiverSDF, out float outHoleMask) {
-    if (uChunkEdgeCount <= 0) {
+    if (edgeCount <= 0) {
         outRiverSDF = RIVER_SDF_FAR;
         outHoleMask = 0.0;
         return hMacro + hDetail;
@@ -139,7 +155,7 @@ float applyDrainageValleyAndRiver(vec2 worldPos, float hMacro, float hDetail, Cl
 
     float mtnFactor  = max(c.alpineMask, c.plateauMask);
     float bestTunnel, smoothTunnel, bestVaultH, bestIsLake;
-    vec3  riverInfo  = getSignedRiverInfo(worldPos, mtnFactor, bestTunnel, smoothTunnel, bestVaultH, bestIsLake);
+    vec3  riverInfo  = getSignedRiverInfo(worldPos, mtnFactor, edgeOffset, edgeCount, bestTunnel, smoothTunnel, bestVaultH, bestIsLake);
     float rawSdf     = riverInfo.x;
     float riverAlt   = max(riverInfo.y, uOceanLevel - 2.5);
     float localWidth = riverInfo.z;

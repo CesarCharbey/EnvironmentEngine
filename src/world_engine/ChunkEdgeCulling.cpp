@@ -43,11 +43,14 @@ void ChunkEdgeCuller::Build(const std::vector<MacroEdge>& edges, const WorldGenP
 }
 
 void ChunkEdgeCuller::Query(glm::ivec2 chunk, std::vector<std::uint32_t>& outIndices) const {
-    outIndices.clear();
-    if (!edges_ || edges_->empty()) return;
-
     const glm::vec2 mn = glm::vec2(chunk) * kChunkSizeMeters;
     const glm::vec2 mx = mn + glm::vec2(kChunkSizeMeters);
+    QueryBox(mn, mx, outIndices);
+}
+
+void ChunkEdgeCuller::QueryBox(glm::vec2 mn, glm::vec2 mx, std::vector<std::uint32_t>& outIndices) const {
+    outIndices.clear();
+    if (!edges_ || edges_->empty()) return;
 
     if (++stampId_ == 0) {  // débordement du compteur : on repart de zéro
         std::fill(stamp_.begin(), stamp_.end(), 0u);

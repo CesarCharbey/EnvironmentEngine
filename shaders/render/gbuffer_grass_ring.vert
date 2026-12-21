@@ -43,26 +43,6 @@ out VS_OUT {
     flat vec3  macroMul;
 } vsOut;
 
-float GrHash21(vec2 p) {
-    p = fract(p * vec2(123.34, 456.21));
-    p += dot(p, p + 45.32);
-    return fract(p.x * p.y);
-}
-
-float GrValueNoise(vec2 p) {
-    vec2 i = floor(p);
-    vec2 f = fract(p);
-    vec2 u = f * f * (3.0 - 2.0 * f);
-    return mix(mix(GrHash21(i), GrHash21(i + vec2(1.0, 0.0)), u.x),
-               mix(GrHash21(i + vec2(0.0, 1.0)), GrHash21(i + vec2(1.0, 1.0)), u.x), u.y);
-}
-
-float FoliageLushFactor(vec2 absXZ) {
-    float n0 = GrValueNoise(absXZ * 0.00055 + vec2(13.7, -41.2));
-    float n1 = GrValueNoise(absXZ * 0.00145 + vec2(-29.1, 7.4));
-    return smoothstep(0.26, 0.66, n0 * 0.70 + n1 * 0.30);
-}
-
 vec3 EvaluateGrassWind(vec3 localPos, vec2 stableXZ, float scale, float instRand, float windWeight, float t) {
     if (windWeight <= 0.0001 || uWindStrength <= 0.0001) return vec3(0.0);
     float speed = envWindSpeed();
@@ -109,12 +89,15 @@ void main() {
     }
 
     FoliageInstance inst = instances[gl_BaseInstance + gl_InstanceID];
-    vec3  basePos  = inst.positionScale.xyz;
-    float maxD     = inst.params.y;
-    int   packedBV = int(inst.params.z + 0.5);
-    int   biome    = packedBV / 4;
-    int   variant  = packedBV & 3;
-    float instRand = inst.params.w;
+    vec3  basePos    = inst.positionScale.xyz;
+    float maxD       = inst.params.y;
+    uint  packedZ    = floatBitsToUint(inst.params.z);
+    int   packedBV   = int(packedZ & 0x1Fu);
+    int   biome      = packedBV / 4;
+    int   variant    = packedBV & 3;
+    float lush       = float((packedZ >> 5u) & 0x7FFu) * (1.0 / 2047.0);
+    float macroBlend = float((packedZ >> 16u) & 0x7FFu) * (1.0 / 2047.0);
+    float instRand   = inst.params.w;
 
     bool  isLod1   = (uint(gl_BaseInstance) >= uBucketBase[4]);
     float distCam  = length(basePos - envCameraPosition());
@@ -144,17 +127,18 @@ void main() {
     local = vec3(cy * local.x - sy * local.z, local.y, sy * local.x + cy * local.z);
     n     = normalize(vec3(cy * n.x - sy * n.z, n.y, sy * n.x + cy * n.z));
 
-    vec2  stableXZ   = mod(basePos.xz + vec2(uEnv.originChunk.xy & 63) * CHUNK_SIZE_METERS, 4096.0);
-    float windWeight = aColorWind.a;
+    vec2  absXZ        = basePos.xz + vec2(uEnv.originChunk.xy) * CHUNK_SIZE_METERS;
+    float windWeight   = aColorWind.a;
+    float windDistFade = 1.0 - smoothstep(38.0, 58.0, distCam);
 
     vec3 dispCurr = vec3(0.0);
     vec3 dispPrev = vec3(0.0);
-    if (distCam < 85.0) {
+    if (windDistFade > 0.001) {
         float tCurr = envTime();
-        dispCurr    = EvaluateGrassWind(local, stableXZ, scale * distFade, instRand, windWeight, tCurr);
-        if (distCam < 40.0) {
+        dispCurr    = EvaluateGrassWind(local, absXZ, scale * distFade, instRand, windWeight * windDistFade, tCurr);
+        if (distCam < 44.0) {
             float tPrev = tCurr - clamp(envDeltaTime(), 0.0, 0.1);
-            dispPrev    = EvaluateGrassWind(local, stableXZ, scale * distFade, instRand, windWeight, tPrev);
+            dispPrev    = EvaluateGrassWind(local, absXZ, scale * distFade, instRand, windWeight * windDistFade, tPrev);
         } else {
             dispPrev = dispCurr;
         }
@@ -178,13 +162,9 @@ void main() {
     vsOut.variant    = variant;
     vsOut.biome      = biome;
     vsOut.variation  = instRand;
-    vec2  absXZ      = basePos.xz + vec2(uEnv.originChunk.xy & 63) * CHUNK_SIZE_METERS;
-    float lush       = FoliageLushFactor(absXZ);
-    float macroBig   = GrValueNoise(absXZ * 0.0045 + vec2(5.1, -11.7));
-    float macroMid   = GrValueNoise(absXZ * 0.015  + vec2(-17.3, 23.9));
-    vec3  macroTint  = mix(vec3(0.84, 0.88, 0.86), vec3(1.14, 1.10, 0.96), macroBig * 0.62 + macroMid * 0.38);
-    vsOut.lush       = lush;
-    vsOut.macroMul   = mix(vec3(1.0), macroTint, 0.85);
+    vec3 macroTint = mix(vec3(0.84, 0.88, 0.86), vec3(1.14, 1.10, 0.96), macroBlend);
+    vsOut.lush     = lush;
+    vsOut.macroMul = mix(vec3(1.0), macroTint, 0.85);
     vsOut.clipCurr   = uEnv.viewProj * vec4(posCurr, 1.0);
     vsOut.clipPrev   = uEnv.prevViewProj * vec4(posPrev, 1.0);
     gl_Position      = vsOut.clipCurr;

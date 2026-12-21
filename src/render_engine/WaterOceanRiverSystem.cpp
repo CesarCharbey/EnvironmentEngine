@@ -57,10 +57,10 @@ namespace {
 
 constexpr int           kCascades     = 3;
 constexpr int           kRiverVerts   = 129;  ///< sommets par côté de la grille d'un chunk (2 m)
-constexpr int           kRiverSlots   = 400;  ///< chunks porteurs d'eau simultanés (couvre ~2.6 km)
+constexpr int           kRiverSlots   = 480;  ///< chunks porteurs d'eau simultanés (couvre ~3.6 km hors océan)
 constexpr int           kRiverCmdVec4s = kRiverSlots * 4;  ///< 2 commandes indirectes / slot (LOD0 + LOD1, 64 o / slot)
 constexpr GLsizeiptr    kRiverSlotBytes = static_cast<GLsizeiptr>(kRiverVerts) * kRiverVerts * 16;
-constexpr int           kRiverJobsPerFrame = 12;
+constexpr int           kRiverJobsPerFrame = 24;
 constexpr float         kPi = 3.14159265358979f;
 
 /// Miroir std140 de WaterParamsBlock (shaders/render/ocean_common.glsl), UBO_WaterParams.
@@ -371,7 +371,10 @@ public:
             for (const RiverDraw& d : riverDraws_) {
                 const auto it = riverChunks_.find(d.entity);
                 if (it == riverChunks_.end() || !it->second.baked) continue;
-                const int lod = d.dist >= 350.0f ? 1 : 0;
+                int lod = (d.dist >= 350.0f) ? 1 : 0;
+                if (it->second.lastLod == 0 && d.dist < 370.0f) lod = 0;
+                else if (it->second.lastLod == 1 && d.dist > 330.0f) lod = 1;
+                it->second.lastLod = lod;
                 if (lod != boundLod) {
                     (lod == 0 ? riverGrid_ : riverGridFar_).vao.Bind();
                     boundLod = lod;
@@ -463,7 +466,7 @@ public:
         ImGui::SliderFloat("Force des normales", &normalStrength_, 0.0f, 2.0f);
         ImGui::SliderFloat("Douceur des berges", &bankSoftness_, 0.1f, 10.0f, "%.1f m");
         ImGui::SliderFloat("Turbidite du marais", &murkiness_, 0.0f, 1.0f);
-        ImGui::SliderFloat("Distance des rivieres", &riverDistance_, 256.0f, 3600.0f, "%.0f m");
+        ImGui::SliderFloat("Distance des rivieres", &riverDistance_, 256.0f, 4096.0f, "%.0f m");
         if (ImGui::SmallButton("Recalculer les surfaces")) {
             for (auto& [e, rc] : riverChunks_) rc.baked = false;
         }
@@ -478,6 +481,7 @@ public:
 private:
     struct RiverChunk {
         int           slot          = -1;
+        int           lastLod       = -1;
         bool          baked         = false;
         std::uint32_t generation    = 0;
         std::uint64_t lastSeenFrame = 0;
@@ -602,7 +606,9 @@ private:
             float        dist;
             glm::vec3    offset;
         };
-        const bool skipMock = SharedLighting().hideMockWhenWorldReady && HasReadyWorldChunks(ctx.registry);
+        const float oceanLevel = ctx.environment.waterTime.x;
+        const float swampLevel = ctx.environment.waterTime.y;
+        const bool  skipMock   = SharedLighting().hideMockWhenWorldReady && HasReadyWorldChunks(ctx.registry);
         std::vector<Candidate> wanted;
         auto view = ctx.registry.view<const ChunkCoordComponent, const ChunkStateComponent, const ChunkGpuResources>();
         for (const entt::entity e : view) {
@@ -612,6 +618,10 @@ private:
                                (state.readyMask & ChunkReady::BiomeHydro) && res.heightNormalTex != 0 &&
                                res.biomeHydroTex != 0;
             if (!ready) continue;
+            if ((res.heightRange.x != 0.0f || res.heightRange.y != 0.0f) &&
+                res.heightRange.y < oceanLevel - 0.5f) {
+                continue;
+            }
             const glm::vec3 offset = ChunkOriginRelative(coord.coord, ctx.renderOriginChunk);
             const glm::vec2 center = glm::vec2(offset.x, offset.z) + 0.5f * kChunkSizeMeters;
             const float     dist   = std::max(0.0f, glm::length(center - glm::vec2(cam.x, cam.z)) - 0.7071f * kChunkSizeMeters);
@@ -627,8 +637,6 @@ private:
                 if (AabbInFrustum(planes, mn, mx)) caveWaterDraws_.push_back({e, offset, dist});
             }
         }
-        const float oceanLevel = ctx.environment.waterTime.x;
-        const float swampLevel = ctx.environment.waterTime.y;
         if (std::abs(oceanLevel - lastBakedOceanLevel_) > 1e-3f ||
             std::abs(swampLevel - lastBakedSwampLevel_) > 1e-3f) {
             for (auto& [e, rc] : riverChunks_) rc.baked = false;
@@ -701,18 +709,24 @@ private:
         p.Use();
         const GLuint groups  = static_cast<GLuint>((kRiverVerts + 7) / 8);
         const auto   tmpBase = static_cast<std::uint32_t>(kRiverCmdVec4s + kRiverSlots * kRiverVerts * kRiverVerts);
+        const DrawElementsIndirectCommand cmdNear{
+            static_cast<std::uint32_t>(riverGrid_.indexCount), 0u, 0u, 0u, 0u};
+        const DrawElementsIndirectCommand cmdFar{
+            static_cast<std::uint32_t>(riverGridFar_.indexCount), 0u, 0u, 0u, 0u};
+        for (const entt::entity e : riverJobs_) {
+            auto it = riverChunks_.find(e);
+            if (it == riverChunks_.end() || !ctx.registry.valid(e)) continue;
+            const RiverChunk& rc = it->second;
+            riverPool_.Upload(&cmdNear, sizeof(cmdNear), static_cast<GLintptr>(rc.slot) * 64);
+            riverPool_.Upload(&cmdFar, sizeof(cmdFar), static_cast<GLintptr>(rc.slot) * 64 + 32);
+        }
+        glMemoryBarrier(GL_BUFFER_UPDATE_BARRIER_BIT);
+
+        bool bakedAny = false;
         for (const entt::entity e : riverJobs_) {
             auto it = riverChunks_.find(e);
             if (it == riverChunks_.end() || !ctx.registry.valid(e)) continue;
             RiverChunk& rc = it->second;
-            // Commandes indirectes (LOD0 128² + LOD1 64²) : instanceCount = 0 tant que le compute shader n'a pas détecté d'eau.
-            const DrawElementsIndirectCommand cmdNear{
-                static_cast<std::uint32_t>(riverGrid_.indexCount), 0u, 0u, 0u, 0u};
-            const DrawElementsIndirectCommand cmdFar{
-                static_cast<std::uint32_t>(riverGridFar_.indexCount), 0u, 0u, 0u, 0u};
-            riverPool_.Upload(&cmdNear, sizeof(cmdNear), static_cast<GLintptr>(rc.slot) * 64);
-            riverPool_.Upload(&cmdFar, sizeof(cmdFar), static_cast<GLintptr>(rc.slot) * 64 + 32);
-            glMemoryBarrier(GL_BUFFER_UPDATE_BARRIER_BIT);
             // Lecture seule des textures du chunk (slots Dev 1 existants).
             glBindTextureUnit(env::bind::tex::HeightNormal, rc.heightTex);
             glBindTextureUnit(env::bind::tex::BiomeHydro, rc.biomeTex);
@@ -725,8 +739,11 @@ private:
             p.Set("uDstBase", static_cast<std::uint32_t>(kRiverCmdVec4s + rc.slot * kRiverVerts * kRiverVerts));
             p.Set("uCmdVec4Idx", static_cast<std::uint32_t>(rc.slot * 4));
             glDispatchCompute(groups, groups, 1);
-            glMemoryBarrier(GL_COMMAND_BARRIER_BIT | GL_SHADER_STORAGE_BARRIER_BIT);
             rc.baked = true;
+            bakedAny = true;
+        }
+        if (bakedAny) {
+            glMemoryBarrier(GL_COMMAND_BARRIER_BIT | GL_SHADER_STORAGE_BARRIER_BIT);
         }
         riverJobs_.clear();
     }
@@ -789,7 +806,7 @@ private:
     float normalStrength_     = 0.8f;
     float bankSoftness_       = 1.5f;
     float murkiness_          = 0.7f;
-    float riverDistance_      = 2600.0f;
+    float riverDistance_      = 3600.0f;
     // Eau claire (ordre de grandeur de l'eau de mer du large) : le rouge est absorbé en quelques mètres,
     // la diffusion favorise le bleu -> bleu profond au large, transparence turquoise sur les hauts-fonds.
     float absorption_[3]      = {0.45f, 0.06f, 0.02f};

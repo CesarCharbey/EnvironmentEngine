@@ -26,6 +26,9 @@ public:
     /// Indices (croissants) des segments pouvant influencer `chunk` (halo de 1 texel inclus).
     void Query(glm::ivec2 chunk, std::vector<std::uint32_t>& outIndices) const;
 
+    /// Indices (croissants) des segments pouvant influencer la boîte monde [mn, mx].
+    void QueryBox(glm::vec2 mn, glm::vec2 mx, std::vector<std::uint32_t>& outIndices) const;
+
     /// Hash FNV-1a des segments sélectionnés (0 si la liste est vide) : stable d'une reconstruction à l'autre.
     std::uint64_t HashSelection(const std::vector<std::uint32_t>& indices) const;
 

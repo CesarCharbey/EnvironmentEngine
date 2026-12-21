@@ -147,7 +147,7 @@ void main() {
     local = vec3(cy * local.x - sy * local.z, local.y, sy * local.x + cy * local.z);
     n     = normalize(vec3(cy * n.x - sy * n.z, n.y, sy * n.x + cy * n.z));
 
-    vec2 stableXZ = mod(basePos.xz + vec2(uEnv.originChunk.xy) * CHUNK_SIZE_METERS, 4096.0);
+    vec2 stableXZ = basePos.xz + vec2(uEnv.originChunk.xy) * CHUNK_SIZE_METERS;
     vec3 disp     = EvaluateWind(local, stableXZ, n, archetype, scale, instRand,
                                  aColorWind.a, aFoliageMeta.x, envTime());
 

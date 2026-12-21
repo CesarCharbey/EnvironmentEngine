@@ -111,9 +111,20 @@ float ridgedMultifractal(vec2 p, int octs, float ridgeGain, float baseWavelength
     gradAcc          = vec2(0.0);
 
     for (int i = 0; i < octs; ++i) {
-        // Anti-aliasing : évite le bruit plus fin que la grille du chunk sans gommer les crêtes
+        // Anti-aliasing : évite le bruit plus fin que la grille sans déplacer la moyenne d'altitude
         float aaFade = (i == 0) ? 1.0 : smoothstep(texelSize * 1.6, texelSize * 3.5, wavelength);
-        if (aaFade <= 0.001) break;
+        if (i < 3) {
+            if (aaFade <= 0.001) break;
+        } else if (aaFade <= 0.001) {
+            float ridgeMixPre  = 1.0 - smoothstep(2.0, 4.2, float(i));
+            float slopeDampPre = 1.0 / (1.0 + 0.08 * dot(gradAcc, gradAcc));
+            float effWeightPre = mix(1.0, weight, ridgeMixPre);
+            sum        += (0.5 * effWeightPre * slopeDampPre) * amp;
+            norm       += amp;
+            amp        *= (ridgeGain * 0.72);
+            wavelength /= uLacunarity;
+            continue;
+        }
 
         vec3  pg = perlinGrad(p);
         float v  = pg.x;
@@ -142,8 +153,14 @@ float ridgedMultifractal(vec2 p, int octs, float ridgeGain, float baseWavelength
 
         weight = clamp(ridgeVal * 1.50, 0.25, 1.0);
 
-        sum        += signal * aaFade * amp;
-        norm       += amp * aaFade;
+        if (i < 3) {
+            sum  += signal * aaFade * amp;
+            norm += amp * aaFade;
+        } else {
+            float expectedSig = 0.5 * effWeight * slopeDamp;
+            sum  += mix(expectedSig, signal, aaFade) * amp;
+            norm += amp;
+        }
         p           = (rotStep * p) * uLacunarity;
         rotAcc      = rotStep * rotAcc;
         amp        *= (i < 3) ? ridgeGain : (ridgeGain * 0.72);

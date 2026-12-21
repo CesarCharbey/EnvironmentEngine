@@ -7,6 +7,7 @@
 #include "world/world_noise.glsl"
 #include "world/world_climate.glsl"
 #include "world/world_relief.glsl"
+#define ENV_HYDRO_SHARED_EDGES
 #include "world/world_hydrology.glsl"
 
 layout(local_size_x = 16, local_size_y = 16, local_size_z = 1) in;
@@ -35,12 +36,19 @@ float evalFinalHeight(vec2 worldPos, out ClimateData outC, out float outRiverSDF
                   + evalPlateauRelief(warpedPos, outC.plateauMask)
                   + evalAlpineRelief(warpedPos, outC.alpineMask);
 
-    float h = applyDrainageValleyAndRiver(worldPos, hMacro, hDetail, outC, outRiverSDF, outHoleMask);
+    float h = applyDrainageValleyAndRiver(worldPos, hMacro, hDetail, outC,
+                                          uChunkEdgeOffset, uChunkEdgeCount, outRiverSDF, outHoleMask);
     h = applySwampBasin(worldPos, h, outC, outRiverSDF);
     return h;
 }
 
 void main() {
+    int cachedEdges = min(uChunkEdgeCount, 64);
+    if (int(gl_LocalInvocationIndex) < cachedEdges) {
+        sEdges[gl_LocalInvocationIndex] = uMacroEdges[uChunkEdgeOffset + int(gl_LocalInvocationIndex)];
+    }
+    if (cachedEdges > 0) barrier();
+
     ivec2 texelCoord = ivec2(gl_GlobalInvocationID.xy);
     uint  lx         = gl_LocalInvocationID.x;
     uint  ly         = gl_LocalInvocationID.y;
@@ -52,12 +60,21 @@ void main() {
     float       h = evalFinalHeight(worldPos, c, riverSDF, holeMask);
     sH[ly + 1][lx + 1] = h;
 
-    ClimateData dC;
-    float       dR, dHole;
-    if (lx == 0u)  sH[ly + 1][0]  = evalFinalHeight(texelToWorld(texelCoord + ivec2(-1,  0)), dC, dR, dHole);
-    if (lx == 15u) sH[ly + 1][17] = evalFinalHeight(texelToWorld(texelCoord + ivec2( 1,  0)), dC, dR, dHole);
-    if (ly == 0u)  sH[0][lx + 1]  = evalFinalHeight(texelToWorld(texelCoord + ivec2( 0, -1)), dC, dR, dHole);
-    if (ly == 15u) sH[17][lx + 1] = evalFinalHeight(texelToWorld(texelCoord + ivec2( 0,  1)), dC, dR, dHole);
+    uint tid = gl_LocalInvocationIndex;
+    if (tid < 64u) {
+        ivec2       wgBase = ivec2(gl_WorkGroupID.xy) * 16;
+        uint        side   = tid >> 4u;
+        int         k      = int(tid & 15u);
+        ivec2       hOff;
+        ivec2       sPos;
+        if (side == 0u)      { hOff = ivec2(-1, k);  sPos = ivec2(0, k + 1); }
+        else if (side == 1u) { hOff = ivec2(16, k);  sPos = ivec2(17, k + 1); }
+        else if (side == 2u) { hOff = ivec2(k, -1);  sPos = ivec2(k + 1, 0); }
+        else                 { hOff = ivec2(k, 16);  sPos = ivec2(k + 1, 17); }
+        ClimateData dC;
+        float       dR, dHole;
+        sH[sPos.y][sPos.x] = evalFinalHeight(texelToWorld(wgBase + hOff), dC, dR, dHole);
+    }
     barrier();
 
     if (texelCoord.x >= uChunkResolution || texelCoord.y >= uChunkResolution) return;

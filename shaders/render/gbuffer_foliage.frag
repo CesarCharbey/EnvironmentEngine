@@ -193,7 +193,7 @@ void main() {
         }
     }
 
-    vec2  originShift = vec2(uEnv.originChunk.xy & 63) * CHUNK_SIZE_METERS;
+    vec2  originShift = vec2(uEnv.originChunk.xy) * CHUNK_SIZE_METERS;
     float lush        = FoliageLushFactor(fsIn.worldXZ + originShift);
 
     bool customAsset = (uArchetypeFromAsset[clamp(fsIn.archetype, 0, 3)] != 0u);

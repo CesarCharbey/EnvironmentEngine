@@ -23,6 +23,7 @@ EnvEngine
 EnvEngine.exe
 *.o
 *.obj
+!assets/foliage/*.obj
 *.a
 *.lib
 *.so

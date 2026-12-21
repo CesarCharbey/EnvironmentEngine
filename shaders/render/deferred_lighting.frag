@@ -248,7 +248,8 @@ void main() {
                 sunShadow = TerrainMacroShadow(P + shSunN * 1.5, sunDir, uTerrainShadowTexel * 0.45);
                 if (sunShadow > 0.001 && uCsmAvailable && dot(sunDir, uCsmLightDir) > 0.99 && dist < uLight.csmSplits.z) {
                     int   impCasc = -1;
-                    float csmImp  = CascadedShadow(P + sunDir * 7.0, sunDir, sunDir, dist, shadowNoise, impCasc);
+                    float impOff  = mix(1.5, 7.0, smoothstep(135.0, 195.0, dist));
+                    float csmImp  = CascadedShadow(P + sunDir * impOff, sunDir, sunDir, dist, shadowNoise, impCasc);
                     float csmFade = 1.0 - smoothstep(uLight.csmSplits.z * 0.78, uLight.csmSplits.z, dist);
                     sunShadow     = min(sunShadow, mix(1.0, csmImp, csmFade));
                 }
@@ -282,6 +283,13 @@ void main() {
         if (moonRelevant) {
             if (isImpostor) {
                 moonShadow = TerrainMacroShadow(P + shMoonN * 1.5, moonDir, uTerrainShadowTexel * 0.45);
+                if (moonShadow > 0.001 && uCsmAvailable && dot(moonDir, uCsmLightDir) > 0.99 && dist < uLight.csmSplits.z) {
+                    int   impCasc = -1;
+                    float impOff  = mix(1.5, 7.0, smoothstep(135.0, 195.0, dist));
+                    float csmImp  = CascadedShadow(P + moonDir * impOff, moonDir, moonDir, dist, shadowNoise, impCasc);
+                    float csmFade = 1.0 - smoothstep(uLight.csmSplits.z * 0.78, uLight.csmSplits.z, dist);
+                    moonShadow    = min(moonShadow, mix(1.0, csmImp, csmFade));
+                }
                 if (moonShadow > 0.001 && !(uTerrainShadowAvailable && uTerrainShadows)) {
                     moonShadow = min(moonShadow, VoxelShadow(P, shMoonN, moonDir, shadowNoise));
                 }

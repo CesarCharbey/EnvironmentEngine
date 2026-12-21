@@ -61,6 +61,34 @@ vec2 HemiOctEncode(vec3 d) {
     return vec2(p.x + p.z, p.x - p.z) * 0.5 + 0.5;
 }
 
+vec2 EvaluateTreePrimaryWindXZ(vec2 stableXZ, float heightRef, float windWeight, float instRand, float t) {
+    if (windWeight <= 0.0001 || uWindStrength <= 0.0001) return vec2(0.0);
+    float speed = envWindSpeed();
+    if (speed <= 0.001) return vec2(0.0);
+
+    vec2  windRaw  = envWindDirection();
+    float dirLen   = length(windRaw);
+    vec2  windDir  = (dirLen > 1e-4) ? (windRaw / dirLen) : vec2(1.0, 0.0);
+    vec2  windPerp = vec2(-windDir.y, windDir.x);
+
+    float gustFreq  = max(uEnv.windGust.x, 0.05);
+    float gustAmp   = clamp(uEnv.windGust.y, 0.0, 2.0);
+    float effWind   = speed * uWindStrength;
+
+    float wavePhase = dot(stableXZ, windDir) * 0.042 - t * (1.15 + speed * 0.28)
+                    + sin(dot(stableXZ, windPerp) * 0.031) * 1.4;
+    float waveMacro = 0.68 + 0.32 * sin(wavePhase);
+    float gustPulse = 1.0 + gustAmp * (0.5 + 0.5 * sin(wavePhase * 0.47 + t * 6.2831853 * gustFreq * 0.35));
+
+    const float primaryAmp = 0.016;
+    const float oscFreq    = 1.05;
+    float instPhase = instRand * 6.2831853 + dot(stableXZ, vec2(0.07, 0.11));
+    float trunkOsc  = 0.72 + 0.38 * sin(t * (oscFreq + speed * 0.12) + instPhase);
+    float latOsc    = 0.22 * sin(t * (oscFreq * 1.43) + instPhase * 1.7 + 1.1);
+    float bendMag   = effWind * primaryAmp * heightRef * windWeight * waveMacro * gustPulse * trunkOsc;
+    return windDir * bendMag + windPerp * (effWind * primaryAmp * 0.45 * heightRef * windWeight * latOsc);
+}
+
 void EvaluateWind(vec3 localPos, vec2 stableXZ, vec3 localNormal, int archetype, float scale,
                   float instRand, float windWeight, float leafMask, float t,
                   out vec3 outDisp, out vec3 outNormalTilt) {
@@ -170,11 +198,11 @@ void main() {
         float tcLen     = length(toCamWS);
         toCamWS         = (tcLen > 1e-4) ? (toCamWS / tcLen) : vec3(0.0, 0.0, 1.0);
 
-        // Repère billboard aligné sur camera_basis() de scripts/bake_tree_impostors.py
-        vec3 billFwd   = normalize(vec3(toCamWS.x, max(toCamWS.y, 0.0), toCamWS.z));
-        vec3 upRef     = (abs(billFwd.y) > 0.995) ? vec3(0.0, 0.0, -1.0) : vec3(0.0, 1.0, 0.0);
-        vec3 billRight = normalize(cross(upRef, billFwd));
-        vec3 billUp    = cross(billFwd, billRight);
+        // Repère billboard aligné sur camera_basis() de scripts/bake_tree_impostors.py (continu au zénith)
+        vec3  billFwd   = normalize(vec3(toCamWS.x, max(toCamWS.y, 0.0), toCamWS.z));
+        float hLen      = length(billFwd.xz);
+        vec3  billRight = (hLen > 1e-4) ? vec3(billFwd.z / hLen, 0.0, -billFwd.x / hLen) : vec3(1.0, 0.0, 0.0);
+        vec3  billUp    = cross(billFwd, billRight);
 
         // Direction caméra en espace local de l'arbre (-yaw) -> coordonnée hémi-octaédrique + 3 cellules barycentriques
         float cy = cos(inst.params.x);
@@ -203,27 +231,16 @@ void main() {
         vec3 posCurr = treeCenter + billRight * (localXY.x * scale) + billUp * (localXY.y * scale);
         vec3 posPrev = posCurr;
 
-        float impWindFade = 1.0 - smoothstep(130.0, 360.0, distCam);
-        float windSpeed   = envWindSpeed();
-        if (impWindFade > 0.001 && windSpeed > 0.001 && uWindStrength > 0.0001) {
-            vec2  windRaw = envWindDirection();
-            float wLen    = length(windRaw);
-            vec2  windDir = (wLen > 1e-4) ? (windRaw / wLen) : vec2(1.0, 0.0);
-            vec2  windPerp = vec2(-windDir.y, windDir.x);
-            vec2  stableXZ = mod(basePos.xz + vec2(uEnv.originChunk.xy) * CHUNK_SIZE_METERS, 4096.0);
-            float phase    = dot(stableXZ, windDir) * 0.042 + instRand * 6.2831853 + dot(stableXZ, vec2(0.07, 0.11));
-            float swayAmp  = windSpeed * uWindStrength * 0.022 * (b.y * 2.0 * scale) * (hullUv.y * hullUv.y) * impWindFade;
-            float tCurr    = envTime();
-            float wCurr    = sin(tCurr * (1.05 + windSpeed * 0.12) + phase) * 0.65
-                           + sin(tCurr * (1.45 + windSpeed * 0.10) + phase * 1.3 + 0.7) * 0.35;
-            vec2  dCurr    = windDir * (swayAmp * wCurr) + windPerp * (swayAmp * 0.35 * sin(tCurr * 1.5 + phase * 1.7));
-            posCurr.xz    += dCurr;
-            if (distCam < 240.0) {
+        float impWindFade = 1.0 - smoothstep(130.0, 320.0, distCam);
+        if (impWindFade > 0.001) {
+            vec2  stableXZ  = basePos.xz + vec2(uEnv.originChunk.xy) * CHUNK_SIZE_METERS;
+            float heightRef = max(uArchetypeHeights[2] * scale, 0.4);
+            float hWeight   = pow(clamp(hullUv.y, 0.0, 1.0), 1.5) * impWindFade;
+            float tCurr     = envTime();
+            posCurr.xz     += EvaluateTreePrimaryWindXZ(stableXZ, heightRef, hWeight, instRand, tCurr);
+            if (distCam < 175.0) {
                 float tPrev = tCurr - clamp(envDeltaTime(), 0.0, 0.1);
-                float wPrev = sin(tPrev * (1.05 + windSpeed * 0.12) + phase) * 0.65
-                            + sin(tPrev * (1.45 + windSpeed * 0.10) + phase * 1.3 + 0.7) * 0.35;
-                vec2  dPrev = windDir * (swayAmp * wPrev) + windPerp * (swayAmp * 0.35 * sin(tPrev * 1.5 + phase * 1.7));
-                posPrev.xz += dPrev;
+                posPrev.xz += EvaluateTreePrimaryWindXZ(stableXZ, heightRef, hWeight, instRand, tPrev);
             } else {
                 posPrev = posCurr;
             }
@@ -285,20 +302,23 @@ void main() {
     local = vec3(cy * local.x - sy * local.z, local.y, sy * local.x + cy * local.z);
     n     = normalize(vec3(cy * n.x - sy * n.z, n.y, sy * n.x + cy * n.z));
 
-    vec2  stableXZ   = mod(basePos.xz + vec2(uEnv.originChunk.xy) * CHUNK_SIZE_METERS, 4096.0);
-    float windWeight = aColorWind.a;
-    float leafMask   = aFoliageMeta.x;
+    vec2  stableXZ     = basePos.xz + vec2(uEnv.originChunk.xy) * CHUNK_SIZE_METERS;
+    float windWeight   = aColorWind.a;
+    float leafMask     = aFoliageMeta.x;
+    float windDistFade = 1.0 - smoothstep(200.0, 240.0, distCam);
 
     vec3 dispCurr = vec3(0.0), tiltCurr = vec3(0.0), dispPrev = vec3(0.0), tiltPrev = vec3(0.0);
-    if (distCam < 240.0) {
-        float tCurr = envTime();
-        EvaluateWind(local, stableXZ, n, archetype, scale, instRand, windWeight, leafMask, tCurr, dispCurr, tiltCurr);
-        if (distCam < 110.0) {
-            float tPrev = tCurr - clamp(envDeltaTime(), 0.0, 0.1);
-            EvaluateWind(local, stableXZ, n, archetype, scale, instRand, windWeight, leafMask, tPrev, dispPrev, tiltPrev);
-        } else {
-            dispPrev = dispCurr;
-        }
+    if (distCam < 110.0) {
+        float detailFade = 1.0 - smoothstep(85.0, 110.0, distCam);
+        float tCurr      = envTime();
+        float tPrev      = tCurr - clamp(envDeltaTime(), 0.0, 0.1);
+        EvaluateWind(local, stableXZ, n, archetype, scale, instRand, windWeight, leafMask * detailFade, tCurr, dispCurr, tiltCurr);
+        EvaluateWind(local, stableXZ, n, archetype, scale, instRand, windWeight, leafMask * detailFade, tPrev, dispPrev, tiltPrev);
+    } else if (archetype == FOLIAGE_TREE && windDistFade > 0.001) {
+        float heightRef = max(uArchetypeHeights[2] * scale, 0.4);
+        vec2  dXZ       = EvaluateTreePrimaryWindXZ(stableXZ, heightRef, windWeight * windDistFade, instRand, envTime());
+        dispCurr        = vec3(dXZ.x, 0.0, dXZ.y);
+        dispPrev        = dispCurr;
     }
 
     vec3 posCurr = basePos + local + dispCurr;

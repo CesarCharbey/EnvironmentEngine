@@ -1,0 +1,41 @@
+#version 460 core
+// =============================================================================
+//  shaders/world/foliage_resnap_y.comp                                  [DEV 1]
+//  Re-projection verticale (Y) des instances de végétation existantes après un
+//  simple changement de LOD texture du chunk (évite tout re-scatter / popping
+//  d'arbres à 1.8 km et 2.9 km).
+// =============================================================================
+#include "common/global_ubo.glsl"
+
+layout(local_size_x = 64, local_size_y = 1, local_size_z = 1) in;
+
+layout(binding = TEX_HeightNormal) uniform sampler2D uHeightNormal;
+
+layout(std430, binding = SSBO_FoliageInstances) buffer FoliageResnapInstances {
+    FoliageInstance instances[];
+};
+
+layout(std430, binding = SSBO_FoliageIndirectCmds) readonly buffer FoliageResnapCmds {
+    DrawElementsIndirectCommand commands[];
+};
+
+uniform int uFirstArch;
+
+void main() {
+    uint arch = uint(uFirstArch) + gl_WorkGroupID.y;
+    uint idx  = gl_GlobalInvocationID.x;
+    if (arch >= 4u) return;
+
+    DrawElementsIndirectCommand cmd = commands[arch];
+    if (idx >= cmd.instanceCount) return;
+
+    uint  slot        = cmd.baseInstance + idx;
+    vec2  uv          = instances[slot].positionScale.xz / CHUNK_SIZE_METERS;
+    vec2  texSize     = vec2(textureSize(uHeightNormal, 0));
+    vec2  halfTexel   = 0.5 / max(texSize, vec2(1.0));
+    vec2  uvClamped   = clamp(uv, halfTexel, 1.0 - halfTexel);
+    vec4  hn          = textureLod(uHeightNormal, uvClamped, 0.0);
+    vec2  deltaMeters = (uv - uvClamped) * CHUNK_SIZE_METERS;
+    vec2  grad        = clamp(-vec2(hn.g, hn.a) / max(hn.b, 0.12), vec2(-6.0), vec2(6.0)) * smoothstep(0.02, 0.12, hn.b);
+    instances[slot].positionScale.y = hn.r + dot(grad, deltaMeters);
+}

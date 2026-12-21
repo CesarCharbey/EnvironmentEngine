@@ -114,9 +114,12 @@ float evalIsolatedHills(vec2 warpedPos, ClimateData c) {
     ridge         = pow(clamp(ridge, 0.0, 1.0), ridgeExp);
 
     vec2  hillGrad = spotPg.yz + ridgePg.yz * (-sign(ridgeV) * 0.75);
-    float ribMask;
-    float erosion  = analyticalErosion(warpedPos, hillGrad, uMountainScale * 0.17, 3, ribMask);
     float flankW   = clamp(length(hillGrad) * 0.85, 0.0, 1.0) * smoothstep(0.05, 0.55, hillMask);
+    float erosion  = 0.0;
+    if (flankW * uErosionStrength > 0.001) {
+        float ribMask;
+        erosion = analyticalErosion(warpedPos, hillGrad, uMountainScale * 0.17, 3, ribMask);
+    }
     float crinkles = fbmScaled(warpedPos / (uMountainScale * 0.14) + vec2(19.3, 6.1), 4, uMountainScale * 0.14) * 38.0
                    + fbmScaled(warpedPos / 26.0 + vec2(8.1, 21.4), 2, 26.0) * 10.0 * uMicroReliefStrength;
 
@@ -175,19 +178,28 @@ float evalPlateauRelief(vec2 warpedPos, float mask) {
     float flatMask  = 1.0 - clamp(cliffMask + talusMask * 0.5, 0.0, 1.0);
 
     // Érosion hydraulique directionnelle orientée selon le gradient des escarpements
-    vec2  escGrad = macroPg.yz * 1.35 + edgePg.yz * 0.45;
-    float ribMask;
-    float gullies      = analyticalErosion(warpedPos, escGrad, uMountainScale * 0.14, 3, ribMask);
-    float erosionCarve = gullies * (uHeightAmplitude * 0.032) * cliffMask * uErosionStrength;
+    vec2  escGrad      = macroPg.yz * 1.35 + edgePg.yz * 0.45;
+    float erosionCarve = 0.0;
+    if (cliffMask * uErosionStrength > 0.001) {
+        float ribMask;
+        float gullies = analyticalErosion(warpedPos, escGrad, uMountainScale * 0.14, 3, ribMask);
+        erosionCarve  = gullies * (uHeightAmplitude * 0.032) * cliffMask * uErosionStrength;
+    }
 
-    float talusNoise = softUnit(fbmScaled(warpedPos / (uMountainScale * 0.07), 3, uMountainScale * 0.07) * 2.7);
-    float talusH     = talusNoise * (uHeightAmplitude * 0.020) * talusMask * (0.5 + 0.5 * uErosionStrength);
+    float talusH = 0.0;
+    if (talusMask > 0.001) {
+        float talusNoise = softUnit(fbmScaled(warpedPos / (uMountainScale * 0.07), 3, uMountainScale * 0.07) * 2.7);
+        talusH           = talusNoise * (uHeightAmplitude * 0.020) * talusMask * (0.5 + 0.5 * uErosionStrength);
+    }
 
     // Relief propre sur les sommets des plateaux : vallons + petites buttes + rugosité fine
     float meadowFade  = smoothstep(0.0, 0.15, profile);
     float meadowMacro = fbmScaled(warpedPos / (uMountainScale * 0.36), 4, uMountainScale * 0.36) * (uHeightAmplitude * 0.028) * meadowFade;
-    float buttes      = pow(softUnit(fbmScaled(warpedPos / (uMountainScale * 0.22) + vec2(27.1, 8.4), 3, uMountainScale * 0.22) * 2.8), 2.0)
-                      * (uHeightAmplitude * 0.024) * flatMask;
+    float buttes      = 0.0;
+    if (flatMask > 0.001) {
+        buttes = pow(softUnit(fbmScaled(warpedPos / (uMountainScale * 0.22) + vec2(27.1, 8.4), 3, uMountainScale * 0.22) * 2.8), 2.0)
+               * (uHeightAmplitude * 0.024) * flatMask;
+    }
     float meadowMicro = fbmScaled(warpedPos / 36.0 + vec2(31.2, 4.8), 3, 36.0) * (uHeightAmplitude * 0.008) * uMicroReliefStrength * meadowFade;
 
     float platAmp  = min(uHeightAmplitude * 0.30, 780.0);
@@ -231,7 +243,7 @@ float evalAlpineRelief(vec2 warpedPos, float mask) {
 
     vec2  gradAcc;
     float ridgeGain  = min(uGain * 0.96, 0.50);
-    int   effOctaves = max(min(max(uOctaves, 6), 9 - uLodLevel), 3);
+    int   effOctaves = max(min(max(uOctaves, 6), 9), 3);
     float ridges     = ridgedMultifractal(ridgeFreq, effOctaves, ridgeGain, uMountainScale * 1.05, gradAcc);
     float domeBase   = softUnit(fbmScaled(warpedPos / (uMountainScale * 0.78) + vec2(63.4, 18.2), 4, uMountainScale * 0.78) * 2.5);
     float tier3      = mix(domeBase * 0.48, ridges, 0.88) * (safeAmp * 0.66) * tier3Blend;
@@ -241,18 +253,27 @@ float evalAlpineRelief(vec2 warpedPos, float mask) {
     float slopeVecLen = length(worldGrad);
     float flankMask   = clamp(smoothstep(0.14, 0.68, slopeVecLen) * tier3Blend + tierSlopeMask * tier2Blend * 0.65, 0.0, 1.0);
 
-    float ribMask;
-    float gullies    = analyticalErosion(warpedPos, worldGrad, uMountainScale * 0.20, 3, ribMask);
-    float gullyCarve = gullies * (safeAmp * 0.068) * flankMask * uErosionStrength;
+    float gullyCarve = 0.0;
+    if (flankMask * uErosionStrength > 0.001) {
+        float ribMask;
+        float gullies = analyticalErosion(warpedPos, worldGrad, uMountainScale * 0.20, 3, ribMask);
+        gullyCarve    = gullies * (safeAmp * 0.068) * flankMask * uErosionStrength;
+    }
 
     // Cônes d'éboulis / dépôts thermiques en pied de versants alpins
-    float talusZone  = smoothstep(0.06, 0.26, tier3Blend) * (1.0 - smoothstep(0.32, 0.62, tier3Blend)) * flankMask;
-    float talusNoise = softUnit(fbmScaled(warpedPos / 44.0 + vec2(13.7, 29.3), 3, 44.0) * 2.5);
-    float talusDep   = talusNoise * (safeAmp * 0.024) * talusZone * uErosionStrength;
+    float talusZone = smoothstep(0.06, 0.26, tier3Blend) * (1.0 - smoothstep(0.32, 0.62, tier3Blend)) * flankMask;
+    float talusDep  = 0.0;
+    if (talusZone * uErosionStrength > 0.001) {
+        float talusNoise = softUnit(fbmScaled(warpedPos / 44.0 + vec2(13.7, 29.3), 3, 44.0) * 2.5);
+        talusDep         = talusNoise * (safeAmp * 0.024) * talusZone * uErosionStrength;
+    }
 
     // Aspérités rocheuses 3D de haute fréquence (band-limitées par LOD)
-    float cragDetail = fbmScaled(warpedPos / 34.0 + vec2(7.3, 19.8), 3, 34.0)
-                     * (safeAmp * 0.015) * flankMask * uMicroReliefStrength;
+    float cragDetail = 0.0;
+    if (flankMask * uMicroReliefStrength > 0.001) {
+        cragDetail = fbmScaled(warpedPos / 34.0 + vec2(7.3, 19.8), 3, 34.0)
+                   * (safeAmp * 0.015) * flankMask * uMicroReliefStrength;
+    }
 
     float alpineH = tier2Detail + tier3 + gullyCarve + talusDep + cragDetail;
 

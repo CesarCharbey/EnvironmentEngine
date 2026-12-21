@@ -108,10 +108,15 @@ void TrySpawn(int archetype, ivec2 cellIdx, vec2 cellOriginLocal, float cellSize
     vec2 localXZ = cellOriginLocal + mix(vec2(margin), vec2(cellSize - margin), jitter);
     localXZ = clamp(localXZ, vec2(0.45), vec2(CHUNK_SIZE_METERS - 0.45));
 
-    vec2 uv = localXZ / CHUNK_SIZE_METERS;
-    vec4 hn = texture(uHeightNormal, uv);
-    float h = hn.r;
-    vec3 N  = normalize(hn.gba);
+    vec2  uv          = localXZ / CHUNK_SIZE_METERS;
+    vec2  texSize     = vec2(textureSize(uHeightNormal, 0));
+    vec2  halfTexel   = 0.5 / max(texSize, vec2(1.0));
+    vec2  uvClamped   = clamp(uv, halfTexel, 1.0 - halfTexel);
+    vec4  hn          = textureLod(uHeightNormal, uvClamped, 0.0);
+    vec2  deltaMeters = (uv - uvClamped) * CHUNK_SIZE_METERS;
+    vec2  grad        = clamp(-vec2(hn.g, hn.a) / max(hn.b, 0.12), vec2(-6.0), vec2(6.0)) * smoothstep(0.02, 0.12, hn.b);
+    float h           = hn.r + dot(grad, deltaMeters);
+    vec3  N           = normalize(hn.gba);
 
     ivec2 bhSize   = textureSize(uBiomeHydro, 0);
     ivec2 bhTexel  = clamp(ivec2(uv * vec2(bhSize)), ivec2(0), bhSize - 1);

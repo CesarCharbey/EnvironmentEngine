@@ -1302,6 +1302,29 @@ bool LoadWavefrontObjFoliage(const std::filesystem::path& objPath, FoliageArchet
         int n = -1;
     };
 
+    struct ObjVertKey {
+        int           p     = -1;
+        int           t     = -1;
+        int           n     = -1;
+        std::uint32_t matId = 0u;
+        bool operator==(const ObjVertKey& o) const {
+            return p == o.p && t == o.t && n == o.n && matId == o.matId;
+        }
+    };
+    struct ObjVertKeyHash {
+        std::size_t operator()(const ObjVertKey& k) const {
+            std::size_t h = static_cast<std::size_t>(static_cast<std::uint32_t>(k.p)) * 0x9e3779b1u;
+            h ^= static_cast<std::size_t>(static_cast<std::uint32_t>(k.t)) * 0x85ebca77u;
+            h ^= static_cast<std::size_t>(static_cast<std::uint32_t>(k.n)) * 0xc2b2ae3du;
+            h ^= static_cast<std::size_t>(k.matId) * 0x27d4eb2fu;
+            h ^= h >> 16;
+            return h;
+        }
+    };
+    std::unordered_map<ObjVertKey, std::uint32_t, ObjVertKeyHash> vertCache;
+    std::unordered_map<std::string, std::uint32_t>                matIds;
+    std::uint32_t                                                 activeMatId = 0u;
+
     float       minY      = std::numeric_limits<float>::max();
     float       maxY      = std::numeric_limits<float>::lowest();
     float       maxHorizR = 0.5f;
@@ -1338,6 +1361,8 @@ bool LoadWavefrontObjFoliage(const std::filesystem::path& objPath, FoliageArchet
             }
         } else if (tag == "usemtl") {
             iss >> activeMaterial;
+            auto [it, inserted] = matIds.try_emplace(activeMaterial, static_cast<std::uint32_t>(matIds.size() + 1u));
+            activeMatId         = it->second;
         } else if (tag == "f") {
             std::vector<Corner> poly;
             std::string         tok;
@@ -1373,8 +1398,16 @@ bool LoadWavefrontObjFoliage(const std::filesystem::path& objPath, FoliageArchet
                 glm::vec3 faceN = glm::cross(b - a, c - a);
                 faceN = glm::dot(faceN, faceN) > 1e-10f ? glm::normalize(faceN) : glm::vec3(0.0f, 1.0f, 0.0f);
 
-                const std::uint32_t vBase = static_cast<std::uint32_t>(mesh.vertices.size());
+                std::uint32_t triIdx[3] = {0u, 0u, 0u};
                 for (int ci = 0; ci < 3; ++ci) {
+                    if (tri[ci].n >= 0) {
+                        const ObjVertKey key{tri[ci].p, tri[ci].t, tri[ci].n, activeMatId};
+                        if (auto it = vertCache.find(key); it != vertCache.end()) {
+                            triIdx[ci] = it->second;
+                            continue;
+                        }
+                    }
+
                     const glm::vec3 pos   = positions[static_cast<std::size_t>(tri[ci].p)];
                     const float     h01   = std::clamp((pos.y - minY) / safeSpanY, 0.0f, 1.0f);
                     const bool      isLeaf = (archetype == FoliageArchetype::Rock)
@@ -1406,9 +1439,14 @@ bool LoadWavefrontObjFoliage(const std::filesystem::path& objPath, FoliageArchet
                     v.uv          = (tri[ci].t >= 0) ? uvs[static_cast<std::size_t>(tri[ci].t)] : glm::vec2(0.5f, h01);
                     v.colorWind   = {matInfo.diffuseLinear, windW};
                     v.foliageMeta = {isLeaf ? 1.0f : 0.0f, ao};
+                    const auto idx = static_cast<std::uint32_t>(mesh.vertices.size());
                     mesh.vertices.push_back(v);
+                    if (tri[ci].n >= 0) {
+                        vertCache.emplace(ObjVertKey{tri[ci].p, tri[ci].t, tri[ci].n, activeMatId}, idx);
+                    }
+                    triIdx[ci] = idx;
                 }
-                PushTriangle(mesh, vBase + 0u, vBase + 1u, vBase + 2u);
+                PushTriangle(mesh, triIdx[0], triIdx[1], triIdx[2]);
             }
         }
     }
@@ -1580,12 +1618,19 @@ bool FoliageMeshLibrary::Reload() {
     vao_.SetVertexBuffer(0, vbo_, 0, static_cast<GLsizei>(sizeof(FoliageMeshVertex)));
     vao_.SetElementBuffer(ibo_);
 
-    // Texture atlas optionnelle (assets/foliage/foliage_atlas.tga) ou repli blanc 1x1
+    // Texture atlas optionnelle (assets/foliage/foliage_atlas.tga) uniquement si au moins un .obj est chargé
+    bool anyFromAsset = false;
+    for (const auto& r : ranges_) {
+        if (r.fromAsset) {
+            anyFromAsset = true;
+            break;
+        }
+    }
     int                        tw = 1, th = 1;
     std::vector<std::uint8_t>  rgba{255, 255, 255, 255};
     hasCustomAtlas_ = false;
     const auto atlasPath = assetDir_ / "foliage_atlas.tga";
-    if (!assetDir_.empty() && std::filesystem::exists(atlasPath) &&
+    if (anyFromAsset && !assetDir_.empty() && std::filesystem::exists(atlasPath) &&
         LoadUncompressedTga(atlasPath, tw, th, rgba)) {
         hasCustomAtlas_ = true;
     }

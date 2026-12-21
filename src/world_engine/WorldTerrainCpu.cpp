@@ -614,21 +614,64 @@ float EvalTerrainHeightCpu(glm::vec2 worldPos, const WorldGenParams& p, ClimateS
 }
 
 glm::vec2 EstimateChunkHeightRange(glm::ivec2 chunkCoord, const WorldGenParams& p) {
-    float           minH   = std::numeric_limits<float>::max();
-    float           maxH   = std::numeric_limits<float>::lowest();
-    const glm::vec2 origin = glm::vec2(chunkCoord) * kChunkSizeMeters;
-    constexpr int   kGrid  = 5;
+    float           minMacro    = std::numeric_limits<float>::max();
+    float           maxMacro    = std::numeric_limits<float>::lowest();
+    bool            anyLand     = false;
+    float           maxAlpine   = 0.0f;
+    float           maxPlateau  = 0.0f;
+    float           maxHillMask = 0.0f;
+    const glm::vec2 origin      = glm::vec2(chunkCoord) * kChunkSizeMeters;
+    constexpr int   kGrid       = 3;
     for (int y = 0; y < kGrid; ++y) {
         for (int x = 0; x < kGrid; ++x) {
             const glm::vec2 pos = origin + glm::vec2(x, y) * (kChunkSizeMeters / float(kGrid - 1));
-            const float     h   = EvalTerrainHeightCpu(pos, p);
-            minH = std::min(minH, h);
-            maxH = std::max(maxH, h);
+            ClimateSample   c{};
+            const float     h   = EvalMacroBaseHeightCpu(pos, p, &c);
+            minMacro = std::min(minMacro, h);
+            maxMacro = std::max(maxMacro, h);
+
+            if (c.continentalness >= kOceanEarlyOut) {
+                anyLand    = true;
+                maxAlpine  = std::max(maxAlpine, c.alpineMask);
+                maxPlateau = std::max(maxPlateau, c.plateauMask);
+
+                if (c.continentalness > 0.34f && std::max(c.plateauMask, c.alpineMask) < 0.95f) {
+                    const float inlandFactor = glm::smoothstep(0.36f, 0.50f, c.continentalness)
+                                             * (1.0f - std::max(c.plateauMask, c.alpineMask))
+                                             * (1.0f - glm::smoothstep(0.02f, 0.35f, c.swamp));
+                    const float effInland = std::max(inlandFactor, (c.continentalness > 0.34f && c.swamp < 0.35f) ? 0.15f : 0.0f);
+                    if (effInland > 0.001f) {
+                        const glm::vec2 warpedPos = WarpCoordsCpu(pos, p);
+                        const float     spot      = PerlinCpu(warpedPos / (p.mountainScale * 1.05f) + glm::vec2(83.2f, 14.6f), p.seed);
+                        const float     hm        = glm::smoothstep(0.10f, 0.72f, spot);
+                        maxHillMask               = std::max(maxHillMask, hm * effInland);
+                    }
+                }
+            }
         }
     }
-    const float detailMargin = p.heightAmplitude * 0.12f + 40.0f;
-    const float minBound     = std::min(minH - detailMargin - p.riverDepth - 120.0f, p.oceanLevel - 10.0f);
-    return {minBound, maxH + detailMargin};
+
+    if (!anyLand) {
+        return {minMacro - 20.0f, std::min(maxMacro + 12.0f, p.oceanLevel - 1.0f)};
+    }
+
+    const float safeAmp     = std::min(p.heightAmplitude, p.mountainScale * 0.88f);
+    const float platAmp     = std::min(p.heightAmplitude * 0.30f, 780.0f);
+    float       detailUpper = 65.0f;
+    if (maxAlpine > 0.001f) {
+        detailUpper += safeAmp * (0.88f * glm::smoothstep(0.0f, 1.0f, std::min(maxAlpine + 0.12f, 1.0f)) + 0.14f);
+    }
+    if (maxPlateau > 0.001f) {
+        detailUpper += platAmp * 0.90f * glm::smoothstep(0.0f, 0.90f, std::min(maxPlateau + 0.12f, 1.0f))
+                     + p.heightAmplitude * 0.09f;
+    }
+    if (maxHillMask > 0.001f) {
+        detailUpper += 650.0f * maxHillMask;
+    }
+
+    const float slopeMargin = p.heightAmplitude * 0.08f + 40.0f;
+    const float minBound    = std::min(minMacro - p.heightAmplitude * 0.12f - p.riverDepth - 140.0f, p.oceanLevel - 10.0f);
+    return {minBound, maxMacro + detailUpper + slopeMargin};
 }
 
 }  // namespace env::world

@@ -711,8 +711,26 @@ CaveMeshData ExtractChunkCaveMesh(glm::ivec2 chunkCoord, const HydrologySnapshot
                                 static_cast<float>(chunkCoord.y) * kChunkSizeMeters);
     const glm::vec2 chunkMax = chunkOrigin + glm::vec2(kChunkSizeMeters + s);
 
-    std::vector<const MacroEdge*>   localEdges;
-    std::vector<const CaveSegment*> localCaves;
+    struct CoarseSample {
+        float hUncarved = 0.0f;
+        float hCarved   = 0.0f;
+        float mtnFactor = 0.0f;
+        bool  valid     = false;
+    };
+    struct CaveExtractScratch {
+        std::vector<const MacroEdge*>   localEdges;
+        std::vector<const CaveSegment*> localCaves;
+        std::vector<CoarseSample>       coarseGrid;
+        std::vector<CaveColumn>         cols;
+        std::vector<float>              sdfGrid;
+        std::vector<int>                colIyLo;
+        std::vector<int>                colIyHi;
+        std::vector<int>                cellVert;
+    };
+    thread_local CaveExtractScratch scratch;
+
+    auto& localEdges = scratch.localEdges;
+    auto& localCaves = scratch.localCaves;
     FilterLocalPrimitives(chunkOrigin, chunkMax, hydro, localEdges, localCaves);
     if (localCaves.empty()) return mesh;
 
@@ -721,13 +739,8 @@ CaveMeshData ExtractChunkCaveMesh(glm::ivec2 chunkCoord, const HydrologySnapshot
     const int sz = nz + 2;
     const int gx = nx / 2 + 2;
     const int gz = nz / 2 + 2;
-    struct CoarseSample {
-        float hUncarved = 0.0f;
-        float hCarved   = 0.0f;
-        float mtnFactor = 0.0f;
-        bool  valid     = false;
-    };
-    std::vector<CoarseSample> coarseGrid(static_cast<std::size_t>(gx) * gz);
+    auto& coarseGrid = scratch.coarseGrid;
+    coarseGrid.assign(static_cast<std::size_t>(gx) * gz, CoarseSample{});
     auto getCoarse = [&](int cx2, int cz2) -> const CoarseSample& {
         CoarseSample& cs = coarseGrid[static_cast<std::size_t>(cz2) * gx + cx2];
         if (!cs.valid) {
@@ -739,7 +752,8 @@ CaveMeshData ExtractChunkCaveMesh(glm::ivec2 chunkCoord, const HydrologySnapshot
         return cs;
     };
 
-    std::vector<CaveColumn> cols(static_cast<std::size_t>(sx) * sz);
+    auto& cols = scratch.cols;
+    cols.assign(static_cast<std::size_t>(sx) * sz, CaveColumn{});
     float                   minY      = 1e9f;
     float                   maxY      = -1e9f;
     bool                    anyActive = false;
@@ -788,14 +802,17 @@ CaveMeshData ExtractChunkCaveMesh(glm::ivec2 chunkCoord, const HydrologySnapshot
     const int   czCount = nz + 1;
 
     // Échantillonnage SDF par briques 16x16x16 (100 = AIR à l'extérieur du manchon 4.6 m)
-    std::vector<float> sdfGrid(static_cast<std::size_t>(sx) * sy * sz, 100.0f);
-    auto               sampleIdx = [sx, sy](int ix, int iy, int iz) noexcept -> std::size_t {
+    auto& sdfGrid = scratch.sdfGrid;
+    sdfGrid.assign(static_cast<std::size_t>(sx) * sy * sz, 100.0f);
+    auto sampleIdx = [sx, sy](int ix, int iy, int iz) noexcept -> std::size_t {
         return (static_cast<std::size_t>(iz) * sy + iy) * sx + ix;
     };
 
     // Precalcul des bornes verticales [iyLo, iyHi) par colonne active (0 allocation par brique)
-    std::vector<int> colIyLo(static_cast<std::size_t>(sx) * sz, 0);
-    std::vector<int> colIyHi(static_cast<std::size_t>(sx) * sz, 0);
+    auto& colIyLo = scratch.colIyLo;
+    auto& colIyHi = scratch.colIyHi;
+    colIyLo.assign(static_cast<std::size_t>(sx) * sz, 0);
+    colIyHi.assign(static_cast<std::size_t>(sx) * sz, 0);
     const int        seed = hydro.params.seed;
     for (int iz = 0; iz < sz; ++iz) {
         const float wz = chunkOrigin.y + static_cast<float>(iz) * s;
@@ -827,7 +844,8 @@ CaveMeshData ExtractChunkCaveMesh(glm::ivec2 chunkCoord, const HydrologySnapshot
     };
 
     const std::size_t totalCells = static_cast<std::size_t>(cxCount) * cyCount * czCount;
-    std::vector<int>  cellVert(totalCells, -1);
+    auto&             cellVert   = scratch.cellVert;
+    cellVert.assign(totalCells, -1);
     auto              cellIdx = [cxCount, cyCount](int cx, int cy, int cz) noexcept -> std::size_t {
         return (static_cast<std::size_t>(cz) * cyCount + cy) * cxCount + cx;
     };

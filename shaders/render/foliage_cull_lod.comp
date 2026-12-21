@@ -43,38 +43,33 @@ uniform vec2  uHizSize;
 uniform int   uHizMaxMip;
 
 bool IsOccludedByTerrainHiz(vec3 basePos, float radiusXZ, float heightY) {
-    vec3 bMin = basePos + vec3(-radiusXZ, -1.0, -radiusXZ);
-    vec3 bMax = basePos + vec3( radiusXZ, heightY, radiusXZ);
-    vec2 uvMin = vec2(1.0);
-    vec2 uvMax = vec2(0.0);
-    float maxReverseZ = 0.0;
+    float halfH  = heightY * 0.5;
+    vec3  center = basePos + vec3(0.0, halfH, 0.0);
+    vec3  viewC  = (uEnv.view * vec4(center, 1.0)).xyz;
+    vec3  upVS   = uEnv.view[1].xyz;
+    float z      = -viewC.z;
+    float zExt   = radiusXZ + abs(upVS.z) * halfH;
+    float zNear  = z - zExt;
+    if (zNear <= uEnv.cameraParams.x * 1.1) return false;
 
-    for (int i = 0; i < 8; ++i) {
-        vec3 corner = vec3(
-            ((i & 1) != 0) ? bMax.x : bMin.x,
-            ((i & 2) != 0) ? bMax.y : bMin.y,
-            ((i & 4) != 0) ? bMax.z : bMin.z
-        );
-        vec4 clip = uEnv.viewProj * vec4(corner, 1.0);
-        if (clip.w <= 0.1) return false;
-        vec3 ndc = clip.xyz / clip.w;
-        vec2 uv  = ndc.xy * 0.5 + 0.5;
-        uvMin = min(uvMin, uv);
-        uvMax = max(uvMax, uv);
-        maxReverseZ = max(maxReverseZ, ndc.z);
-    }
-
+    float rx      = radiusXZ + abs(upVS.x) * halfH;
+    float ry      = abs(upVS.y) * halfH + radiusXZ * sqrt(max(1.0 - upVS.y * upVS.y, 0.0));
+    vec2  ndcC    = vec2(viewC.x * uEnv.proj[0][0], viewC.y * uEnv.proj[1][1]) / max(z, 1e-4);
+    vec2  halfNdc = vec2(rx * uEnv.proj[0][0], ry * uEnv.proj[1][1]) / max(zNear, 1e-4);
+    vec2  uvMin   = (ndcC - halfNdc) * 0.5 + 0.5;
+    vec2  uvMax   = (ndcC + halfNdc) * 0.5 + 0.5;
     if (uvMax.x < 0.0 || uvMax.y < 0.0 || uvMin.x > 1.0 || uvMin.y > 1.0) return false;
     uvMin = clamp(uvMin, vec2(0.0), vec2(1.0));
     uvMax = clamp(uvMax, vec2(0.0), vec2(1.0));
 
-    vec2  spanPx = (uvMax - uvMin) * uHizSize;
-    float mip    = clamp(ceil(log2(max(max(spanPx.x, spanPx.y), 1.0))), 0.0, float(uHizMaxMip));
-    float d00    = textureLod(uTerrainHiz, vec2(uvMin.x, uvMin.y), mip).r;
-    float d10    = textureLod(uTerrainHiz, vec2(uvMax.x, uvMin.y), mip).r;
-    float d01    = textureLod(uTerrainHiz, vec2(uvMin.x, uvMax.y), mip).r;
-    float d11    = textureLod(uTerrainHiz, vec2(uvMax.x, uvMax.y), mip).r;
-    float occZ   = min(min(d00, d10), min(d01, d11));
+    float maxReverseZ = uEnv.cameraParams.x / zNear;
+    vec2  spanPx      = (uvMax - uvMin) * uHizSize;
+    float mip         = clamp(ceil(log2(max(max(spanPx.x, spanPx.y), 1.0))), 0.0, float(uHizMaxMip));
+    float d00         = textureLod(uTerrainHiz, vec2(uvMin.x, uvMin.y), mip).r;
+    float d10         = textureLod(uTerrainHiz, vec2(uvMax.x, uvMin.y), mip).r;
+    float d01         = textureLod(uTerrainHiz, vec2(uvMin.x, uvMax.y), mip).r;
+    float d11         = textureLod(uTerrainHiz, vec2(uvMax.x, uvMax.y), mip).r;
+    float occZ        = min(min(d00, d10), min(d01, d11));
     return (occZ > 0.0) && (maxReverseZ < occZ * 0.985 - 1e-6);
 }
 
@@ -115,15 +110,16 @@ void main() {
             inst   = srcInstances[sc.baseInstance + idx];
             relPos = uChunkOffset + inst.positionScale.xyz;
 
-            float radius = (arch == 2u) ? 18.0 : 3.0;
-            if (!SphereInFrustum(relPos + vec3(0.0, (arch == 2u) ? 9.0 : 1.5, 0.0), radius)) {
+            float scF    = max(inst.positionScale.w, 0.5);
+            float radius = (arch == 2u) ? (16.5 * scF) : (3.0 * scF);
+            float cenY   = (arch == 2u) ? (11.0 * scF) : (1.5 * scF);
+            if (!SphereInFrustum(relPos + vec3(0.0, cenY, 0.0), radius)) {
                 isActive = false;
             } else {
                 float d = length(relPos - envCameraPosition());
                 if (uUseHiz != 0 && d > 60.0) {
-                    float scF      = max(inst.positionScale.w, 0.5);
-                    float radiusXZ = (arch == 2u) ? (7.5 * scF) : 2.5;
-                    float heightY  = (arch == 2u) ? (22.0 * scF) : 3.5;
+                    float radiusXZ = (arch == 2u) ? (7.5 * scF) : (2.5 * scF);
+                    float heightY  = (arch == 2u) ? (22.0 * scF) : (3.5 * scF);
                     if (IsOccludedByTerrainHiz(relPos, radiusXZ, heightY)) {
                         isActive = false;
                     }

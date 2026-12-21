@@ -40,7 +40,7 @@ namespace {
 
 constexpr std::string_view kProducer                  = "FoliageGpuScatterSystem";
 constexpr std::size_t      kMaxFullFoliageChunks      = 110;
-constexpr std::size_t      kMaxImpostorFoliageChunks  = 720;
+constexpr std::size_t      kMaxImpostorFoliageChunks  = 800;
 constexpr std::uint32_t    kFullSlotMaxInstances      = 8192;
 constexpr std::uint32_t    kImpostorMaxTreesPerChunk  = 2560;
 constexpr std::size_t      kMaxFreeFullSlots          = 16;
@@ -69,6 +69,7 @@ struct ChunkFoliageBinding {
     PooledFoliageSlot slot;
     std::uint32_t     scatteredGeneration    = 0;
     std::uint32_t     scatteredParamsVersion = 0;
+    std::uint8_t      scatteredTerrainLod    = 255;
     std::uint8_t      lodTier                = 255;  ///< 0 = proche (complet), 1 = moyen (sans herbe), 2 = imposteurs (arbres seuls)
     bool              compact                = false;
 };
@@ -84,6 +85,7 @@ class FoliageGpuScatterSystem final : public ISystemModule {
 public:
     void Init(EngineContext& ctx) override {
         scatterProg_ = &ctx.shaders.LoadCompute("world.foliage_scatter", "world/foliage_scatter.comp");
+        resnapProg_  = &ctx.shaders.LoadCompute("world.foliage_resnap_y", "world/foliage_resnap_y.comp");
         GLint uboAlign = 256;
         glGetIntegerv(GL_UNIFORM_BUFFER_OFFSET_ALIGNMENT, &uboAlign);
         const std::size_t align = static_cast<std::size_t>(std::max(uboAlign, 16));
@@ -101,6 +103,7 @@ public:
 
     void Update(EngineContext& ctx) override {
         pendingQueue_.clear();
+        resnapQueue_.clear();
 
         if (scatterProg_ && scatterProg_->Generation() != shaderGen_) {
             shaderGen_ = scatterProg_->Generation();
@@ -131,14 +134,19 @@ public:
         std::size_t activeFullCount     = 0;
         std::size_t activeImpostorCount = 0;
 
-        // 1. Recyclage des slots dont le chunk a été évincé ou est sorti de portée (aucun appel GL ici).
+        const float oceanLevel = ctx.environment.waterTime.x;
+        // 1. Recyclage des slots dont le chunk a été évincé, est devenu purement océanique ou est sorti de portée.
         for (auto it = activeSlots_.begin(); it != activeSlots_.end();) {
             const entt::entity e = it->first;
             bool               release = !enabled_ || !ctx.registry.valid(e);
             if (!release) {
                 const auto& state = ctx.registry.get<const ChunkStateComponent>(e);
                 const auto& coord = ctx.registry.get<const ChunkCoordComponent>(e);
-                if (state.state == ChunkState::Evicting || ChunkNearDist(ChunkDist(coord.coord)) > evictRadius) {
+                const auto* gr    = ctx.registry.try_get<const ChunkGpuResources>(e);
+                const bool  isOceanOnly = gr && (gr->heightRange.x != 0.0f || gr->heightRange.y != 0.0f) &&
+                                          (gr->heightRange.y < oceanLevel - 0.5f);
+                if (state.state == ChunkState::Evicting || isOceanOnly ||
+                    ChunkNearDist(ChunkDist(coord.coord)) > evictRadius) {
                     release = true;
                 }
             }
@@ -180,6 +188,12 @@ public:
             const float nearDist = ChunkNearDist(dist);
             if (nearDist > farRadius) continue;
 
+            // Ignorer les chunks purement océaniques (zéro slot, zéro dispatch culling côté G-Pass).
+            if ((gpuRes.heightRange.x != 0.0f || gpuRes.heightRange.y != 0.0f) &&
+                gpuRes.heightRange.y < oceanLevel - 0.5f) {
+                continue;
+            }
+
             auto         it = activeSlots_.find(e);
             std::uint8_t desiredTier = (dist <= fullRadius) ? 0 : 1;
             if (it != activeSlots_.end()) {
@@ -195,7 +209,12 @@ public:
                                (it->second.scatteredParamsVersion != paramsVersion_) ||
                                (it->second.lodTier != desiredTier) ||
                                ((state.readyMask & ChunkReady::Foliage) == 0);
-            if (!dirty) continue;
+            if (!dirty) {
+                if (it->second.scatteredTerrainLod != coord.lod) {
+                    resnapQueue_.push_back(e);
+                }
+                continue;
+            }
 
             candidates_.push_back({e, coord.coord, dist, desiredTier});
         }
@@ -220,16 +239,7 @@ public:
         while (freeFullPool_.size() > kMaxFreeFullSlots) freeFullPool_.pop_back();
         while (freeImpostorPool_.size() > kMaxFreeImpostorSlots) freeImpostorPool_.pop_back();
 
-        if (!enabled_ || !scatterProg_ || !scatterProg_->IsValid() || pendingQueue_.empty()) return;
-
-        float oceanLevel         = ctx.environment.waterTime.x;
-        float swampLevel         = ctx.environment.waterTime.y;
-        float highMountainHeight = 1350.0f;
-        if (const auto* hydro = ctx.registry.ctx().find<ActiveHydrologyContext>(); hydro && hydro->snapshot) {
-            oceanLevel         = hydro->snapshot->params.oceanLevel;
-            swampLevel         = hydro->snapshot->params.swampLevel;
-            highMountainHeight = hydro->snapshot->params.highMountainHeight;
-        }
+        if (!enabled_) return;
 
         const std::uint32_t maxTotal = static_cast<std::uint32_t>(
             std::clamp(maxInstancesPerChunk_, 0, static_cast<int>(kFullSlotMaxInstances)));
@@ -238,132 +248,187 @@ public:
         const std::uint32_t cap1 = std::min(1792u, (maxTotal - cap2) / 2u);          // Shrub
         const std::uint32_t cap3 = maxTotal - cap0 - cap1 - cap2;                    // Rock
 
-        const glm::uvec4 fullPartBase{0u, cap0, cap0 + cap1, cap0 + cap1 + cap2};
-        const glm::uvec4 fullPartCap{cap0, cap1, cap2, cap3};
-        const glm::uvec4 impPartBase{0u, 0u, 0u, kImpostorMaxTreesPerChunk};
-        const glm::uvec4 impPartCap{0u, 0u, kImpostorMaxTreesPerChunk, 0u};
-
-        std::array<DrawElementsIndirectCommand, kFoliageArchetypeCount> fullInitCmds{};
-        std::array<DrawElementsIndirectCommand, kFoliageArchetypeCount> impInitCmds{};
-        for (std::size_t a = 0; a < kFoliageArchetypeCount; ++a) {
-            fullInitCmds[a].count        = 36u;
-            fullInitCmds[a].baseInstance = fullPartBase[static_cast<glm::length_t>(a)];
-            impInitCmds[a].count         = 36u;
-            impInitCmds[a].baseInstance  = impPartBase[static_cast<glm::length_t>(a)];
-        }
-
-        FoliageParamsUbo params{};
-        for (std::size_t b = 0; b < kBiomeCount; ++b) {
-            params.densityMatrix[b] = glm::vec4(densityMatrix_[b][0], densityMatrix_[b][1],
-                                                densityMatrix_[b][2], densityMatrix_[b][3]);
-        }
-        const float minS    = std::min(minScale_, maxScale_);
-        const float maxS    = std::max(minScale_, maxScale_);
-        const float landCos = std::cos(glm::radians(std::clamp(slopeLimitDeg_, 0.0f, 89.0f)));
-        const float rockCos = std::cos(glm::radians(std::clamp(slopeLimitDeg_ + 18.0f, 0.0f, 82.0f)));
-        params.placement0   = {globalDensity_, landCos, riverBankMargin_, minS};
-        params.placement1   = {maxS, rockCos, oceanLevel, swampLevel};
-
-        scatterProg_->Use();
-        countersSsbo_.BindBase(GL_SHADER_STORAGE_BUFFER, env::bind::ssbo::FoliageCounters);
-
-        // Pré-nettoyage unique de tous les compteurs par dispatch (zéro race entre chunks de la même frame)
-        glMemoryBarrier(GL_BUFFER_UPDATE_BARRIER_BIT);
-        countersSsbo_.ClearRangeZero(static_cast<GLintptr>(8u * sizeof(std::uint32_t)),
-                                     static_cast<GLsizeiptr>(kMaxScatterBatch * 4u * sizeof(std::uint32_t)));
-
-        prepared_.clear();
-        prepared_.reserve(std::min(pendingQueue_.size(), kMaxScatterBatch));
-
-        for (const ScatterCandidate& cand : pendingQueue_) {
-            if (prepared_.size() >= kMaxScatterBatch) break;
-            if (!ctx.registry.valid(cand.entity)) continue;
-            const auto& state  = ctx.registry.get<ChunkStateComponent>(cand.entity);
-            const auto& gpuRes = ctx.registry.get<ChunkGpuResources>(cand.entity);
-            if (state.state == ChunkState::Evicting || gpuRes.heightNormalTex == 0 || gpuRes.biomeHydroTex == 0) {
-                continue;
-            }
-            const bool        wantCompact = (cand.desiredTier == 1);
-            const std::size_t slotIdx     = prepared_.size();
-            if (wantCompact) {
-                params.partBase   = impPartBase;
-                params.partCap    = impPartCap;
-                params.placement2 = {highMountainHeight, 0.0f, 1.0f, 0.0f};
-            } else {
-                params.partBase   = fullPartBase;
-                params.partCap    = fullPartCap;
-                params.placement2 = {highMountainHeight, 0.0f, 1.0f, 0.0f};
-            }
-            params.chunkInfo = {cand.coord.x, cand.coord.y, seed_, static_cast<int>(slotIdx)};
-            std::memcpy(paramsStaging_.data() + slotIdx * paramsStride_, &params, sizeof(FoliageParamsUbo));
-            prepared_.push_back({cand.entity, cand.desiredTier, wantCompact, slotIdx});
-        }
-
-        if (prepared_.empty()) return;
-
-        paramsUbo_.Upload(paramsStaging_.data(), static_cast<GLsizeiptr>(prepared_.size() * paramsStride_));
-        glMemoryBarrier(GL_BUFFER_UPDATE_BARRIER_BIT | GL_SHADER_STORAGE_BARRIER_BIT);
-
-        // Passe 1 : acquisition des slots + réinitialisation CPU des commandes indirectes.
-        activeJobs_.clear();
-        activeJobs_.reserve(prepared_.size());
-        for (const PreparedDispatch& job : prepared_) {
-            if (!ctx.registry.valid(job.entity)) continue;
-            const auto& state  = ctx.registry.get<const ChunkStateComponent>(job.entity);
-            const auto& gpuRes = ctx.registry.get<const ChunkGpuResources>(job.entity);
-            if (state.state == ChunkState::Evicting || gpuRes.heightNormalTex == 0 || gpuRes.biomeHydroTex == 0) {
-                continue;
+        if (scatterProg_ && scatterProg_->IsValid() && !pendingQueue_.empty()) {
+            float oceanLevel         = ctx.environment.waterTime.x;
+            float swampLevel         = ctx.environment.waterTime.y;
+            float highMountainHeight = 1350.0f;
+            if (const auto* hydro = ctx.registry.ctx().find<ActiveHydrologyContext>(); hydro && hydro->snapshot) {
+                oceanLevel         = hydro->snapshot->params.oceanLevel;
+                swampLevel         = hydro->snapshot->params.swampLevel;
+                highMountainHeight = hydro->snapshot->params.highMountainHeight;
             }
 
-            ChunkFoliageBinding& binding = AcquireBinding(job.entity, job.wantCompact);
-            if (job.wantCompact) {
-                binding.slot.indirectCmdBuf.UploadSpan(std::span<const DrawElementsIndirectCommand>(impInitCmds));
-            } else {
-                binding.slot.indirectCmdBuf.UploadSpan(std::span<const DrawElementsIndirectCommand>(fullInitCmds));
-            }
-            activeJobs_.push_back({job.entity, job.desiredTier, job.wantCompact, job.slotIdx, &binding});
-        }
-        if (activeJobs_.empty()) return;
+            const glm::uvec4 fullPartBase{0u, cap0, cap0 + cap1, cap0 + cap1 + cap2};
+            const glm::uvec4 fullPartCap{cap0, cap1, cap2, cap3};
+            const glm::uvec4 impPartBase{0u, 0u, 0u, kImpostorMaxTreesPerChunk};
+            const glm::uvec4 impPartCap{0u, 0u, kImpostorMaxTreesPerChunk, 0u};
 
-        // Barrière obligatoire entre UploadSpan (glNamedBufferSubData) et les atomicAdd du compute shader.
-        glMemoryBarrier(GL_BUFFER_UPDATE_BARRIER_BIT | GL_SHADER_STORAGE_BARRIER_BIT);
-
-        // Passe 2 : dispatches compute GPU sur les commandes fraîchement remises à zéro.
-        bool dispatchedAny = false;
-        for (const ActiveDispatch& job : activeJobs_) {
-            if (!ctx.registry.valid(job.entity)) continue;
-            auto& state  = ctx.registry.get<ChunkStateComponent>(job.entity);
-            auto& gpuRes = ctx.registry.get<ChunkGpuResources>(job.entity);
-            if (state.state == ChunkState::Evicting || gpuRes.heightNormalTex == 0 || gpuRes.biomeHydroTex == 0) {
-                continue;
+            std::array<DrawElementsIndirectCommand, kFoliageArchetypeCount> fullInitCmds{};
+            std::array<DrawElementsIndirectCommand, kFoliageArchetypeCount> impInitCmds{};
+            for (std::size_t a = 0; a < kFoliageArchetypeCount; ++a) {
+                fullInitCmds[a].count        = 36u;
+                fullInitCmds[a].baseInstance = fullPartBase[static_cast<glm::length_t>(a)];
+                impInitCmds[a].count         = 36u;
+                impInitCmds[a].baseInstance  = impPartBase[static_cast<glm::length_t>(a)];
             }
 
-            ChunkFoliageBinding& binding = *job.binding;
-            paramsUbo_.BindRange(GL_UNIFORM_BUFFER, env::bind::ubo::FoliageParams,
-                                 static_cast<GLintptr>(job.slotIdx * paramsStride_),
-                                 static_cast<GLsizeiptr>(sizeof(FoliageParamsUbo)));
-            glBindTextureUnit(env::bind::tex::HeightNormal, gpuRes.heightNormalTex);
-            glBindTextureUnit(env::bind::tex::BiomeHydro, gpuRes.biomeHydroTex);
-            binding.slot.instanceSsbo.BindBase(GL_SHADER_STORAGE_BUFFER, env::bind::ssbo::FoliageInstances);
-            binding.slot.indirectCmdBuf.BindBase(GL_SHADER_STORAGE_BUFFER, env::bind::ssbo::FoliageIndirectCmds);
+            FoliageParamsUbo params{};
+            for (std::size_t b = 0; b < kBiomeCount; ++b) {
+                params.densityMatrix[b] = glm::vec4(densityMatrix_[b][0], densityMatrix_[b][1],
+                                                    densityMatrix_[b][2], densityMatrix_[b][3]);
+            }
+            const float minS    = std::min(minScale_, maxScale_);
+            const float maxS    = std::max(minScale_, maxScale_);
+            const float landCos = std::cos(glm::radians(std::clamp(slopeLimitDeg_, 0.0f, 89.0f)));
+            const float rockCos = std::cos(glm::radians(std::clamp(slopeLimitDeg_ + 18.0f, 0.0f, 82.0f)));
+            params.placement0   = {globalDensity_, landCos, riverBankMargin_, minS};
+            params.placement1   = {maxS, rockCos, oceanLevel, swampLevel};
 
-            glDispatchCompute(8u, 8u, 1u);
+            scatterProg_->Use();
+            countersSsbo_.BindBase(GL_SHADER_STORAGE_BUFFER, env::bind::ssbo::FoliageCounters);
 
-            gpuRes.foliageInstanceSSBO      = binding.slot.instanceSsbo.Id();
-            gpuRes.foliageIndirectCmdBuffer = binding.slot.indirectCmdBuf.Id();
-            gpuRes.foliageInstanceCapacity  = job.wantCompact ? kImpostorMaxTreesPerChunk : kFullSlotMaxInstances;
-            gpuRes.foliageCommandCount      = kFoliageArchetypeCount;
-            state.readyMask                |= ChunkReady::Foliage;
+            // Pré-nettoyage unique de tous les compteurs par dispatch (zéro race entre chunks de la même frame)
+            glMemoryBarrier(GL_BUFFER_UPDATE_BARRIER_BIT);
+            countersSsbo_.ClearRangeZero(static_cast<GLintptr>(8u * sizeof(std::uint32_t)),
+                                         static_cast<GLsizeiptr>(kMaxScatterBatch * 4u * sizeof(std::uint32_t)));
 
-            binding.scatteredGeneration    = state.generation;
-            binding.scatteredParamsVersion = paramsVersion_;
-            binding.lodTier                = job.desiredTier;
-            ++totalDispatches_;
-            dispatchedAny = true;
+            prepared_.clear();
+            prepared_.reserve(std::min(pendingQueue_.size(), kMaxScatterBatch));
+
+            for (const ScatterCandidate& cand : pendingQueue_) {
+                if (prepared_.size() >= kMaxScatterBatch) break;
+                if (!ctx.registry.valid(cand.entity)) continue;
+                const auto& state  = ctx.registry.get<ChunkStateComponent>(cand.entity);
+                const auto& gpuRes = ctx.registry.get<ChunkGpuResources>(cand.entity);
+                if (state.state == ChunkState::Evicting || gpuRes.heightNormalTex == 0 || gpuRes.biomeHydroTex == 0) {
+                    continue;
+                }
+                const bool        wantCompact = (cand.desiredTier == 1);
+                const std::size_t slotIdx     = prepared_.size();
+                if (wantCompact) {
+                    params.partBase   = impPartBase;
+                    params.partCap    = impPartCap;
+                    params.placement2 = {highMountainHeight, 0.0f, 1.0f, 0.0f};
+                } else {
+                    params.partBase   = fullPartBase;
+                    params.partCap    = fullPartCap;
+                    params.placement2 = {highMountainHeight, 0.0f, 1.0f, 0.0f};
+                }
+                params.chunkInfo = {cand.coord.x, cand.coord.y, seed_, static_cast<int>(slotIdx)};
+                std::memcpy(paramsStaging_.data() + slotIdx * paramsStride_, &params, sizeof(FoliageParamsUbo));
+                prepared_.push_back({cand.entity, cand.desiredTier, wantCompact, slotIdx});
+            }
+
+            if (!prepared_.empty()) {
+                paramsUbo_.Upload(paramsStaging_.data(), static_cast<GLsizeiptr>(prepared_.size() * paramsStride_));
+                glMemoryBarrier(GL_BUFFER_UPDATE_BARRIER_BIT | GL_SHADER_STORAGE_BARRIER_BIT);
+
+                // Passe 1 : acquisition des slots + réinitialisation CPU des commandes indirectes.
+                activeJobs_.clear();
+                activeJobs_.reserve(prepared_.size());
+                for (const PreparedDispatch& job : prepared_) {
+                    if (!ctx.registry.valid(job.entity)) continue;
+                    const auto& state  = ctx.registry.get<const ChunkStateComponent>(job.entity);
+                    const auto& gpuRes = ctx.registry.get<const ChunkGpuResources>(job.entity);
+                    if (state.state == ChunkState::Evicting || gpuRes.heightNormalTex == 0 || gpuRes.biomeHydroTex == 0) {
+                        continue;
+                    }
+
+                    ChunkFoliageBinding& binding = AcquireBinding(job.entity, job.wantCompact);
+                    if (job.wantCompact) {
+                        binding.slot.indirectCmdBuf.UploadSpan(std::span<const DrawElementsIndirectCommand>(impInitCmds));
+                    } else {
+                        binding.slot.indirectCmdBuf.UploadSpan(std::span<const DrawElementsIndirectCommand>(fullInitCmds));
+                    }
+                    activeJobs_.push_back({job.entity, job.desiredTier, job.wantCompact, job.slotIdx, &binding});
+                }
+
+                if (!activeJobs_.empty()) {
+                    // Barrière obligatoire entre UploadSpan (glNamedBufferSubData) et les atomicAdd du compute shader.
+                    glMemoryBarrier(GL_BUFFER_UPDATE_BARRIER_BIT | GL_SHADER_STORAGE_BARRIER_BIT);
+
+                    // Passe 2 : dispatches compute GPU sur les commandes fraîchement remises à zéro.
+                    bool dispatchedAny = false;
+                    for (const ActiveDispatch& job : activeJobs_) {
+                        if (!ctx.registry.valid(job.entity)) continue;
+                        const auto& coord  = ctx.registry.get<const ChunkCoordComponent>(job.entity);
+                        auto&       state  = ctx.registry.get<ChunkStateComponent>(job.entity);
+                        auto&       gpuRes = ctx.registry.get<ChunkGpuResources>(job.entity);
+                        if (state.state == ChunkState::Evicting || gpuRes.heightNormalTex == 0 || gpuRes.biomeHydroTex == 0) {
+                            continue;
+                        }
+
+                        ChunkFoliageBinding& binding = *job.binding;
+                        paramsUbo_.BindRange(GL_UNIFORM_BUFFER, env::bind::ubo::FoliageParams,
+                                             static_cast<GLintptr>(job.slotIdx * paramsStride_),
+                                             static_cast<GLsizeiptr>(sizeof(FoliageParamsUbo)));
+                        glBindTextureUnit(env::bind::tex::HeightNormal, gpuRes.heightNormalTex);
+                        glBindTextureUnit(env::bind::tex::BiomeHydro, gpuRes.biomeHydroTex);
+                        binding.slot.instanceSsbo.BindBase(GL_SHADER_STORAGE_BUFFER, env::bind::ssbo::FoliageInstances);
+                        binding.slot.indirectCmdBuf.BindBase(GL_SHADER_STORAGE_BUFFER, env::bind::ssbo::FoliageIndirectCmds);
+
+                        glDispatchCompute(8u, 8u, 1u);
+
+                        gpuRes.foliageInstanceSSBO      = binding.slot.instanceSsbo.Id();
+                        gpuRes.foliageIndirectCmdBuffer = binding.slot.indirectCmdBuf.Id();
+                        gpuRes.foliageInstanceCapacity  = job.wantCompact ? kImpostorMaxTreesPerChunk : kFullSlotMaxInstances;
+                        gpuRes.foliageCommandCount      = kFoliageArchetypeCount;
+                        state.readyMask                |= ChunkReady::Foliage;
+
+                        binding.scatteredGeneration    = state.generation;
+                        binding.scatteredParamsVersion = paramsVersion_;
+                        binding.scatteredTerrainLod    = coord.lod;
+                        binding.lodTier                = job.desiredTier;
+                        ++totalDispatches_;
+                        dispatchedAny = true;
+                    }
+
+                    if (dispatchedAny) {
+                        glMemoryBarrier(GL_SHADER_STORAGE_BARRIER_BIT | GL_COMMAND_BARRIER_BIT | GL_BUFFER_UPDATE_BARRIER_BIT);
+                    }
+                }
+            }
         }
 
-        if (dispatchedAny) {
-            glMemoryBarrier(GL_SHADER_STORAGE_BARRIER_BIT | GL_COMMAND_BARRIER_BIT | GL_BUFFER_UPDATE_BARRIER_BIT);
+        // Passe 3 : re-projection Y des arbres/buissons/rochers après simple swap LOD texture (sans re-scatter).
+        if (resnapProg_ && resnapProg_->IsValid() && !resnapQueue_.empty()) {
+            resnapProg_->Use();
+            const GLuint rPid         = resnapProg_->Id();
+            const GLint  locFirstArch = resnapProg_->UniformLocation("uFirstArch");
+            const GLuint fullMaxCap   = std::max({cap1, cap2, cap3});
+            const GLuint fullGroupsX  = (fullMaxCap + 63u) / 64u;
+            const GLuint impGroupsX   = (kImpostorMaxTreesPerChunk + 63u) / 64u;
+            bool         resnappedAny = false;
+
+            for (const entt::entity e : resnapQueue_) {
+                if (!ctx.registry.valid(e)) continue;
+                const auto& state  = ctx.registry.get<const ChunkStateComponent>(e);
+                const auto& gpuRes = ctx.registry.get<const ChunkGpuResources>(e);
+                const auto& coord  = ctx.registry.get<const ChunkCoordComponent>(e);
+                if (state.state == ChunkState::Evicting || gpuRes.heightNormalTex == 0) continue;
+
+                auto it = activeSlots_.find(e);
+                if (it == activeSlots_.end()) continue;
+                ChunkFoliageBinding& binding = it->second;
+                if (binding.scatteredTerrainLod == coord.lod) continue;
+
+                glBindTextureUnit(env::bind::tex::HeightNormal, gpuRes.heightNormalTex);
+                binding.slot.instanceSsbo.BindBase(GL_SHADER_STORAGE_BUFFER, env::bind::ssbo::FoliageInstances);
+                binding.slot.indirectCmdBuf.BindBase(GL_SHADER_STORAGE_BUFFER, env::bind::ssbo::FoliageIndirectCmds);
+
+                if (binding.compact) {
+                    if (locFirstArch >= 0) glProgramUniform1i(rPid, locFirstArch, 2);
+                    glDispatchCompute(impGroupsX, 1u, 1u);
+                } else {
+                    if (locFirstArch >= 0) glProgramUniform1i(rPid, locFirstArch, 1);
+                    glDispatchCompute(fullGroupsX, 3u, 1u);
+                }
+                binding.scatteredTerrainLod = coord.lod;
+                resnappedAny                = true;
+            }
+            if (resnappedAny) {
+                glMemoryBarrier(GL_SHADER_STORAGE_BARRIER_BIT);
+            }
         }
     }
 
@@ -385,9 +450,11 @@ public:
         for (auto& ring : retiredFull_) ring.clear();
         for (auto& ring : retiredImpostor_) ring.clear();
         pendingQueue_.clear();
+        resnapQueue_.clear();
         paramsUbo_.Destroy();
         countersSsbo_.Destroy();
         scatterProg_ = nullptr;
+        resnapProg_  = nullptr;
     }
 
     void OnGui(EngineContext&) override {
@@ -488,6 +555,7 @@ private:
     }
 
     gpu::ShaderProgram* scatterProg_ = nullptr;
+    gpu::ShaderProgram* resnapProg_  = nullptr;
     gpu::GpuBuffer      paramsUbo_;
     gpu::GpuBuffer      countersSsbo_;
     std::size_t         paramsStride_ = 256;
@@ -517,6 +585,7 @@ private:
     std::vector<PreparedDispatch> prepared_;
     std::vector<ActiveDispatch>   activeJobs_;
     std::vector<ScatterCandidate> pendingQueue_;
+    std::vector<entt::entity>     resnapQueue_;
 
     std::uint32_t shaderGen_       = 0;
     std::uint32_t paramsVersion_   = 1;

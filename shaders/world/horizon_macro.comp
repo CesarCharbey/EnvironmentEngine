@@ -10,6 +10,11 @@
 #include "world/world_noise.glsl"
 #include "world/world_climate.glsl"
 #include "world/world_relief.glsl"
+#define ENV_HORIZON_TILE_EDGES
+layout(std430, binding = SSBO_ChunkTable) readonly buffer HorizonEdgeGridSSBO {
+    uint uHorizonGrid[];
+};
+uniform int uHorizonUseRivers;
 #include "world/world_hydrology.glsl"
 
 layout(local_size_x = 16, local_size_y = 16, local_size_z = 1) in;
@@ -19,6 +24,7 @@ layout(binding = IMG_HeightNormalOut, rgba32f) writeonly uniform image2D uHorizo
 uniform vec2  uHorizonOriginWorld;
 uniform float uHorizonExtent;
 uniform int   uHorizonRes;
+uniform ivec2 uHorizonDispatchOffset;
 
 shared float sH[18][18];
 
@@ -27,8 +33,9 @@ vec2 horizonTexelToWorld(ivec2 texel) {
     return uHorizonOriginWorld + (vec2(texel) + 0.5) * stepM;
 }
 
-float evalHorizonHeight(vec2 worldPos, out ClimateData outC) {
-    outC = evalClimate(worldPos);
+float evalHorizonHeight(vec2 worldPos, int edgeOff, int edgeCnt, out ClimateData outC, out float outRiverSDF) {
+    outC        = evalClimate(worldPos);
+    outRiverSDF = RIVER_SDF_FAR;
     if (outC.continentalness < OCEAN_EARLY_OUT) return evalOceanHeight(worldPos, outC);
 
     bool needWarp  = outC.plateauMask > 0.001 || outC.alpineMask > 0.001 || outC.continentalness > 0.38;
@@ -40,25 +47,52 @@ float evalHorizonHeight(vec2 worldPos, out ClimateData outC) {
                   + evalPlateauRelief(warpedPos, outC.plateauMask)
                   + evalAlpineRelief(warpedPos, outC.alpineMask);
 
-    float h = hMacro + hDetail;
-    h = applySwampBasin(worldPos, h, outC, RIVER_SDF_FAR);
+    float holeMask = 0.0;
+    float h = applyDrainageValleyAndRiver(worldPos, hMacro, hDetail, outC, edgeOff, edgeCnt, outRiverSDF, holeMask);
+    h = applySwampBasin(worldPos, h, outC, outRiverSDF);
     return h;
 }
 
 void main() {
-    ivec2 texelCoord = ivec2(gl_GlobalInvocationID.xy);
+    int tileEdgeOff = 0;
+    int tileEdgeCnt = 0;
+    if (uHorizonUseRivers != 0) {
+        ivec2 tileCoord = clamp((uHorizonDispatchOffset + ivec2(gl_WorkGroupID.xy) * 16) >> 4, ivec2(0), ivec2(63));
+        uint  tileIdx   = uint(tileCoord.y * 64 + tileCoord.x);
+        tileEdgeOff     = int(uHorizonGrid[tileIdx * 2u + 0u]);
+        tileEdgeCnt     = int(uHorizonGrid[tileIdx * 2u + 1u]);
+    }
+    int cachedEdges = min(tileEdgeCnt, 64);
+    if (int(gl_LocalInvocationIndex) < cachedEdges) {
+        uint eIdx = uHorizonGrid[uint(tileEdgeOff) + gl_LocalInvocationIndex];
+        sEdges[gl_LocalInvocationIndex] = uMacroEdges[eIdx];
+    }
+    if (cachedEdges > 0) barrier();
+
+    ivec2 texelCoord = uHorizonDispatchOffset + ivec2(gl_GlobalInvocationID.xy);
     uint  lx         = gl_LocalInvocationID.x;
     uint  ly         = gl_LocalInvocationID.y;
 
     ClimateData c;
-    float       h = evalHorizonHeight(horizonTexelToWorld(texelCoord), c);
+    float       riverSDF;
+    float       h = evalHorizonHeight(horizonTexelToWorld(texelCoord), tileEdgeOff, tileEdgeCnt, c, riverSDF);
     sH[ly + 1][lx + 1] = h;
 
-    ClimateData dC;
-    if (lx == 0u)  sH[ly + 1][0]  = evalHorizonHeight(horizonTexelToWorld(texelCoord + ivec2(-1,  0)), dC);
-    if (lx == 15u) sH[ly + 1][17] = evalHorizonHeight(horizonTexelToWorld(texelCoord + ivec2( 1,  0)), dC);
-    if (ly == 0u)  sH[0][lx + 1]  = evalHorizonHeight(horizonTexelToWorld(texelCoord + ivec2( 0, -1)), dC);
-    if (ly == 15u) sH[17][lx + 1] = evalHorizonHeight(horizonTexelToWorld(texelCoord + ivec2( 0,  1)), dC);
+    uint tid = gl_LocalInvocationIndex;
+    if (tid < 64u) {
+        ivec2       wgBase = uHorizonDispatchOffset + ivec2(gl_WorkGroupID.xy) * 16;
+        uint        side   = tid >> 4u;
+        int         k      = int(tid & 15u);
+        ivec2       hOff;
+        ivec2       sPos;
+        if (side == 0u)      { hOff = ivec2(-1, k);  sPos = ivec2(0, k + 1); }
+        else if (side == 1u) { hOff = ivec2(16, k);  sPos = ivec2(17, k + 1); }
+        else if (side == 2u) { hOff = ivec2(k, -1);  sPos = ivec2(k + 1, 0); }
+        else                 { hOff = ivec2(k, 16);  sPos = ivec2(k + 1, 17); }
+        ClimateData dC;
+        float       dR;
+        sH[sPos.y][sPos.x] = evalHorizonHeight(horizonTexelToWorld(wgBase + hOff), tileEdgeOff, tileEdgeCnt, dC, dR);
+    }
     barrier();
 
     if (texelCoord.x >= uHorizonRes || texelCoord.y >= uHorizonRes) return;
@@ -72,7 +106,7 @@ void main() {
 
     vec2  worldPos  = horizonTexelToWorld(texelCoord);
     float slope     = 1.0 - normal.y;
-    int   biome     = pickDominantBiome(c, worldPos, h, slope, RIVER_SDF_FAR);
+    int   biome     = pickDominantBiome(c, worldPos, h, slope, riverSDF);
 
     imageStore(uHorizonOut, texelCoord, vec4(h, normal.x, normal.z, float(biome)));
 }
