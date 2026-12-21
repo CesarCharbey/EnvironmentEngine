@@ -654,8 +654,20 @@ void Application::WriteCoreEnvironment(double now, float dt) {
 }
 
 void Application::EnsureSceneTarget() {
-    const GLsizei width  = std::max(viewportSize_.x, 1);
-    const GLsizei height = std::max(viewportSize_.y, 1);
+    float effScale = 1.0f;
+    if (autoRenderScale_) {
+        constexpr float kTargetPixels = 3.0e6f;  // ~1440p (2560x1170..2304x1296)
+        const float rawPixels = static_cast<float>(std::max(viewportSize_.x, 1)) *
+                                static_cast<float>(std::max(viewportSize_.y, 1));
+        effScale = (rawPixels > kTargetPixels)
+                       ? std::clamp(std::sqrt(kTargetPixels / rawPixels), 0.50f, 1.0f)
+                       : 1.0f;
+        renderScale_ = effScale;
+    } else {
+        effScale = std::clamp(renderScale_, 0.40f, 1.0f);
+    }
+    const GLsizei width  = std::max(1, static_cast<GLsizei>(std::lround(static_cast<float>(std::max(viewportSize_.x, 1)) * effScale)));
+    const GLsizei height = std::max(1, static_cast<GLsizei>(std::lround(static_cast<float>(std::max(viewportSize_.y, 1)) * effScale)));
     bool          changed = false;
     if (!sceneTarget_.IsValid()) {
         gpu::Framebuffer::Desc desc;
@@ -913,7 +925,15 @@ void Application::DrawViewport() {
         static_cast<double>(frameMsSmoothed_), static_cast<double>(gpuFrameMs_));
     add(white, "Camera (%.1f, %.1f, %.1f) m | chunk (%d, %d) | origine (%d, %d)", cam.x, cam.y, cam.z, chunk.x, chunk.y,
         ctx_->renderOriginChunk.x, ctx_->renderOriginChunk.y);
-    add(grey, "Source : %s (%dx%d)", source, static_cast<int>(sceneTarget_.Width()), static_cast<int>(sceneTarget_.Height()));
+    if (renderScale_ < 0.995f) {
+        add(grey, "Source : %s (%dx%d -> %dx%d, %.0f%%)", source,
+            static_cast<int>(sceneTarget_.Width()), static_cast<int>(sceneTarget_.Height()),
+            static_cast<int>(viewportSize_.x), static_cast<int>(viewportSize_.y),
+            static_cast<double>(renderScale_ * 100.0f));
+    } else {
+        add(grey, "Source : %s (%dx%d)", source, static_cast<int>(sceneTarget_.Width()),
+            static_cast<int>(sceneTarget_.Height()));
+    }
     if (const std::size_t errors = shaders_->ErrorCount(); errors > 0)
         add(ImGui::GetColorU32(kColorError), "%zu programme(s) GLSL en erreur - voir le panneau Shaders", errors);
     if (!capturingMouse_) add(grey, "%s", "Clic droit : regarder | WASD/ZQSD + E/Q | Shift rapide | F5 : shaders | F12 : capture");
@@ -941,6 +961,11 @@ void Application::DrawSystemsPanel() {
     ImGui::PlotLines("##frametimes", frameHistory_.data(), static_cast<int>(frameHistory_.size()),
                      static_cast<int>(frameHistoryHead_), "frame (ms)", 0.0f, 40.0f, ImVec2(-1.0f, 48.0f));
     if (ImGui::Checkbox("VSync", &vsync_)) glfwSwapInterval(vsync_ ? 1 : 0);
+    ImGui::SameLine();
+    ImGui::Checkbox("Auto-echelle 4K", &autoRenderScale_);
+    ImGui::SameLine();
+    ImGui::SetNextItemWidth(110.0f);
+    if (ImGui::SliderFloat("Echelle rendu", &renderScale_, 0.40f, 1.0f, "%.2f")) autoRenderScale_ = false;
     ImGui::SameLine();
     ImGui::TextDisabled("%zu systeme(s) | %zu chunk(s) dans l'ECS | %zu programme(s) GLSL", systems_.size(),
                         static_cast<std::size_t>(registry_.view<ChunkCoordComponent>().size()), shaders_->ProgramCount());

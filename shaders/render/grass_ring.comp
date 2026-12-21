@@ -75,8 +75,8 @@ float ValueNoise2D(vec2 p) {
 
 float GrassBiomeDensity(int biome) {
     if (biome == BIOME_PLAINS)        return 1.00;
-    if (biome == BIOME_FOREST)        return 0.92;
-    if (biome == BIOME_JUNGLE)        return 0.95;
+    if (biome == BIOME_FOREST)        return 0.58;
+    if (biome == BIOME_JUNGLE)        return 0.68;
     if (biome == BIOME_SWAMP)         return 0.90;
     if (biome == BIOME_HIGH_MOUNTAIN) return 0.22;
     if (biome == BIOME_DESERT)        return 0.08;

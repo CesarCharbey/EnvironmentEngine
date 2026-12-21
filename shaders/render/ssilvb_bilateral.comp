@@ -5,15 +5,18 @@
 
 layout(local_size_x = 8, local_size_y = 8) in;
 
-layout(binding = TEX_GBufferNormal)      uniform sampler2D uGNormal;
-layout(binding = TEX_CloudDetailNoise)   uniform sampler2D uHizDepth;
-layout(binding = TEX_FoliageAlbedoAtlas) uniform sampler2D uHistoryHalf;
+layout(binding = TEX_GBufferNormal)        uniform sampler2D uGNormal;
+layout(binding = TEX_CloudDetailNoise)     uniform sampler2D uHizDepth;
+layout(binding = TEX_FoliageAlbedoAtlas)   uniform sampler2D uHistoryHalf;
 layout(binding = TEX_TerrainMaterialArray) uniform sampler2D uCurrDepthHalf;
+layout(binding = TEX_BlueNoise)            uniform sampler2D uVxgiHalf;
 
 layout(binding = IMG_AtmoLutOut, rgba16f) uniform writeonly image2D uOutFinal;
+layout(binding = IMG_IblOut,     rgba16f) uniform writeonly image2D uOutVxgi;
 
 uniform ivec2 uFullSize;
 uniform ivec2 uHalfSize;
+uniform int   uUpsampleVxgi;
 
 void main() {
     ivec2 p = ivec2(gl_GlobalInvocationID.xy);
@@ -22,6 +25,7 @@ void main() {
     float zCenter = texelFetch(uHizDepth, p, 0).r;
     if (zCenter <= 0.0) {
         imageStore(uOutFinal, p, vec4(0.0, 0.0, 0.0, 1.0));
+        if (uUpsampleVxgi != 0) imageStore(uOutVxgi, p, vec4(0.0, 0.0, 0.0, 1.0));
         return;
     }
 
@@ -29,8 +33,9 @@ void main() {
     vec3  nCenter = dot(nRaw, nRaw) > 1e-6 ? normalize(nRaw) : vec3(0.0, 1.0, 0.0);
     ivec2 baseHp  = clamp(p / 2, ivec2(0), uHalfSize - 1);
 
-    vec4  sum  = vec4(0.0);
-    float sumW = 0.0;
+    vec4  sum     = vec4(0.0);
+    vec4  sumVxgi = vec4(0.0);
+    float sumW    = 0.0;
     for (int dy = -1; dy <= 1; ++dy) {
         for (int dx = -1; dx <= 1; ++dx) {
             ivec2 qHp = clamp(baseHp + ivec2(dx, dy), ivec2(0), uHalfSize - 1);
@@ -47,7 +52,8 @@ void main() {
             float wS    = exp(-float(dx * dx + dy * dy) * 0.35);
             float w     = wZ * wN * wS;
             if (w > 1e-6) {
-                sum  += texelFetch(uHistoryHalf, qHp, 0) * w;
+                sum += texelFetch(uHistoryHalf, qHp, 0) * w;
+                if (uUpsampleVxgi != 0) sumVxgi += texelFetch(uVxgiHalf, qHp, 0) * w;
                 sumW += w;
             }
         }
@@ -57,4 +63,11 @@ void main() {
     outVal.rgb  = max(outVal.rgb, vec3(0.0));
     outVal.a    = clamp(outVal.a, 0.0, 1.0);
     imageStore(uOutFinal, p, outVal);
+
+    if (uUpsampleVxgi != 0) {
+        vec4 outVxgi = sumW > 1e-4 ? (sumVxgi / sumW) : texelFetch(uVxgiHalf, baseHp, 0);
+        outVxgi.rgb  = max(outVxgi.rgb, vec3(0.0));
+        outVxgi.a    = clamp(outVxgi.a, 0.0, 1.0);
+        imageStore(uOutVxgi, p, outVxgi);
+    }
 }

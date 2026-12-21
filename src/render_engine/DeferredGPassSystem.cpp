@@ -550,19 +550,11 @@ public:
             glDrawElements(GL_TRIANGLES, horizonGrid_.indexCount, GL_UNSIGNED_INT, nullptr);
         }
 
-        // --- Passe végétation : culling frustum & tri LOD PAR INSTANCE sur GPU + cross-fade Bayer ---
+        // --- Passe végétation & herbe : Hi-Z unique -> Culling GPU -> Opaques Early-Z -> Alpha-test ---
         bool hizBuiltThisFrame = false;
-        if (drawFoliage_ && foliageProg_->IsValid() && foliageCullProg_ && foliageCullProg_->IsValid()) {
-            const auto& msh    = SharedLighting().foliageMeshes;
-            const auto& con0   = foliageMeshes_.ConiferLod0();
-            const auto& con1   = foliageMeshes_.ConiferLod1();
-            const auto& broad0 = foliageMeshes_.Range(FoliageArchetype::Tree);
-            const auto& broad1 = foliageMeshes_.RangeLod1(FoliageArchetype::Tree);
-            const auto& shrub  = foliageMeshes_.Range(FoliageArchetype::Shrub);
-            const auto& rock   = foliageMeshes_.Range(FoliageArchetype::Rock);
-            const auto& imp    = foliageMeshes_.RangeLod2(FoliageArchetype::Tree);
-
-            foliageItems_.clear();
+        const bool canCullFoliage = drawFoliage_ && foliageProg_->IsValid() && foliageCullProg_ && foliageCullProg_->IsValid();
+        foliageItems_.clear();
+        if (canCullFoliage) {
             for (const DrawItem& item : drawList_) {
                 if (!item.foliage) continue;
                 const ChunkGpuResources* res = Resources(ctx, item);
@@ -572,23 +564,182 @@ public:
                 }
                 foliageItems_.push_back(&item);
             }
+        }
+        const bool hasFoliagePass   = !foliageItems_.empty();
+        const bool hasGrassRingPass = drawFoliage_ && grassRingEnabled_ && grassRingCompProg_ &&
+                                      grassRingCompProg_->IsValid() && grassRingProg_ && grassRingProg_->IsValid() &&
+                                      !grassRingChunks_.empty() &&
+                                      foliageMeshes_.GrassRingLod0().indexCount > 0u &&
+                                      foliageMeshes_.GrassRingLod1().indexCount > 0u;
 
-            if (!foliageItems_.empty()) {
-                // 1. Initialisation des 7 buckets globaux (baseInstance fixe, instanceCount = 0)
-                std::array<DrawElementsIndirectCommand, kFoliageBucketCount> initCmds{};
-                auto setCmd = [&](std::size_t b, const FoliageMeshRange& r) {
-                    initCmds[b] = {r.indexCount, 0u, r.firstIndex, r.baseVertex, kFoliageBucketBases[b]};
-                };
-                setCmd(0, con0);
-                setCmd(1, broad0);
-                setCmd(2, con1);
-                setCmd(3, broad1);
-                setCmd(4, shrub);
-                setCmd(5, rock);
-                setCmd(6, imp);
-                foliageVisibleCmds_.UploadSpan(std::span<const DrawElementsIndirectCommand>(initCmds));
+        // 1. Pyramide Hi-Z conservatrice (MIN Reverse-Z) depuis Terrain+Cavernes (partagée végétation + herbe)
+        const bool useHiz = (hasFoliagePass || hasGrassRingPass) && hizOcclusionEnabled_ &&
+                            terrainHizProg_ && terrainHizProg_->IsValid() && terrainHiz_.IsValid();
+        if (useHiz) {
+            // Détacher le FBO avant de lire gbuffer_.Depth() comme texture dans la passe compute.
+            glBindFramebuffer(GL_FRAMEBUFFER, 0);
+            glMemoryBarrier(GL_FRAMEBUFFER_BARRIER_BIT | GL_TEXTURE_FETCH_BARRIER_BIT);
+
+            terrainHizProg_->Use();
+            const GLuint hPid        = terrainHizProg_->Id();
+            const GLint  locHPass    = terrainHizProg_->UniformLocation("uPass");
+            const GLint  locHSrcLvl  = terrainHizProg_->UniformLocation("uSrcLevel");
+            const GLint  locHSrcSize = terrainHizProg_->UniformLocation("uSrcSize");
+            const GLint  locHDstSize = terrainHizProg_->UniformLocation("uDstSize");
+
+            gbuffer_.Depth().BindUnit(env::bind::tex::GBufferDepth);
+            terrainHiz_.BindImage(env::bind::image::AtmoLutOut, GL_WRITE_ONLY, 0);
+            if (locHPass >= 0) glProgramUniform1i(hPid, locHPass, 0);
+            if (locHSrcLvl >= 0) glProgramUniform1i(hPid, locHSrcLvl, 0);
+            if (locHSrcSize >= 0) glProgramUniform2i(hPid, locHSrcSize, gbuffer_.Width(), gbuffer_.Height());
+            if (locHDstSize >= 0) glProgramUniform2i(hPid, locHDstSize, kTerrainHizWidth, kTerrainHizHeight);
+            terrainHizProg_->Dispatch(gpu::ShaderProgram::GroupCount(static_cast<GLuint>(kTerrainHizWidth), 8),
+                                      gpu::ShaderProgram::GroupCount(static_cast<GLuint>(kTerrainHizHeight), 8));
+            glMemoryBarrier(GL_SHADER_IMAGE_ACCESS_BARRIER_BIT | GL_TEXTURE_FETCH_BARRIER_BIT);
+
+            terrainHiz_.BindUnit(env::bind::tex::CloudDetailNoise);
+            if (locHPass >= 0) glProgramUniform1i(hPid, locHPass, 1);
+            for (int lvl = 1; lvl < kTerrainHizLevels; ++lvl) {
+                const GLsizei sw    = terrainHiz_.LevelWidth(lvl - 1);
+                const GLsizei shLvl = terrainHiz_.LevelHeight(lvl - 1);
+                const GLsizei dw    = terrainHiz_.LevelWidth(lvl);
+                const GLsizei dh    = terrainHiz_.LevelHeight(lvl);
+                terrainHiz_.BindImage(env::bind::image::AtmoLutOut, GL_WRITE_ONLY, lvl);
+                if (locHSrcLvl >= 0) glProgramUniform1i(hPid, locHSrcLvl, lvl - 1);
+                if (locHSrcSize >= 0) glProgramUniform2i(hPid, locHSrcSize, sw, shLvl);
+                if (locHDstSize >= 0) glProgramUniform2i(hPid, locHDstSize, dw, dh);
+                terrainHizProg_->Dispatch(gpu::ShaderProgram::GroupCount(static_cast<GLuint>(dw), 8),
+                                          gpu::ShaderProgram::GroupCount(static_cast<GLuint>(dh), 8));
+                glMemoryBarrier(GL_SHADER_IMAGE_ACCESS_BARRIER_BIT | GL_TEXTURE_FETCH_BARRIER_BIT);
+            }
+            hizBuiltThisFrame = true;
+        }
+
+        const auto& msh      = SharedLighting().foliageMeshes;
+        const auto& con0     = foliageMeshes_.ConiferLod0();
+        const auto& con1     = foliageMeshes_.ConiferLod1();
+        const auto& broad0   = foliageMeshes_.Range(FoliageArchetype::Tree);
+        const auto& broad1   = foliageMeshes_.RangeLod1(FoliageArchetype::Tree);
+        const auto& shrub    = foliageMeshes_.Range(FoliageArchetype::Shrub);
+        const auto& rock     = foliageMeshes_.Range(FoliageArchetype::Rock);
+        const auto& imp      = foliageMeshes_.RangeLod2(FoliageArchetype::Tree);
+        const float impEnd   = std::max(foliageImpostorDistance_, 90.0f);
+        const float impStart = std::max(impEnd - 28.0f, 35.0f);
+        const glm::vec4 lodRanges(impEnd, impStart, impEnd, impStart);
+        const glm::vec4 maxDists(190.0f, 500.0f, foliageDrawDistance_, 0.0f);
+        const glm::vec4 fadeDist(impStart, impEnd, foliageDrawDistance_ * 0.86f, foliageDrawDistance_ - 50.0f);
+
+        // 2. Dispatch GPU culling & routage LOD par instance (arbres, buissons, rochers)
+        if (hasFoliagePass) {
+            std::array<DrawElementsIndirectCommand, kFoliageBucketCount> initCmds{};
+            auto setCmd = [&](std::size_t b, const FoliageMeshRange& r) {
+                initCmds[b] = {r.indexCount, 0u, r.firstIndex, r.baseVertex, kFoliageBucketBases[b]};
+            };
+            setCmd(0, con0);
+            setCmd(1, broad0);
+            setCmd(2, con1);
+            setCmd(3, broad1);
+            setCmd(4, shrub);
+            setCmd(5, rock);
+            setCmd(6, imp);
+            foliageVisibleCmds_.UploadSpan(std::span<const DrawElementsIndirectCommand>(initCmds));
+            glMemoryBarrier(GL_BUFFER_UPDATE_BARRIER_BIT | GL_SHADER_STORAGE_BARRIER_BIT);
+
+            const auto               rawPlanes = FrustumPlanes(ctx.environment.viewProj);
+            std::array<glm::vec4, 5> normPlanes{};
+            for (std::size_t i = 0; i < 5; ++i) {
+                const float invLen = 1.0f / std::max(glm::length(glm::vec3(rawPlanes[i])), 1e-6f);
+                normPlanes[i]      = rawPlanes[i] * invLen;
+            }
+
+            foliageCullProg_->Use();
+            const GLuint cPid          = foliageCullProg_->Id();
+            const GLint  locCOffset    = foliageCullProg_->UniformLocation("uChunkOffset");
+            GLint        locCPlanes    = foliageCullProg_->UniformLocation("uFrustumPlanes[0]");
+            if (locCPlanes < 0) locCPlanes = foliageCullProg_->UniformLocation("uFrustumPlanes");
+            const GLint  locCRanges    = foliageCullProg_->UniformLocation("uLodRanges");
+            const GLint  locCMaxDists  = foliageCullProg_->UniformLocation("uMaxDists");
+            const GLint  locCFirstArch = foliageCullProg_->UniformLocation("uFirstArch");
+            const GLint  locCUseHiz    = foliageCullProg_->UniformLocation("uUseHiz");
+            const GLint  locCHizSize   = foliageCullProg_->UniformLocation("uHizSize");
+            const GLint  locCHizMaxMip = foliageCullProg_->UniformLocation("uHizMaxMip");
+            GLint locCBases = foliageCullProg_->UniformLocation("uBucketBase[0]");
+            if (locCBases < 0) locCBases = foliageCullProg_->UniformLocation("uBucketBase");
+            GLint locCCaps = foliageCullProg_->UniformLocation("uBucketCap[0]");
+            if (locCCaps < 0) locCCaps = foliageCullProg_->UniformLocation("uBucketCap");
+
+            if (locCPlanes >= 0) glProgramUniform4fv(cPid, locCPlanes, 5, &normPlanes[0].x);
+            if (locCRanges >= 0) glProgramUniform4fv(cPid, locCRanges, 1, &lodRanges.x);
+            if (locCMaxDists >= 0) glProgramUniform4fv(cPid, locCMaxDists, 1, &maxDists.x);
+            if (locCUseHiz >= 0) glProgramUniform1i(cPid, locCUseHiz, hizBuiltThisFrame ? 1 : 0);
+            if (locCHizSize >= 0) {
+                glProgramUniform2f(cPid, locCHizSize, static_cast<float>(kTerrainHizWidth),
+                                   static_cast<float>(kTerrainHizHeight));
+            }
+            if (locCHizMaxMip >= 0) glProgramUniform1i(cPid, locCHizMaxMip, kTerrainHizLevels - 1);
+            if (hizBuiltThisFrame) terrainHiz_.BindUnit(env::bind::tex::CloudDetailNoise);
+            if (locCBases >= 0) {
+                glProgramUniform1uiv(cPid, locCBases, static_cast<GLsizei>(kFoliageBucketCount),
+                                     kFoliageBucketBases.data());
+            }
+            if (locCCaps >= 0) {
+                glProgramUniform1uiv(cPid, locCCaps, static_cast<GLsizei>(kFoliageBucketCount),
+                                     kFoliageBucketCaps.data());
+            }
+
+            foliageVisibleInstances_.BindBase(GL_SHADER_STORAGE_BUFFER, env::bind::ssbo::FoliageVisible);
+            foliageVisibleCmds_.BindBase(GL_SHADER_STORAGE_BUFFER, env::bind::ssbo::Dev2Scratch);
+
+            for (const DrawItem* item : foliageItems_) {
+                const ChunkGpuResources* res = Resources(ctx, *item);
+                if (!res) continue;
+                const bool isNear = (item->dist <= 540.0f);
+                glBindBufferBase(GL_SHADER_STORAGE_BUFFER, env::bind::ssbo::FoliageInstances,
+                                 res->foliageInstanceSSBO);
+                glBindBufferBase(GL_SHADER_STORAGE_BUFFER, env::bind::ssbo::FoliageIndirectCmds,
+                                 res->foliageIndirectCmdBuffer);
+                if (locCOffset >= 0) glProgramUniform3fv(cPid, locCOffset, 1, &item->offset.x);
+                if (locCFirstArch >= 0) glProgramUniform1i(cPid, locCFirstArch, isNear ? 1 : 2);
+                glDispatchCompute(40u, isNear ? 3u : 1u, 1u);
+                ++foliageChunksDrawn_;
+            }
+            glMemoryBarrier(GL_SHADER_STORAGE_BARRIER_BIT | GL_COMMAND_BARRIER_BIT);
+        }
+
+        // 3. Dispatch anneau d'herbe dynamique centré caméra (Early-Z, zéro discard)
+        if (hasGrassRingPass) {
+            if (grassRingCompProg_->Generation() != grassRingCompGen_) {
+                grassRingCompGen_    = grassRingCompProg_->Generation();
+                grassRingForceDirty_ = true;
+            }
+
+            const glm::vec3 camPos = glm::vec3(ctx.environment.cameraPosition);
+            const glm::vec3 camFwd = glm::normalize(glm::vec3(-ctx.environment.invView[2]));
+
+            grassCurrKeys_.clear();
+            grassCurrKeys_.reserve(grassRingChunks_.size());
+            for (const GrassChunkItem& gc : grassRingChunks_) {
+                grassCurrKeys_.push_back({gc.coord.x, gc.coord.y, gc.generation});
+            }
+
+            const bool dirty = grassRingForceDirty_ ||
+                               (glm::length(camPos - grassLastCamPos_) > 1.25f) ||
+                               (glm::dot(camFwd, grassLastCamFwd_) < 0.9985f) ||
+                               (ctx.renderOriginChunk != grassLastOriginChunk_) ||
+                               (grassRingRadius_ != grassLastRadius_) ||
+                               (grassRingDensity_ != grassLastDensity_) ||
+                               (grassCurrKeys_ != grassLastChunkKeys_);
+
+            if (dirty) {
+                std::array<DrawElementsIndirectCommand, kGrassRingBucketCount> initCmds{};
+                for (std::size_t b = 0; b < kGrassRingBucketCount; ++b) {
+                    const auto& gr = foliageMeshes_.GrassRingBucket(b);
+                    initCmds[b]    = {gr.indexCount, 0u, gr.firstIndex, gr.baseVertex, kGrassRingBucketBases[b]};
+                }
+                grassRingCmds_.UploadSpan(std::span<const DrawElementsIndirectCommand>(initCmds));
                 glMemoryBarrier(GL_BUFFER_UPDATE_BARRIER_BIT | GL_SHADER_STORAGE_BARRIER_BIT);
 
+                // Plans frustum normalisés pour test sphère-plan exact en compute.
                 const auto               rawPlanes = FrustumPlanes(ctx.environment.viewProj);
                 std::array<glm::vec4, 5> normPlanes{};
                 for (std::size_t i = 0; i < 5; ++i) {
@@ -596,380 +747,238 @@ public:
                     normPlanes[i]      = rawPlanes[i] * invLen;
                 }
 
-                const float     impEnd   = std::max(foliageImpostorDistance_, 90.0f);
-                const float     impStart = std::max(impEnd - 55.0f, 35.0f);
-                const glm::vec4 lodRanges(impEnd, impStart, impEnd, impStart);
-                const glm::vec4 maxDists(340.0f, 500.0f, foliageDrawDistance_, 0.0f);
+                const float lod0R = std::min(kGrassRingLod0Radius, grassRingRadius_ * 0.55f);
+                grassRingCompProg_->Use();
+                const GLuint gCid      = grassRingCompProg_->Id();
+                const GLint  locCoord  = grassRingCompProg_->UniformLocation("uChunkCoord");
+                const GLint  locOffset = grassRingCompProg_->UniformLocation("uChunkOffset");
+                const GLint  locMin    = grassRingCompProg_->UniformLocation("uCellMin");
+                const GLint  locMax    = grassRingCompProg_->UniformLocation("uCellMax");
+                const GLint  locCells  = grassRingCompProg_->UniformLocation("uCellsPerChunk");
+                const GLint  locLod    = grassRingCompProg_->UniformLocation("uLod");
+                const GLint  locParams = grassRingCompProg_->UniformLocation("uRingParams");
+                GLint        locBases  = grassRingCompProg_->UniformLocation("uBucketBase[0]");
+                if (locBases < 0) locBases = grassRingCompProg_->UniformLocation("uBucketBase");
+                GLint        locCaps   = grassRingCompProg_->UniformLocation("uBucketCap[0]");
+                if (locCaps < 0) locCaps = grassRingCompProg_->UniformLocation("uBucketCap");
+                GLint        locPlanes = grassRingCompProg_->UniformLocation("uFrustumPlanes[0]");
+                if (locPlanes < 0) locPlanes = grassRingCompProg_->UniformLocation("uFrustumPlanes");
+                const GLint  locGUseHiz    = grassRingCompProg_->UniformLocation("uUseHiz");
+                const GLint  locGHizSize   = grassRingCompProg_->UniformLocation("uHizSize");
+                const GLint  locGHizMaxMip = grassRingCompProg_->UniformLocation("uHizMaxMip");
 
-                // 1b. Pyramide Hi-Z conservatrice (MIN Reverse-Z) depuis Terrain+Cavernes (même frame, zéro pop)
-                const bool useHiz = hizOcclusionEnabled_ && terrainHizProg_ && terrainHizProg_->IsValid() &&
-                                    terrainHiz_.IsValid();
-                if (useHiz) {
-                    // Détacher le FBO avant de lire gbuffer_.Depth() comme texture dans la passe compute.
-                    glBindFramebuffer(GL_FRAMEBUFFER, 0);
-                    glMemoryBarrier(GL_FRAMEBUFFER_BARRIER_BIT | GL_TEXTURE_FETCH_BARRIER_BIT);
-
-                    terrainHizProg_->Use();
-                    const GLuint hPid        = terrainHizProg_->Id();
-                    const GLint  locHPass    = terrainHizProg_->UniformLocation("uPass");
-                    const GLint  locHSrcLvl  = terrainHizProg_->UniformLocation("uSrcLevel");
-                    const GLint  locHSrcSize = terrainHizProg_->UniformLocation("uSrcSize");
-                    const GLint  locHDstSize = terrainHizProg_->UniformLocation("uDstSize");
-
-                    gbuffer_.Depth().BindUnit(env::bind::tex::GBufferDepth);
-                    terrainHiz_.BindImage(env::bind::image::AtmoLutOut, GL_WRITE_ONLY, 0);
-                    if (locHPass >= 0) glProgramUniform1i(hPid, locHPass, 0);
-                    if (locHSrcLvl >= 0) glProgramUniform1i(hPid, locHSrcLvl, 0);
-                    if (locHSrcSize >= 0) glProgramUniform2i(hPid, locHSrcSize, gbuffer_.Width(), gbuffer_.Height());
-                    if (locHDstSize >= 0) glProgramUniform2i(hPid, locHDstSize, kTerrainHizWidth, kTerrainHizHeight);
-                    terrainHizProg_->Dispatch(gpu::ShaderProgram::GroupCount(static_cast<GLuint>(kTerrainHizWidth), 8),
-                                              gpu::ShaderProgram::GroupCount(static_cast<GLuint>(kTerrainHizHeight), 8));
-                    glMemoryBarrier(GL_SHADER_IMAGE_ACCESS_BARRIER_BIT | GL_TEXTURE_FETCH_BARRIER_BIT);
-
-                    terrainHiz_.BindUnit(env::bind::tex::CloudDetailNoise);
-                    if (locHPass >= 0) glProgramUniform1i(hPid, locHPass, 1);
-                    for (int lvl = 1; lvl < kTerrainHizLevels; ++lvl) {
-                        const GLsizei sw = terrainHiz_.LevelWidth(lvl - 1);
-                        const GLsizei shLvl = terrainHiz_.LevelHeight(lvl - 1);
-                        const GLsizei dw = terrainHiz_.LevelWidth(lvl);
-                        const GLsizei dh = terrainHiz_.LevelHeight(lvl);
-                        terrainHiz_.BindImage(env::bind::image::AtmoLutOut, GL_WRITE_ONLY, lvl);
-                        if (locHSrcLvl >= 0) glProgramUniform1i(hPid, locHSrcLvl, lvl - 1);
-                        if (locHSrcSize >= 0) glProgramUniform2i(hPid, locHSrcSize, sw, shLvl);
-                        if (locHDstSize >= 0) glProgramUniform2i(hPid, locHDstSize, dw, dh);
-                        terrainHizProg_->Dispatch(gpu::ShaderProgram::GroupCount(static_cast<GLuint>(dw), 8),
-                                                  gpu::ShaderProgram::GroupCount(static_cast<GLuint>(dh), 8));
-                        glMemoryBarrier(GL_SHADER_IMAGE_ACCESS_BARRIER_BIT | GL_TEXTURE_FETCH_BARRIER_BIT);
-                    }
-                    hizBuiltThisFrame = true;
+                if (locBases >= 0) {
+                    glProgramUniform1uiv(gCid, locBases, static_cast<GLsizei>(kGrassRingBucketCount),
+                                         kGrassRingBucketBases.data());
                 }
-
-                // 2. Dispatch GPU culling & routage LOD par instance (+ occlusion Hi-Z terrain)
-                foliageCullProg_->Use();
-                const GLuint cPid          = foliageCullProg_->Id();
-                const GLint  locCOffset    = foliageCullProg_->UniformLocation("uChunkOffset");
-                GLint        locCPlanes    = foliageCullProg_->UniformLocation("uFrustumPlanes[0]");
-                if (locCPlanes < 0) locCPlanes = foliageCullProg_->UniformLocation("uFrustumPlanes");
-                const GLint  locCRanges    = foliageCullProg_->UniformLocation("uLodRanges");
-                const GLint  locCMaxDists  = foliageCullProg_->UniformLocation("uMaxDists");
-                const GLint  locCFirstArch = foliageCullProg_->UniformLocation("uFirstArch");
-                const GLint  locCUseHiz    = foliageCullProg_->UniformLocation("uUseHiz");
-                const GLint  locCHizSize   = foliageCullProg_->UniformLocation("uHizSize");
-                const GLint  locCHizMaxMip = foliageCullProg_->UniformLocation("uHizMaxMip");
-                GLint locCBases = foliageCullProg_->UniformLocation("uBucketBase[0]");
-                if (locCBases < 0) locCBases = foliageCullProg_->UniformLocation("uBucketBase");
-                GLint locCCaps = foliageCullProg_->UniformLocation("uBucketCap[0]");
-                if (locCCaps < 0) locCCaps = foliageCullProg_->UniformLocation("uBucketCap");
-
-                if (locCPlanes >= 0) glProgramUniform4fv(cPid, locCPlanes, 5, &normPlanes[0].x);
-                if (locCRanges >= 0) glProgramUniform4fv(cPid, locCRanges, 1, &lodRanges.x);
-                if (locCMaxDists >= 0) glProgramUniform4fv(cPid, locCMaxDists, 1, &maxDists.x);
-                if (locCUseHiz >= 0) glProgramUniform1i(cPid, locCUseHiz, useHiz ? 1 : 0);
-                if (locCHizSize >= 0) {
-                    glProgramUniform2f(cPid, locCHizSize, static_cast<float>(kTerrainHizWidth),
+                if (locCaps >= 0) {
+                    glProgramUniform1uiv(gCid, locCaps, static_cast<GLsizei>(kGrassRingBucketCount),
+                                         kGrassRingBucketCaps.data());
+                }
+                if (locParams >= 0) {
+                    const glm::vec4 rParams(lod0R, grassRingRadius_, grassRingDensity_, 1350.0f);
+                    glProgramUniform4fv(gCid, locParams, 1, &rParams.x);
+                }
+                if (locPlanes >= 0) {
+                    glProgramUniform4fv(gCid, locPlanes, 5, &normPlanes[0].x);
+                }
+                if (locGUseHiz >= 0) glProgramUniform1i(gCid, locGUseHiz, hizBuiltThisFrame ? 1 : 0);
+                if (locGHizSize >= 0) {
+                    glProgramUniform2f(gCid, locGHizSize, static_cast<float>(kTerrainHizWidth),
                                        static_cast<float>(kTerrainHizHeight));
                 }
-                if (locCHizMaxMip >= 0) glProgramUniform1i(cPid, locCHizMaxMip, kTerrainHizLevels - 1);
-                if (useHiz) terrainHiz_.BindUnit(env::bind::tex::CloudDetailNoise);
-                if (locCBases >= 0) {
-                    glProgramUniform1uiv(cPid, locCBases, static_cast<GLsizei>(kFoliageBucketCount),
-                                         kFoliageBucketBases.data());
-                }
-                if (locCCaps >= 0) {
-                    glProgramUniform1uiv(cPid, locCCaps, static_cast<GLsizei>(kFoliageBucketCount),
-                                         kFoliageBucketCaps.data());
+                if (locGHizMaxMip >= 0) glProgramUniform1i(gCid, locGHizMaxMip, kTerrainHizLevels - 1);
+                if (hizBuiltThisFrame) terrainHiz_.BindUnit(env::bind::tex::CloudDetailNoise);
+
+                grassRingInstances_.BindBase(GL_SHADER_STORAGE_BUFFER, env::bind::ssbo::FoliageInstances);
+                grassRingCmds_.BindBase(GL_SHADER_STORAGE_BUFFER, env::bind::ssbo::FoliageIndirectCmds);
+
+                const int   lodCells[2] = {kGrassRingCellsLod0, kGrassRingCellsLod1};
+                const float lodRadii[2] = {lod0R * 1.15f + 4.0f, grassRingRadius_ * 1.12f + 4.0f};
+
+                for (const GrassChunkItem& gc : grassRingChunks_) {
+                    if (!ctx.registry.valid(gc.entity)) continue;
+                    const auto* res = ctx.registry.try_get<ChunkGpuResources>(gc.entity);
+                    if (!res || res->heightNormalTex == 0 || res->biomeHydroTex == 0) continue;
+
+                    glBindTextureUnit(env::bind::tex::HeightNormal, res->heightNormalTex);
+                    glBindTextureUnit(env::bind::tex::BiomeHydro, res->biomeHydroTex);
+                    if (locCoord >= 0) glProgramUniform2iv(gCid, locCoord, 1, &gc.coord.x);
+                    if (locOffset >= 0) glProgramUniform3fv(gCid, locOffset, 1, &gc.offset.x);
+
+                    for (int lod = 0; lod < 2; ++lod) {
+                        const int   cpc      = lodCells[lod];
+                        const float cellSize = kChunkSizeMeters / static_cast<float>(cpc);
+                        const float rad      = lodRadii[lod];
+                        const int   minX = std::clamp(
+                            static_cast<int>(std::floor((camPos.x - rad - gc.offset.x) / cellSize)), 0, cpc);
+                        const int   maxX = std::clamp(
+                            static_cast<int>(std::ceil((camPos.x + rad - gc.offset.x) / cellSize)), 0, cpc);
+                        const int   minZ = std::clamp(
+                            static_cast<int>(std::floor((camPos.z - rad - gc.offset.z) / cellSize)), 0, cpc);
+                        const int   maxZ = std::clamp(
+                            static_cast<int>(std::ceil((camPos.z + rad - gc.offset.z) / cellSize)), 0, cpc);
+                        if (minX >= maxX || minZ >= maxZ) continue;
+
+                        const glm::ivec2 cMin(minX, minZ);
+                        const glm::ivec2 cMax(maxX, maxZ);
+                        if (locMin >= 0) glProgramUniform2iv(gCid, locMin, 1, &cMin.x);
+                        if (locMax >= 0) glProgramUniform2iv(gCid, locMax, 1, &cMax.x);
+                        if (locCells >= 0) glProgramUniform1i(gCid, locCells, cpc);
+                        if (locLod >= 0) glProgramUniform1i(gCid, locLod, lod);
+
+                        glDispatchCompute(static_cast<GLuint>((maxX - minX + 7) / 8),
+                                          static_cast<GLuint>((maxZ - minZ + 7) / 8), 1u);
+                    }
                 }
 
-                foliageVisibleInstances_.BindBase(GL_SHADER_STORAGE_BUFFER, env::bind::ssbo::FoliageVisible);
-                foliageVisibleCmds_.BindBase(GL_SHADER_STORAGE_BUFFER, env::bind::ssbo::Dev2Scratch);
-
-                for (const DrawItem* item : foliageItems_) {
-                    const ChunkGpuResources* res = Resources(ctx, *item);
-                    if (!res) continue;
-                    const bool isNear = (item->dist <= 540.0f);
-                    glBindBufferBase(GL_SHADER_STORAGE_BUFFER, env::bind::ssbo::FoliageInstances,
-                                     res->foliageInstanceSSBO);
-                    glBindBufferBase(GL_SHADER_STORAGE_BUFFER, env::bind::ssbo::FoliageIndirectCmds,
-                                     res->foliageIndirectCmdBuffer);
-                    if (locCOffset >= 0) glProgramUniform3fv(cPid, locCOffset, 1, &item->offset.x);
-                    if (locCFirstArch >= 0) glProgramUniform1i(cPid, locCFirstArch, isNear ? 1 : 2);
-                    glDispatchCompute(40u, isNear ? 3u : 1u, 1u);
-                    ++foliageChunksDrawn_;
-                }
                 glMemoryBarrier(GL_SHADER_STORAGE_BARRIER_BIT | GL_COMMAND_BARRIER_BIT);
 
-                // Ré-attacher le G-Buffer après la passe Hi-Z et restaurer le viewport/profondeur.
-                if (useHiz) {
-                    gbuffer_.Bind();
-                    glEnable(GL_DEPTH_TEST);
-                    glDepthFunc(GL_GREATER);
-                    glDepthMask(GL_TRUE);
-                    glEnable(GL_FRAMEBUFFER_SRGB);
-                }
-
-                // 3. Tirage G-Buffer : transition directe LOD0 (3D) <-> Imposteur 2D (parité silhouette 1:1)
-                glDisable(GL_CULL_FACE);
-                const glm::vec4 fadeDist(impStart, impEnd, foliageDrawDistance_ * 0.86f, foliageDrawDistance_ - 50.0f);
-                SharedLighting().foliageMeshes.fadeDistances = fadeDist;
-
-                foliageProg_->Use();
-                foliageProg_->Set("uWindStrength", SharedLighting().windStrength);
-                foliageProg_->Set("uArchetypeHeights", msh.archHeights);
-                foliageProg_->Set("uFoliageFade", fadeDist);
-                const GLuint fPid = foliageProg_->Id();
-                if (const GLint loc = foliageProg_->UniformLocation("uArchetypeFromAsset"); loc >= 0) {
-                    glProgramUniform4uiv(fPid, loc, 1, &msh.fromAsset.x);
-                }
-                const GLint locFoliageOffset = foliageProg_->UniformLocation("uChunkOffset");
-                const GLint locIsImpostor    = foliageProg_->UniformLocation("uIsImpostor");
-                const GLint locLodStage      = foliageProg_->UniformLocation("uLodStage");
-                const GLint locLodRanges     = foliageProg_->UniformLocation("uLodRanges");
-                const GLint locBucketCap     = foliageProg_->UniformLocation("uBucketCap");
-                if (locFoliageOffset >= 0) {
-                    const glm::vec3 zeroOff(0.0f);
-                    glProgramUniform3fv(fPid, locFoliageOffset, 1, &zeroOff.x);
-                }
-                if (locLodRanges >= 0) glProgramUniform4fv(fPid, locLodRanges, 1, &lodRanges.x);
-
-                foliageVisibleInstances_.BindBase(GL_SHADER_STORAGE_BUFFER, env::bind::ssbo::FoliageInstances);
-                foliageMeshes_.Vao().Bind();
-                foliageVisibleCmds_.Bind(GL_DRAW_INDIRECT_BUFFER);
-
-                auto drawBucket = [&](std::size_t b) {
-                    if (locBucketCap >= 0) glProgramUniform1ui(fPid, locBucketCap, kFoliageBucketCaps[b]);
-                    const auto byteOffset = static_cast<std::uintptr_t>(b * sizeof(DrawElementsIndirectCommand));
-                    glMultiDrawElementsIndirect(GL_TRIANGLES, GL_UNSIGNED_INT,
-                                                reinterpret_cast<const void*>(byteOffset), 1, 0);
-                };
-
-                foliageMeshes_.BindAlbedoAtlas(env::bind::tex::FoliageAlbedoAtlas);
-                if (locIsImpostor >= 0) glProgramUniform1i(fPid, locIsImpostor, 0);
-
-                // LOD0 : Conifères + Feuillus
-                if (locLodStage >= 0) glProgramUniform1i(fPid, locLodStage, 0);
-                drawBucket(0);
-                drawBucket(1);
-
-                // Buissons/fougères (sans dither de LOD arbre)
-                if (locLodStage >= 0) glProgramUniform1i(fPid, locLodStage, -1);
-                drawBucket(4);
-
-                // Rochers opaques (shader dédié Early-Z sans discard)
-                {
-                    foliageRockProg_->Use();
-                    const GLuint rPid = foliageRockProg_->Id();
-                    foliageRockProg_->Set("uWindStrength", 0.0f);
-                    foliageRockProg_->Set("uArchetypeHeights", msh.archHeights);
-                    foliageRockProg_->Set("uFoliageFade", fadeDist);
-                    if (const GLint loc = foliageRockProg_->UniformLocation("uArchetypeFromAsset"); loc >= 0) {
-                        glProgramUniform4uiv(rPid, loc, 1, &msh.fromAsset.x);
-                    }
-                    if (const GLint loc = foliageRockProg_->UniformLocation("uChunkOffset"); loc >= 0) {
-                        const glm::vec3 zeroOff(0.0f);
-                        glProgramUniform3fv(rPid, loc, 1, &zeroOff.x);
-                    }
-                    if (const GLint loc = foliageRockProg_->UniformLocation("uIsImpostor"); loc >= 0) {
-                        glProgramUniform1i(rPid, loc, 0);
-                    }
-                    if (const GLint loc = foliageRockProg_->UniformLocation("uBucketCap"); loc >= 0) {
-                        glProgramUniform1ui(rPid, loc, kFoliageBucketCaps[5]);
-                    }
-                    const auto byteOffset = static_cast<std::uintptr_t>(5u * sizeof(DrawElementsIndirectCommand));
-                    glMultiDrawElementsIndirect(GL_TRIANGLES, GL_UNSIGNED_INT,
-                                                reinterpret_cast<const void*>(byteOffset), 1, 0);
-                    foliageProg_->Use();
-                }
-
-                // LOD2 : imposteurs hémi-octaédriques + enveloppe convexe serrée 8 sommets (4 espèces)
-                if (imp.indexCount > 0u) {
-                    foliageMeshes_.BindImpostorAtlas(env::bind::tex::FoliageAlbedoAtlas);
-                    foliageMeshes_.BindImpostorNormalAtlas(env::bind::tex::BlueNoise);
-                    if (locIsImpostor >= 0) glProgramUniform1i(fPid, locIsImpostor, 1);
-                    if (locLodStage >= 0) glProgramUniform1i(fPid, locLodStage, 2);
-                    if (const GLint locGrid = foliageProg_->UniformLocation("uImpostorGridSize"); locGrid >= 0) {
-                        glProgramUniform1i(fPid, locGrid, foliageMeshes_.ImpostorGridSize());
-                    }
-                    GLint locBounds = foliageProg_->UniformLocation("uImpostorBounds[0]");
-                    if (locBounds < 0) locBounds = foliageProg_->UniformLocation("uImpostorBounds");
-                    if (locBounds >= 0) {
-                        glProgramUniform4fv(fPid, locBounds, 4, &foliageMeshes_.ImpostorBounds()[0].x);
-                    }
-                    GLint locHulls = foliageProg_->UniformLocation("uImpostorHulls[0]");
-                    if (locHulls < 0) locHulls = foliageProg_->UniformLocation("uImpostorHulls");
-                    if (locHulls >= 0) {
-                        glProgramUniform2fv(fPid, locHulls, 32, &foliageMeshes_.ImpostorHulls()[0].x);
-                    }
-                    drawBucket(6);
-                }
+                grassLastCamPos_      = camPos;
+                grassLastCamFwd_      = camFwd;
+                grassLastOriginChunk_ = ctx.renderOriginChunk;
+                grassLastRadius_      = grassRingRadius_;
+                grassLastDensity_     = grassRingDensity_;
+                grassLastChunkKeys_   = grassCurrKeys_;
+                grassRingForceDirty_  = false;
             }
         }
 
-        // --- Passe anneau d'herbe dynamique centré caméra (Early-Z, zéro discard) ---
-        if (drawFoliage_ && grassRingEnabled_ && grassRingCompProg_ && grassRingCompProg_->IsValid() &&
-            grassRingProg_ && grassRingProg_->IsValid() && !grassRingChunks_.empty()) {
-            const auto& gr0 = foliageMeshes_.GrassRingLod0();
-            const auto& gr1 = foliageMeshes_.GrassRingLod1();
-            if (gr0.indexCount > 0u && gr1.indexCount > 0u) {
-                if (grassRingCompProg_->Generation() != grassRingCompGen_) {
-                    grassRingCompGen_    = grassRingCompProg_->Generation();
-                    grassRingForceDirty_ = true;
+        // Ré-attacher le G-Buffer après la passe Hi-Z et restaurer la profondeur/sRGB une seule fois.
+        if (useHiz) {
+            gbuffer_.Bind();
+            glEnable(GL_DEPTH_TEST);
+            glDepthFunc(GL_GREATER);
+            glDepthMask(GL_TRUE);
+            glEnable(GL_FRAMEBUFFER_SRGB);
+        }
+
+        if (hasFoliagePass || hasGrassRingPass) {
+            glDisable(GL_CULL_FACE);
+        }
+
+        // 4. Géométrie OPAQUE (Early-Z matériel actif) AVANT les feuillages alpha-test
+        // 4a. Rochers opaques (shader dédié Early-Z sans discard)
+        if (hasFoliagePass) {
+            SharedLighting().foliageMeshes.fadeDistances = fadeDist;
+            foliageVisibleInstances_.BindBase(GL_SHADER_STORAGE_BUFFER, env::bind::ssbo::FoliageInstances);
+            foliageMeshes_.Vao().Bind();
+            foliageVisibleCmds_.Bind(GL_DRAW_INDIRECT_BUFFER);
+
+            foliageRockProg_->Use();
+            const GLuint rPid = foliageRockProg_->Id();
+            foliageRockProg_->Set("uWindStrength", 0.0f);
+            foliageRockProg_->Set("uArchetypeHeights", msh.archHeights);
+            foliageRockProg_->Set("uFoliageFade", fadeDist);
+            if (const GLint loc = foliageRockProg_->UniformLocation("uArchetypeFromAsset"); loc >= 0) {
+                glProgramUniform4uiv(rPid, loc, 1, &msh.fromAsset.x);
+            }
+            if (const GLint loc = foliageRockProg_->UniformLocation("uChunkOffset"); loc >= 0) {
+                const glm::vec3 zeroOff(0.0f);
+                glProgramUniform3fv(rPid, loc, 1, &zeroOff.x);
+            }
+            if (const GLint loc = foliageRockProg_->UniformLocation("uIsImpostor"); loc >= 0) {
+                glProgramUniform1i(rPid, loc, 0);
+            }
+            if (const GLint loc = foliageRockProg_->UniformLocation("uBucketCap"); loc >= 0) {
+                glProgramUniform1ui(rPid, loc, kFoliageBucketCaps[5]);
+            }
+            const auto byteOffset = static_cast<std::uintptr_t>(5u * sizeof(DrawElementsIndirectCommand));
+            glMultiDrawElementsIndirect(GL_TRIANGLES, GL_UNSIGNED_INT,
+                                        reinterpret_cast<const void*>(byteOffset), 1, 0);
+        }
+
+        // 4b. Anneau d'herbe dynamique (1 appel indirect, 4 espèces LOD0 + LOD1, Early-Z actif)
+        if (hasGrassRingPass) {
+            const float     lod0R = std::min(kGrassRingLod0Radius, grassRingRadius_ * 0.55f);
+            const glm::vec4 fadeParams(lod0R * 0.50f, lod0R * 0.92f, 14.0f, 28.0f);
+            grassRingProg_->Use();
+            const GLuint gPid = grassRingProg_->Id();
+            grassRingProg_->Set("uWindStrength", SharedLighting().windStrength);
+            grassRingProg_->Set("uGrassFadeParams", fadeParams);
+            GLint locGBases = grassRingProg_->UniformLocation("uBucketBase[0]");
+            if (locGBases < 0) locGBases = grassRingProg_->UniformLocation("uBucketBase");
+            GLint locGCaps  = grassRingProg_->UniformLocation("uBucketCap[0]");
+            if (locGCaps < 0) locGCaps = grassRingProg_->UniformLocation("uBucketCap");
+            if (locGBases >= 0) {
+                glProgramUniform1uiv(gPid, locGBases, static_cast<GLsizei>(kGrassRingBucketCount),
+                                     kGrassRingBucketBases.data());
+            }
+            if (locGCaps >= 0) {
+                glProgramUniform1uiv(gPid, locGCaps, static_cast<GLsizei>(kGrassRingBucketCount),
+                                     kGrassRingBucketCaps.data());
+            }
+            grassRingInstances_.BindBase(GL_SHADER_STORAGE_BUFFER, env::bind::ssbo::FoliageInstances);
+            foliageMeshes_.Vao().Bind();
+            grassRingCmds_.Bind(GL_DRAW_INDIRECT_BUFFER);
+            glMultiDrawElementsIndirect(GL_TRIANGLES, GL_UNSIGNED_INT, nullptr,
+                                        static_cast<GLsizei>(kGrassRingBucketCount), 0);
+        }
+
+        // 5. Géométrie ALPHA-TEST (arbres LOD0, buissons, imposteurs LOD2) rejetée derrière rochers/herbe
+        if (hasFoliagePass) {
+            foliageProg_->Use();
+            foliageProg_->Set("uWindStrength", SharedLighting().windStrength);
+            foliageProg_->Set("uArchetypeHeights", msh.archHeights);
+            foliageProg_->Set("uFoliageFade", fadeDist);
+            const GLuint fPid = foliageProg_->Id();
+            if (const GLint loc = foliageProg_->UniformLocation("uArchetypeFromAsset"); loc >= 0) {
+                glProgramUniform4uiv(fPid, loc, 1, &msh.fromAsset.x);
+            }
+            const GLint locFoliageOffset = foliageProg_->UniformLocation("uChunkOffset");
+            const GLint locIsImpostor    = foliageProg_->UniformLocation("uIsImpostor");
+            const GLint locLodStage      = foliageProg_->UniformLocation("uLodStage");
+            const GLint locLodRanges     = foliageProg_->UniformLocation("uLodRanges");
+            const GLint locBucketCap     = foliageProg_->UniformLocation("uBucketCap");
+            if (locFoliageOffset >= 0) {
+                const glm::vec3 zeroOff(0.0f);
+                glProgramUniform3fv(fPid, locFoliageOffset, 1, &zeroOff.x);
+            }
+            if (locLodRanges >= 0) glProgramUniform4fv(fPid, locLodRanges, 1, &lodRanges.x);
+
+            foliageVisibleInstances_.BindBase(GL_SHADER_STORAGE_BUFFER, env::bind::ssbo::FoliageInstances);
+            foliageMeshes_.Vao().Bind();
+            foliageVisibleCmds_.Bind(GL_DRAW_INDIRECT_BUFFER);
+
+            auto drawBucket = [&](std::size_t b) {
+                if (locBucketCap >= 0) glProgramUniform1ui(fPid, locBucketCap, kFoliageBucketCaps[b]);
+                const auto byteOffset = static_cast<std::uintptr_t>(b * sizeof(DrawElementsIndirectCommand));
+                glMultiDrawElementsIndirect(GL_TRIANGLES, GL_UNSIGNED_INT,
+                                            reinterpret_cast<const void*>(byteOffset), 1, 0);
+            };
+
+            foliageMeshes_.BindAlbedoAtlas(env::bind::tex::FoliageAlbedoAtlas);
+            if (locIsImpostor >= 0) glProgramUniform1i(fPid, locIsImpostor, 0);
+
+            // LOD0 : Conifères + Feuillus
+            if (locLodStage >= 0) glProgramUniform1i(fPid, locLodStage, 0);
+            drawBucket(0);
+            drawBucket(1);
+
+            // Buissons/fougères (sans dither de LOD arbre)
+            if (locLodStage >= 0) glProgramUniform1i(fPid, locLodStage, -1);
+            drawBucket(4);
+
+            // LOD2 : imposteurs hémi-octaédriques + enveloppe convexe serrée 8 sommets (4 espèces)
+            if (imp.indexCount > 0u) {
+                foliageMeshes_.BindImpostorAtlas(env::bind::tex::FoliageAlbedoAtlas);
+                foliageMeshes_.BindImpostorNormalAtlas(env::bind::tex::BlueNoise);
+                if (locIsImpostor >= 0) glProgramUniform1i(fPid, locIsImpostor, 1);
+                if (locLodStage >= 0) glProgramUniform1i(fPid, locLodStage, 2);
+                if (const GLint locGrid = foliageProg_->UniformLocation("uImpostorGridSize"); locGrid >= 0) {
+                    glProgramUniform1i(fPid, locGrid, foliageMeshes_.ImpostorGridSize());
                 }
-
-                const glm::vec3 camPos = glm::vec3(ctx.environment.cameraPosition);
-                const glm::vec3 camFwd = glm::normalize(glm::vec3(-ctx.environment.invView[2]));
-
-                grassCurrKeys_.clear();
-                grassCurrKeys_.reserve(grassRingChunks_.size());
-                for (const GrassChunkItem& gc : grassRingChunks_) {
-                    grassCurrKeys_.push_back({gc.coord.x, gc.coord.y, gc.generation});
+                GLint locBounds = foliageProg_->UniformLocation("uImpostorBounds[0]");
+                if (locBounds < 0) locBounds = foliageProg_->UniformLocation("uImpostorBounds");
+                if (locBounds >= 0) {
+                    glProgramUniform4fv(fPid, locBounds, 4, &foliageMeshes_.ImpostorBounds()[0].x);
                 }
-
-                const bool dirty = grassRingForceDirty_ ||
-                                   (glm::length(camPos - grassLastCamPos_) > 1.25f) ||
-                                   (glm::dot(camFwd, grassLastCamFwd_) < 0.9985f) ||
-                                   (ctx.renderOriginChunk != grassLastOriginChunk_) ||
-                                   (grassRingRadius_ != grassLastRadius_) ||
-                                   (grassRingDensity_ != grassLastDensity_) ||
-                                   (grassCurrKeys_ != grassLastChunkKeys_);
-
-                if (dirty) {
-                    std::array<DrawElementsIndirectCommand, kGrassRingBucketCount> initCmds{};
-                    for (std::size_t b = 0; b < kGrassRingBucketCount; ++b) {
-                        const auto& gr = foliageMeshes_.GrassRingBucket(b);
-                        initCmds[b]    = {gr.indexCount, 0u, gr.firstIndex, gr.baseVertex, kGrassRingBucketBases[b]};
-                    }
-                    grassRingCmds_.UploadSpan(std::span<const DrawElementsIndirectCommand>(initCmds));
-                    glMemoryBarrier(GL_BUFFER_UPDATE_BARRIER_BIT | GL_SHADER_STORAGE_BARRIER_BIT);
-
-                    // Plans frustum normalisés pour test sphère-plan exact en compute.
-                    const auto                rawPlanes = FrustumPlanes(ctx.environment.viewProj);
-                    std::array<glm::vec4, 5>  normPlanes{};
-                    for (std::size_t i = 0; i < 5; ++i) {
-                        const float invLen = 1.0f / std::max(glm::length(glm::vec3(rawPlanes[i])), 1e-6f);
-                        normPlanes[i]      = rawPlanes[i] * invLen;
-                    }
-
-                    const float lod0R = std::min(kGrassRingLod0Radius, grassRingRadius_ * 0.55f);
-                    grassRingCompProg_->Use();
-                    const GLuint gCid      = grassRingCompProg_->Id();
-                    const GLint  locCoord  = grassRingCompProg_->UniformLocation("uChunkCoord");
-                    const GLint  locOffset = grassRingCompProg_->UniformLocation("uChunkOffset");
-                    const GLint  locMin    = grassRingCompProg_->UniformLocation("uCellMin");
-                    const GLint  locMax    = grassRingCompProg_->UniformLocation("uCellMax");
-                    const GLint  locCells  = grassRingCompProg_->UniformLocation("uCellsPerChunk");
-                    const GLint  locLod    = grassRingCompProg_->UniformLocation("uLod");
-                    const GLint  locParams = grassRingCompProg_->UniformLocation("uRingParams");
-                    GLint        locBases  = grassRingCompProg_->UniformLocation("uBucketBase[0]");
-                    if (locBases < 0) locBases = grassRingCompProg_->UniformLocation("uBucketBase");
-                    GLint        locCaps   = grassRingCompProg_->UniformLocation("uBucketCap[0]");
-                    if (locCaps < 0) locCaps = grassRingCompProg_->UniformLocation("uBucketCap");
-                    GLint        locPlanes = grassRingCompProg_->UniformLocation("uFrustumPlanes[0]");
-                    if (locPlanes < 0) locPlanes = grassRingCompProg_->UniformLocation("uFrustumPlanes");
-                    const GLint  locGUseHiz    = grassRingCompProg_->UniformLocation("uUseHiz");
-                    const GLint  locGHizSize   = grassRingCompProg_->UniformLocation("uHizSize");
-                    const GLint  locGHizMaxMip = grassRingCompProg_->UniformLocation("uHizMaxMip");
-
-                    if (locBases >= 0) {
-                        glProgramUniform1uiv(gCid, locBases, static_cast<GLsizei>(kGrassRingBucketCount),
-                                             kGrassRingBucketBases.data());
-                    }
-                    if (locCaps >= 0) {
-                        glProgramUniform1uiv(gCid, locCaps, static_cast<GLsizei>(kGrassRingBucketCount),
-                                             kGrassRingBucketCaps.data());
-                    }
-                    if (locParams >= 0) {
-                        const glm::vec4 rParams(lod0R, grassRingRadius_, grassRingDensity_, 1350.0f);
-                        glProgramUniform4fv(gCid, locParams, 1, &rParams.x);
-                    }
-                    if (locPlanes >= 0) {
-                        glProgramUniform4fv(gCid, locPlanes, 5, &normPlanes[0].x);
-                    }
-                    if (locGUseHiz >= 0) glProgramUniform1i(gCid, locGUseHiz, hizBuiltThisFrame ? 1 : 0);
-                    if (locGHizSize >= 0) {
-                        glProgramUniform2f(gCid, locGHizSize, static_cast<float>(kTerrainHizWidth),
-                                           static_cast<float>(kTerrainHizHeight));
-                    }
-                    if (locGHizMaxMip >= 0) glProgramUniform1i(gCid, locGHizMaxMip, kTerrainHizLevels - 1);
-                    if (hizBuiltThisFrame) terrainHiz_.BindUnit(env::bind::tex::CloudDetailNoise);
-
-                    grassRingInstances_.BindBase(GL_SHADER_STORAGE_BUFFER, env::bind::ssbo::FoliageInstances);
-                    grassRingCmds_.BindBase(GL_SHADER_STORAGE_BUFFER, env::bind::ssbo::FoliageIndirectCmds);
-
-                    const int   lodCells[2]  = {kGrassRingCellsLod0, kGrassRingCellsLod1};
-                    const float lodRadii[2]  = {lod0R * 1.15f + 4.0f, grassRingRadius_ * 1.12f + 4.0f};
-
-                    for (const GrassChunkItem& gc : grassRingChunks_) {
-                        if (!ctx.registry.valid(gc.entity)) continue;
-                        const auto* res = ctx.registry.try_get<ChunkGpuResources>(gc.entity);
-                        if (!res || res->heightNormalTex == 0 || res->biomeHydroTex == 0) continue;
-
-                        glBindTextureUnit(env::bind::tex::HeightNormal, res->heightNormalTex);
-                        glBindTextureUnit(env::bind::tex::BiomeHydro, res->biomeHydroTex);
-                        if (locCoord >= 0) glProgramUniform2iv(gCid, locCoord, 1, &gc.coord.x);
-                        if (locOffset >= 0) glProgramUniform3fv(gCid, locOffset, 1, &gc.offset.x);
-
-                        for (int lod = 0; lod < 2; ++lod) {
-                            const int   cpc      = lodCells[lod];
-                            const float cellSize = kChunkSizeMeters / static_cast<float>(cpc);
-                            const float rad      = lodRadii[lod];
-                            const int   minX = std::clamp(
-                                static_cast<int>(std::floor((camPos.x - rad - gc.offset.x) / cellSize)), 0, cpc);
-                            const int   maxX = std::clamp(
-                                static_cast<int>(std::ceil((camPos.x + rad - gc.offset.x) / cellSize)), 0, cpc);
-                            const int   minZ = std::clamp(
-                                static_cast<int>(std::floor((camPos.z - rad - gc.offset.z) / cellSize)), 0, cpc);
-                            const int   maxZ = std::clamp(
-                                static_cast<int>(std::ceil((camPos.z + rad - gc.offset.z) / cellSize)), 0, cpc);
-                            if (minX >= maxX || minZ >= maxZ) continue;
-
-                            const glm::ivec2 cMin(minX, minZ);
-                            const glm::ivec2 cMax(maxX, maxZ);
-                            if (locMin >= 0) glProgramUniform2iv(gCid, locMin, 1, &cMin.x);
-                            if (locMax >= 0) glProgramUniform2iv(gCid, locMax, 1, &cMax.x);
-                            if (locCells >= 0) glProgramUniform1i(gCid, locCells, cpc);
-                            if (locLod >= 0) glProgramUniform1i(gCid, locLod, lod);
-
-                            glDispatchCompute(static_cast<GLuint>((maxX - minX + 7) / 8),
-                                              static_cast<GLuint>((maxZ - minZ + 7) / 8), 1u);
-                        }
-                    }
-
-                    glMemoryBarrier(GL_SHADER_STORAGE_BARRIER_BIT | GL_COMMAND_BARRIER_BIT);
-
-                    grassLastCamPos_      = camPos;
-                    grassLastCamFwd_      = camFwd;
-                    grassLastOriginChunk_ = ctx.renderOriginChunk;
-                    grassLastRadius_      = grassRingRadius_;
-                    grassLastDensity_     = grassRingDensity_;
-                    grassLastChunkKeys_   = grassCurrKeys_;
-                    grassRingForceDirty_  = false;
+                GLint locHulls = foliageProg_->UniformLocation("uImpostorHulls[0]");
+                if (locHulls < 0) locHulls = foliageProg_->UniformLocation("uImpostorHulls");
+                if (locHulls >= 0) {
+                    glProgramUniform2fv(fPid, locHulls, 32, &foliageMeshes_.ImpostorHulls()[0].x);
                 }
-
-                // 1 seul appel glMultiDrawElementsIndirect (4 espèces LOD0 + LOD1), zéro discard, Early-Z actif
-                const float lod0R = std::min(kGrassRingLod0Radius, grassRingRadius_ * 0.55f);
-                const glm::vec4 fadeParams(lod0R * 0.50f, lod0R * 0.92f, 14.0f, 28.0f);
-                glDisable(GL_CULL_FACE);
-                grassRingProg_->Use();
-                const GLuint gPid = grassRingProg_->Id();
-                grassRingProg_->Set("uWindStrength", SharedLighting().windStrength);
-                grassRingProg_->Set("uGrassFadeParams", fadeParams);
-                GLint locGBases = grassRingProg_->UniformLocation("uBucketBase[0]");
-                if (locGBases < 0) locGBases = grassRingProg_->UniformLocation("uBucketBase");
-                GLint locGCaps  = grassRingProg_->UniformLocation("uBucketCap[0]");
-                if (locGCaps < 0) locGCaps = grassRingProg_->UniformLocation("uBucketCap");
-                if (locGBases >= 0) {
-                    glProgramUniform1uiv(gPid, locGBases, static_cast<GLsizei>(kGrassRingBucketCount),
-                                         kGrassRingBucketBases.data());
-                }
-                if (locGCaps >= 0) {
-                    glProgramUniform1uiv(gPid, locGCaps, static_cast<GLsizei>(kGrassRingBucketCount),
-                                         kGrassRingBucketCaps.data());
-                }
-                grassRingInstances_.BindBase(GL_SHADER_STORAGE_BUFFER, env::bind::ssbo::FoliageInstances);
-                foliageMeshes_.Vao().Bind();
-                grassRingCmds_.Bind(GL_DRAW_INDIRECT_BUFFER);
-                glMultiDrawElementsIndirect(GL_TRIANGLES, GL_UNSIGNED_INT, nullptr,
-                                            static_cast<GLsizei>(kGrassRingBucketCount), 0);
+                drawBucket(6);
             }
         }
 
@@ -1120,6 +1129,7 @@ private:
         const auto& l1Rock  = foliageMeshes_.RangeLod1(FoliageArchetype::Rock);
         const auto& l2Tree  = foliageMeshes_.RangeLod2(FoliageArchetype::Tree);
         const auto& con0    = foliageMeshes_.ConiferLod0();
+        const auto& con1    = foliageMeshes_.ConiferLod1();
         const auto& conPrx  = foliageMeshes_.ConiferShadowProxy();
         const auto& brdPrx  = foliageMeshes_.BroadShadowProxy();
 
@@ -1138,6 +1148,9 @@ private:
         dst.coniferLod0IndexCount  = con0.indexCount;
         dst.coniferLod0FirstIndex  = con0.firstIndex;
         dst.coniferLod0BaseVertex  = con0.baseVertex;
+        dst.coniferLod1IndexCount  = con1.indexCount;
+        dst.coniferLod1FirstIndex  = con1.firstIndex;
+        dst.coniferLod1BaseVertex  = con1.baseVertex;
         dst.coniferProxyIndexCount = conPrx.indexCount;
         dst.coniferProxyFirstIndex = conPrx.firstIndex;
         dst.coniferProxyBaseVertex = conPrx.baseVertex;
@@ -1224,11 +1237,11 @@ private:
     bool  drawCaves_             = true;
     bool  drawFoliage_           = true;
     bool  wireframe_             = false;
-    int   terrainGridResolution_ = 128;
-    float lodDistances_[3]       = {384.0f, 1024.0f, 2560.0f};
+    int   terrainGridResolution_ = 96;
+    float lodDistances_[3]       = {220.0f, 640.0f, 1600.0f};
     float skirtDepth_            = 28.0f;
     float foliageDrawDistance_     = 3600.0f;
-    float foliageImpostorDistance_ = 190.0f;
+    float foliageImpostorDistance_ = 160.0f;
     bool  hizOcclusionEnabled_     = true;
     bool  grassRingEnabled_      = true;
     float grassRingRadius_       = 110.0f;

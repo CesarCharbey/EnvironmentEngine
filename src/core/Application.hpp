@@ -126,6 +126,8 @@ private:
 
     // --- Viewport / entrées -----------------------------------------------------------
     glm::ivec2 viewportSize_{1280, 720};
+    bool       autoRenderScale_ = true;
+    float      renderScale_     = 1.0f;
     bool       viewportHovered_ = false;
     bool       capturingMouse_  = false;
     double     lastCursorX_     = 0.0;

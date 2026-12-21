@@ -172,24 +172,9 @@ public:
             glMemoryBarrier(GL_SHADER_IMAGE_ACCESS_BARRIER_BIT | GL_TEXTURE_FETCH_BARRIER_BIT);
         }
 
-        // 4. Upsample & débruitage bilatéral conjoint plein écran
-        {
-            const gpu::ShaderProgram& p = *bilateralProg_;
-            bb.BindTexture(env::bb::GBufferNormal, tex::GBufferNormal);
-            hizDepth_.BindUnit(tex::CloudDetailNoise);
-            historyHalf_[currIdx].BindUnit(tex::FoliageAlbedoAtlas);
-            depthHalf_[currIdx].BindUnit(tex::TerrainMaterialArray);
-            finalFull_.BindImage(img::AtmoLutOut, GL_WRITE_ONLY, 0);
-
-            p.Set("uFullSize", glm::ivec2(width_, height_));
-            p.Set("uHalfSize", glm::ivec2(halfWidth_, halfHeight_));
-            p.Dispatch(gpu::ShaderProgram::GroupCount(static_cast<GLuint>(width_), 8),
-                       gpu::ShaderProgram::GroupCount(static_cast<GLuint>(height_), 8));
-            glMemoryBarrier(GL_SHADER_IMAGE_ACCESS_BARRIER_BIT | GL_TEXTURE_FETCH_BARRIER_BIT);
-        }
-
-        // 5. VXGI demi-résolution + upsample bilatéral conjoint (réutilise ssilvb_bilateral.comp)
+        // 4. VXGI demi-résolution (avant l'upsample bilatéral fusionné)
         sh.vxgiHalfValid = false;
+        bool vxgiTraced  = false;
         if (sh.voxelGI && sh.voxelAvailable && vxgiHalfProg_ && vxgiHalfProg_->IsValid() &&
             vxgiHalf_.IsValid() && vxgiFull_.IsValid()) {
             // flags1.z vaut 1 ici (sh.vxgiHalfValid == false) afin que vxgi_half.comp trace les 5 cônes.
@@ -205,20 +190,29 @@ public:
             vp.Dispatch(gpu::ShaderProgram::GroupCount(static_cast<GLuint>(halfWidth_), 8),
                         gpu::ShaderProgram::GroupCount(static_cast<GLuint>(halfHeight_), 8));
             glMemoryBarrier(GL_SHADER_IMAGE_ACCESS_BARRIER_BIT | GL_TEXTURE_FETCH_BARRIER_BIT);
+            vxgiTraced = true;
+        }
 
-            const gpu::ShaderProgram& bp = *bilateralProg_;
+        // 5. Upsample & débruitage bilatéral conjoint plein écran (SSILVB + VXGI en 1 seule passe)
+        {
+            const gpu::ShaderProgram& p = *bilateralProg_;
             bb.BindTexture(env::bb::GBufferNormal, tex::GBufferNormal);
             hizDepth_.BindUnit(tex::CloudDetailNoise);
-            vxgiHalf_.BindUnit(tex::FoliageAlbedoAtlas);
+            historyHalf_[currIdx].BindUnit(tex::FoliageAlbedoAtlas);
             depthHalf_[currIdx].BindUnit(tex::TerrainMaterialArray);
-            vxgiFull_.BindImage(img::AtmoLutOut, GL_WRITE_ONLY, 0);
+            vxgiHalf_.BindUnit(tex::BlueNoise);
+            finalFull_.BindImage(img::AtmoLutOut, GL_WRITE_ONLY, 0);
+            vxgiFull_.BindImage(img::IblOut, GL_WRITE_ONLY, 0);
 
-            bp.Set("uFullSize", glm::ivec2(width_, height_));
-            bp.Set("uHalfSize", glm::ivec2(halfWidth_, halfHeight_));
-            bp.Dispatch(gpu::ShaderProgram::GroupCount(static_cast<GLuint>(width_), 8),
-                        gpu::ShaderProgram::GroupCount(static_cast<GLuint>(height_), 8));
+            p.Set("uFullSize", glm::ivec2(width_, height_));
+            p.Set("uHalfSize", glm::ivec2(halfWidth_, halfHeight_));
+            p.Set("uUpsampleVxgi", vxgiTraced ? 1 : 0);
+            p.Dispatch(gpu::ShaderProgram::GroupCount(static_cast<GLuint>(width_), 8),
+                       gpu::ShaderProgram::GroupCount(static_cast<GLuint>(height_), 8));
             glMemoryBarrier(GL_SHADER_IMAGE_ACCESS_BARRIER_BIT | GL_TEXTURE_FETCH_BARRIER_BIT);
+        }
 
+        if (vxgiTraced) {
             sh.vxgiHalfTex   = vxgiFull_.Id();
             sh.vxgiHalfValid = true;
             sh.vxgiHalfFrame = ctx.time.frameIndex;

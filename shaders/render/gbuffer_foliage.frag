@@ -134,7 +134,7 @@ void main() {
         vec2 padUv      = mix(vec2(2.0 / 64.0), vec2(62.0 / 64.0), uvLocal);
 
         vec4  nSample;
-        float blend1Tap = smoothstep(460.0, 620.0, fsIn.impDistCam);
+        float blend1Tap = smoothstep(220.0, 320.0, fsIn.impDistCam);
         vec2  domCell   = fsIn.impCell0;
         vec3  domMask   = vec3(1.0, 0.0, 0.0);
         if (fsIn.impWeights.y >= fsIn.impWeights.x && fsIn.impWeights.y >= fsIn.impWeights.z) {

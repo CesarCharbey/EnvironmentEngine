@@ -349,11 +349,18 @@ PbrSample SampleBiomeGroundPbr(sampler2DArray texArr, int biome, vec2 absXZ, vec
     if (biome == BIOME_FOREST) {
         PbrSample f = SamplePlanarPbr(texArr, MAT_FOREST, absXZ, dPosX_xz, dPosY_xz, surfN, tileSize, distMeters, normalStrength);
         f.albedo *= mix(vec3(0.86, 0.92, 0.72), vec3(0.60, 1.06, 0.44), lush);
-        float leafPatch = smoothstep(0.34, 0.78, macro) * 0.58;
-        if (leafPatch > 0.04) {
+        float leafPatch   = smoothstep(0.34, 0.78, macro) * 0.58;
+        float leafTexFade = 1.0 - smoothstep(65.0, 105.0, distMeters);
+        float leafTexW    = leafPatch * leafTexFade;
+        if (leafTexW > 0.04) {
             PbrSample l = SamplePlanarPbr(texArr, MAT_LEAVES, absXZ, dPosX_xz, dPosY_xz, surfN, tileSize * 0.85, distMeters, normalStrength);
             l.albedo *= vec3(0.56, 0.66, 0.40);
-            f = BlendPbrHeight(f, l, leafPatch, 0.25);
+            f = BlendPbrHeight(f, l, leafTexW, 0.25);
+        }
+        float leafTintW = leafPatch * (1.0 - leafTexFade);
+        if (leafTintW > 0.01) {
+            f.albedo    = mix(f.albedo, f.albedo * vec3(0.76, 0.72, 0.56), leafTintW * 0.55);
+            f.roughness = mix(f.roughness, 0.92, leafTintW * 0.35);
         }
         // Ombre ambiante naturelle sous la canopée dense (type Chlorophyll Engine)
         float canopyShade = smoothstep(0.28, 0.76, PbrValueNoise(absXZ * 0.011) * 0.68 + PbrValueNoise(absXZ * 0.029 + vec2(37.2, -19.4)) * 0.32);
@@ -382,11 +389,18 @@ PbrSample SampleBiomeGroundPbr(sampler2DArray texArr, int biome, vec2 absXZ, vec
     if (biome == BIOME_JUNGLE) {
         PbrSample f = SamplePlanarPbr(texArr, MAT_FOREST, absXZ, dPosX_xz, dPosY_xz, surfN, tileSize, distMeters, normalStrength);
         f.albedo *= mix(vec3(0.76, 0.98, 0.68), vec3(0.54, 1.12, 0.44), lush);
-        float leafW = smoothstep(0.32, 0.78, macro) * 0.56;
-        if (leafW > 0.04) {
+        float leafW       = smoothstep(0.32, 0.78, macro) * 0.56;
+        float leafTexFade = 1.0 - smoothstep(65.0, 105.0, distMeters);
+        float leafTexW    = leafW * leafTexFade;
+        if (leafTexW > 0.04) {
             PbrSample l = SamplePlanarPbr(texArr, MAT_LEAVES, absXZ, dPosX_xz, dPosY_xz, surfN, tileSize * 0.9, distMeters, normalStrength);
             l.albedo *= vec3(0.54, 0.72, 0.42);
-            f = BlendPbrHeight(f, l, leafW, 0.28);
+            f = BlendPbrHeight(f, l, leafTexW, 0.28);
+        }
+        float leafTintW = leafW * (1.0 - leafTexFade);
+        if (leafTintW > 0.01) {
+            f.albedo    = mix(f.albedo, f.albedo * vec3(0.74, 0.78, 0.56), leafTintW * 0.55);
+            f.roughness = mix(f.roughness, 0.90, leafTintW * 0.35);
         }
         float canopyShadeJ = smoothstep(0.24, 0.74, PbrValueNoise(absXZ * 0.011) * 0.68 + PbrValueNoise(absXZ * 0.029 + vec2(37.2, -19.4)) * 0.32);
         f.albedo *= mix(1.0, 0.60, canopyShadeJ * 0.85);
@@ -446,88 +460,101 @@ TerrainMaterial EvaluateTerrainPbr(sampler2DArray texArr, sampler2D heightNormal
     vec3  absPos      = worldPos + vec3(originShift.x, 0.0, originShift.y);
     float macro       = TerrainMacroFbm(absPos.xz * 0.35);
 
-    // 1. Courbure locale du terrain (±3 m, désactivée au-delà de 240 m) -> creux sombres & arêtes pierreuses
-    float curvFade   = 1.0 - smoothstep(160.0, 240.0, distMeters);
+    float slope       = 1.0 - N.y;
+    float cliffMask   = smoothstep(0.24, 0.45, slope);
+    ivec2 bhSize      = textureSize(biomeHydro, 0);
+    int   centerBiome = BiomeAt(biomeHydro, ivec2(clamp(uv, 0.0, 0.9999) * vec2(bhSize)));
+
     float ridgeMask  = 0.0;
     float hollowMask = 0.0;
-    if (curvFade > 0.01) {
-        float du   = 3.0 / CHUNK_SIZE_METERS;
-        float hC   = worldPos.y;
-        float hAvg = 0.25 * (textureLod(heightNormal, uv + vec2(du, 0.0), 0.0).r
-                           + textureLod(heightNormal, uv - vec2(du, 0.0), 0.0).r
-                           + textureLod(heightNormal, uv + vec2(0.0, du), 0.0).r
-                           + textureLod(heightNormal, uv - vec2(0.0, du), 0.0).r);
-        ridgeMask  = clamp((hC - hAvg) * 0.25, 0.0, 1.0) * curvFade;
-        hollowMask = clamp((hAvg - hC) * 0.30, 0.0, 1.0) * curvFade;
-    }
+    PbrSample ground;
 
-    // 2. Sol de biome (voie rapide sur 95% des pixels si les 4 texels voisins sont identiques)
-    vec4  g  = textureGather(biomeHydro, uv, 0);
-    int   b0 = clamp(int(floor(g.w + 0.5)), 0, 7);
-    int   b1 = clamp(int(floor(g.z + 0.5)), 0, 7);
-    int   b2 = clamp(int(floor(g.x + 0.5)), 0, 7);
-    int   b3 = clamp(int(floor(g.y + 0.5)), 0, 7);
-
-    float lush       = TerrainLushFactor(absPos.xz, min(riverSdf, marshSdf));
-    PbrSample ground = SampleBiomeGroundPbr(texArr, b0, absPos.xz, dPosX.xz, dPosY.xz, N, tileSize, distMeters, normalStrength, macro, lush);
-    if (b1 != b0 || b2 != b0 || b3 != b0) {
-        vec2 f = fract(uv * vec2(textureSize(biomeHydro, 0)) - 0.5);
-        int  secBiome = b0;
-        float secW    = 0.0;
-        float w1 = f.x * (1.0 - f.y);
-        float w2 = (1.0 - f.x) * f.y;
-        float w3 = f.x * f.y;
-        if (b1 != b0 && w1 > secW) { secBiome = b1; secW = w1; }
-        if (b2 != b0 && w2 > secW) { secBiome = b2; secW = w2; }
-        if (b3 != b0 && w3 > secW) { secBiome = b3; secW = w3; }
-        if (secW > 0.02) {
-            PbrSample alt = SampleBiomeGroundPbr(texArr, secBiome, absPos.xz, dPosX.xz, dPosY.xz, N, tileSize, distMeters, normalStrength, macro, lush);
-            ground = BlendPbrHeight(ground, alt, secW, heightBlendDepth);
+    if (cliffMask >= 0.995) {
+        // Voie rapide falaise pure : évite sol de biome, courbure, warp et sol rocheux recouverts à 100 %
+        ground = SampleTriplanarPbr(texArr, MAT_ROCK_CLIFF, absPos, dPosX, dPosY, N, tileSize * 1.35, distMeters, normalStrength);
+        ground.albedo *= mix(vec3(0.84, 0.85, 0.88), vec3(1.12, 1.05, 0.96), macro);
+    } else {
+        // 1. Courbure locale du terrain (±3 m, désactivée au-delà de 130 m) -> creux sombres & arêtes pierreuses
+        float curvFade = 1.0 - smoothstep(80.0, 130.0, distMeters);
+        if (curvFade > 0.01) {
+            float du   = 3.0 / CHUNK_SIZE_METERS;
+            float hC   = worldPos.y;
+            float hAvg = 0.25 * (textureLod(heightNormal, uv + vec2(du, 0.0), 0.0).r
+                               + textureLod(heightNormal, uv - vec2(du, 0.0), 0.0).r
+                               + textureLod(heightNormal, uv + vec2(0.0, du), 0.0).r
+                               + textureLod(heightNormal, uv - vec2(0.0, du), 0.0).r);
+            ridgeMask  = clamp((hC - hAvg) * 0.25, 0.0, 1.0) * curvFade;
+            hollowMask = clamp((hAvg - hC) * 0.30, 0.0, 1.0) * curvFade;
         }
-    }
 
-    // Lissage organique ±9 m sur les frontières de biomes pour supprimer les découpes nettes au loin
-    float macroJitter  = TerrainMacroFbm(absPos.xz * 0.35 + vec2(31.7, -19.4));
-    vec2  warpBiomeOff = vec2(macro - 0.5, macroJitter - 0.5) * (18.0 / CHUNK_SIZE_METERS);
-    vec2  biomeUvWarp  = clamp(uv + warpBiomeOff, vec2(0.002), vec2(0.998));
-    int   warpBiome    = BiomeAt(biomeHydro, ivec2(biomeUvWarp * vec2(textureSize(biomeHydro, 0))));
-    if (warpBiome >= 0 && warpBiome != b0 && warpBiome != b1 && warpBiome != b2 && warpBiome != b3) {
-        PbrSample warpAlt = SampleBiomeGroundPbr(texArr, warpBiome, absPos.xz, dPosX.xz, dPosY.xz,
-                                                 N, tileSize, distMeters, normalStrength, macro, lush);
-        ground = BlendPbrHeight(ground, warpAlt, 0.45, heightBlendDepth);
-    }
+        // 2. Sol de biome (voie rapide sur 95% des pixels si les 4 texels voisins sont identiques)
+        vec4 g  = textureGather(biomeHydro, uv, 0);
+        int  b0 = clamp(int(floor(g.w + 0.5)), 0, 7);
+        int  b1 = clamp(int(floor(g.z + 0.5)), 0, 7);
+        int  b2 = clamp(int(floor(g.x + 0.5)), 0, 7);
+        int  b3 = clamp(int(floor(g.y + 0.5)), 0, 7);
 
-    int centerBiome = BiomeAt(biomeHydro, ivec2(clamp(uv, 0.0, 0.9999) * vec2(textureSize(biomeHydro, 0))));
-    ground.albedo *= mix(1.06, 0.84, moisture);
+        float lush = TerrainLushFactor(absPos.xz, min(riverSdf, marshSdf));
+        ground = SampleBiomeGroundPbr(texArr, b0, absPos.xz, dPosX.xz, dPosY.xz, N, tileSize, distMeters, normalStrength, macro, lush);
+        if (b1 != b0 || b2 != b0 || b3 != b0) {
+            vec2  f        = fract(uv * vec2(bhSize) - 0.5);
+            int   secBiome = b0;
+            float secW     = 0.0;
+            float w1       = f.x * (1.0 - f.y);
+            float w2       = (1.0 - f.x) * f.y;
+            float w3       = f.x * f.y;
+            if (b1 != b0 && w1 > secW) { secBiome = b1; secW = w1; }
+            if (b2 != b0 && w2 > secW) { secBiome = b2; secW = w2; }
+            if (b3 != b0 && w3 > secW) { secBiome = b3; secW = w3; }
+            if (secW > 0.02) {
+                PbrSample alt = SampleBiomeGroundPbr(texArr, secBiome, absPos.xz, dPosX.xz, dPosY.xz, N, tileSize, distMeters, normalStrength, macro, lush);
+                ground = BlendPbrHeight(ground, alt, secW, heightBlendDepth);
+            }
+        }
 
-    // Variation macro monde (220 m + 66 m) et micro-ondulations de normale sur les collines lointaines
-    float macroBig   = PbrValueNoise(absPos.xz * 0.0045 + vec2(5.1, -11.7));
-    float macroMid   = PbrValueNoise(absPos.xz * 0.015  + vec2(-17.3, 23.9));
-    float macroMix   = macroBig * 0.62 + macroMid * 0.38;
-    float macroBoost = 0.85;
-    vec3  macroTint  = mix(vec3(0.84, 0.88, 0.86), vec3(1.14, 1.10, 0.96), macroMix);
-    ground.albedo   *= mix(vec3(1.0), macroTint, macroBoost);
-    if (distMeters > 80.0 && N.y > 0.72) {
-        float mgx = PbrValueNoise(absPos.xz * 0.025 + vec2(0.5, 0.0)) - PbrValueNoise(absPos.xz * 0.025 - vec2(0.5, 0.0));
-        float mgz = PbrValueNoise(absPos.xz * 0.025 + vec2(0.0, 0.5)) - PbrValueNoise(absPos.xz * 0.025 - vec2(0.0, 0.5));
-        float hillW = smoothstep(80.0, 260.0, distMeters) * smoothstep(0.72, 0.95, N.y) * normalStrength;
-        ground.worldNormal = normalize(ground.worldNormal - vec3(mgx, 0.0, mgz) * (0.45 * hillW));
-    }
+        // Lissage organique ±9 m sur les frontières de biomes (coupé au-delà de 320 m)
+        float warpFade = 1.0 - smoothstep(220.0, 320.0, distMeters);
+        if (warpFade > 0.01) {
+            float macroJitter  = TerrainMacroFbm(absPos.xz * 0.35 + vec2(31.7, -19.4));
+            vec2  warpBiomeOff = vec2(macro - 0.5, macroJitter - 0.5) * (18.0 / CHUNK_SIZE_METERS);
+            vec2  biomeUvWarp  = clamp(uv + warpBiomeOff, vec2(0.002), vec2(0.998));
+            int   warpBiome    = BiomeAt(biomeHydro, ivec2(biomeUvWarp * vec2(bhSize)));
+            if (warpBiome >= 0 && warpBiome != b0 && warpBiome != b1 && warpBiome != b2 && warpBiome != b3) {
+                PbrSample warpAlt = SampleBiomeGroundPbr(texArr, warpBiome, absPos.xz, dPosX.xz, dPosY.xz,
+                                                         N, tileSize, distMeters, normalStrength, macro, lush);
+                ground = BlendPbrHeight(ground, warpAlt, 0.45 * warpFade, heightBlendDepth);
+            }
+        }
 
-    // 3. Pentes intermédiaires & arêtes -> vraie texture PBR MAT_ROCKY_SOIL à toutes distances
-    float slope    = 1.0 - N.y;
-    float soilMask = clamp(smoothstep(0.14, 0.30, slope) + 0.25 * ridgeMask, 0.0, 1.0);
-    if (soilMask > 0.02 && centerBiome != BIOME_HIGH_MOUNTAIN) {
-        PbrSample rSoil = SamplePlanarPbr(texArr, MAT_ROCKY_SOIL, absPos.xz, dPosX.xz, dPosY.xz, N, tileSize * 1.15, distMeters, normalStrength);
-        ground = BlendPbrHeight(ground, rSoil, soilMask, heightBlendDepth);
-    }
+        ground.albedo *= mix(1.06, 0.84, moisture);
 
-    // 4. Falaises & fortes pentes -> projection triplanaire sur rock_ground
-    float cliffMask = smoothstep(0.24, 0.45, slope);
-    if (cliffMask > 0.02) {
-        PbrSample cliff = SampleTriplanarPbr(texArr, MAT_ROCK_CLIFF, absPos, dPosX, dPosY, N, tileSize * 1.35, distMeters, normalStrength);
-        cliff.albedo *= mix(vec3(0.84, 0.85, 0.88), vec3(1.12, 1.05, 0.96), macro);
-        ground = BlendPbrHeight(ground, cliff, cliffMask, heightBlendDepth);
+        // Variation macro monde (220 m + 66 m) et micro-ondulations de normale sur les collines lointaines
+        float macroBig   = PbrValueNoise(absPos.xz * 0.0045 + vec2(5.1, -11.7));
+        float macroMid   = PbrValueNoise(absPos.xz * 0.015  + vec2(-17.3, 23.9));
+        float macroMix   = macroBig * 0.62 + macroMid * 0.38;
+        float macroBoost = 0.85;
+        vec3  macroTint  = mix(vec3(0.84, 0.88, 0.86), vec3(1.14, 1.10, 0.96), macroMix);
+        ground.albedo   *= mix(vec3(1.0), macroTint, macroBoost);
+        if (distMeters > 80.0 && N.y > 0.72) {
+            float mgx = PbrValueNoise(absPos.xz * 0.025 + vec2(0.5, 0.0)) - PbrValueNoise(absPos.xz * 0.025 - vec2(0.5, 0.0));
+            float mgz = PbrValueNoise(absPos.xz * 0.025 + vec2(0.0, 0.5)) - PbrValueNoise(absPos.xz * 0.025 - vec2(0.0, 0.5));
+            float hillW = smoothstep(80.0, 260.0, distMeters) * smoothstep(0.72, 0.95, N.y) * normalStrength;
+            ground.worldNormal = normalize(ground.worldNormal - vec3(mgx, 0.0, mgz) * (0.45 * hillW));
+        }
+
+        // 3. Pentes intermédiaires & arêtes -> vraie texture PBR MAT_ROCKY_SOIL à toutes distances
+        float soilMask = clamp(smoothstep(0.14, 0.30, slope) + 0.25 * ridgeMask, 0.0, 1.0);
+        if (soilMask > 0.02 && centerBiome != BIOME_HIGH_MOUNTAIN && cliffMask < 0.96) {
+            PbrSample rSoil = SamplePlanarPbr(texArr, MAT_ROCKY_SOIL, absPos.xz, dPosX.xz, dPosY.xz, N, tileSize * 1.15, distMeters, normalStrength);
+            ground = BlendPbrHeight(ground, rSoil, soilMask, heightBlendDepth);
+        }
+
+        // 4. Falaises & fortes pentes -> projection triplanaire sur rock_ground
+        if (cliffMask > 0.02) {
+            PbrSample cliff = SampleTriplanarPbr(texArr, MAT_ROCK_CLIFF, absPos, dPosX, dPosY, N, tileSize * 1.35, distMeters, normalStrength);
+            cliff.albedo *= mix(vec3(0.84, 0.85, 0.88), vec3(1.12, 1.05, 0.96), macro);
+            ground = BlendPbrHeight(ground, cliff, cliffMask, heightBlendDepth);
+        }
     }
 
     // 5. Hydrologie : lit boueux / caillouteux & berges humides (vraie texture PBR à toutes distances)

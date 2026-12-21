@@ -190,6 +190,9 @@ struct LightingShared {
         std::uint32_t coniferLod0IndexCount  = 0;
         std::uint32_t coniferLod0FirstIndex  = 0;
         std::int32_t  coniferLod0BaseVertex  = 0;
+        std::uint32_t coniferLod1IndexCount  = 0;
+        std::uint32_t coniferLod1FirstIndex  = 0;
+        std::int32_t  coniferLod1BaseVertex  = 0;
         std::uint32_t coniferProxyIndexCount = 0;
         std::uint32_t coniferProxyFirstIndex = 0;
         std::int32_t  coniferProxyBaseVertex = 0;

@@ -34,8 +34,7 @@
 namespace env::render {
 namespace {
 
-constexpr int           kCascadeCount         = 3;
-constexpr GLsizei       kShadowRes            = 2048;
+constexpr int           kCascadeCount            = 3;
 constexpr float         kZPullBack               = 480.0f;  ///< marge amont pour arbres/falaises hors frustum côté soleil
 constexpr float         kSkirtDepth              = 8.0f;
 constexpr float         kFoliageHeightMargin     = 32.0f;
@@ -109,7 +108,7 @@ public:
         foliagePatchProg_  = &ctx.shaders.LoadCompute("render.foliage_indirect_patch",
                                                         "render/foliage_indirect_patch.comp");
 
-        static constexpr std::array<int, kCascadeCount>   kGridRes   = {128, 64, 64};
+        static constexpr std::array<int, kCascadeCount>   kGridRes   = {64, 32, 32};
         static constexpr std::array<const char*, 3>       kGridNames = {"csm.grid0", "csm.grid1", "csm.grid2"};
         for (int c = 0; c < kCascadeCount; ++c) {
             BuildTerrainGrid(terrainGrids_[static_cast<std::size_t>(c)], kGridRes[static_cast<std::size_t>(c)],
@@ -122,34 +121,11 @@ public:
                                     sizeof(DrawElementsIndirectCommand)),
             0, nullptr, "csm.foliagePatchedCmds");
 
-        glCreateTextures(GL_TEXTURE_2D_ARRAY, 1, &shadowArray_);
-        glTextureStorage3D(shadowArray_, 1, GL_DEPTH_COMPONENT32F, kShadowRes, kShadowRes, kCascadeCount);
-        glTextureParameteri(shadowArray_, GL_TEXTURE_MIN_FILTER, GL_LINEAR);
-        glTextureParameteri(shadowArray_, GL_TEXTURE_MAG_FILTER, GL_LINEAR);
-        glTextureParameteri(shadowArray_, GL_TEXTURE_WRAP_S, GL_CLAMP_TO_BORDER);
-        glTextureParameteri(shadowArray_, GL_TEXTURE_WRAP_T, GL_CLAMP_TO_BORDER);
-        const float border[4] = {1.0f, 1.0f, 1.0f, 1.0f};
-        glTextureParameterfv(shadowArray_, GL_TEXTURE_BORDER_COLOR, border);
-        glTextureParameteri(shadowArray_, GL_TEXTURE_COMPARE_MODE, GL_COMPARE_REF_TO_TEXTURE);
-        glTextureParameteri(shadowArray_, GL_TEXTURE_COMPARE_FUNC, GL_LEQUAL);
-        glObjectLabel(GL_TEXTURE, shadowArray_, -1, "csm.shadowArray");
-
-        glCreateFramebuffers(kCascadeCount, fbos_.data());
-        for (int c = 0; c < kCascadeCount; ++c) {
-            const GLuint fbo = fbos_[static_cast<std::size_t>(c)];
-            glNamedFramebufferTextureLayer(fbo, GL_DEPTH_ATTACHMENT, shadowArray_, 0, c);
-            glNamedFramebufferDrawBuffer(fbo, GL_NONE);
-            glNamedFramebufferReadBuffer(fbo, GL_NONE);
-            const GLenum st = glCheckNamedFramebufferStatus(fbo, GL_FRAMEBUFFER);
-            if (st != GL_FRAMEBUFFER_COMPLETE) {
-                std::fprintf(stderr, "[CascadedShadowSystem] FBO cascade %d incomplet (0x%x)\n", c, st);
-            }
-        }
-
-        SharedLighting().csmShadowTex = shadowArray_;
+        EnsureShadowTargets(shadowRes_);
     }
 
     void Update(EngineContext& ctx) override {
+        EnsureShadowTargets(shadowRes_);
         LightingShared& sh = SharedLighting();
         sh.csmFrame        = ctx.time.frameIndex;
         sh.csmShadowTex    = shadowArray_;
@@ -247,7 +223,7 @@ public:
                                                      (tanY * dFar) * (tanY * dFar) +
                                                      halfZ * halfZ) * 2.0f) * 0.5f;
 
-            const float texelWorld = (2.0f * radius) / static_cast<float>(kShadowRes);
+            const float texelWorld = (2.0f * radius) / static_cast<float>(shadowRes_);
             sh.csmTexelSizes[c]    = texelWorld;
 
             // Texel snapping en coordonnées absolues double précision (zéro dérive au recentrage)
@@ -325,6 +301,9 @@ public:
                                         sh.foliageMeshes.coniferProxyIndexCount > 0u &&
                                         sh.foliageMeshes.broadProxyIndexCount > 0u;
         const bool   hasConiferLod0   = sh.foliageMeshes.coniferLod0IndexCount > 0u;
+        const bool   hasConiferLod1   = sh.foliageMeshes.coniferLod1IndexCount > 0u;
+        const bool   hasBroadLod1     = sh.foliageMeshes.indexCountsLod1[2] > 0u;
+        const bool   hasConiferC0     = hasConiferLod1 || hasConiferLod0;
 
         // Patch des commandes indirectes de végétation sur SSBO_FoliageVisible.
         chunkLod0Slot_.assign(chunks_.size(), ~0u);
@@ -388,15 +367,29 @@ public:
                     }
                 };
                 const std::uint32_t kMaxC = static_cast<std::uint32_t>(kMaxFoliageChunksPerFrame);
-                dispatchLodPatch(uniqueLod0_, 0u, sh.foliageMeshes.indexCounts, sh.foliageMeshes.firstIndices,
-                                 sh.foliageMeshes.baseVertices);
-                if (hasConiferLod0) {
+                // CSM C0 : utilise les meshes LOD1 pour les arbres (3x moins de triangles alpha-testés)
+                glm::uvec4 c0Counts = sh.foliageMeshes.indexCounts;
+                glm::uvec4 c0Firsts = sh.foliageMeshes.firstIndices;
+                glm::ivec4 c0Bases  = sh.foliageMeshes.baseVertices;
+                if (hasBroadLod1) {
+                    c0Counts[2] = sh.foliageMeshes.indexCountsLod1[2];
+                    c0Firsts[2] = sh.foliageMeshes.firstIndicesLod1[2];
+                    c0Bases[2]  = sh.foliageMeshes.baseVerticesLod1[2];
+                }
+                dispatchLodPatch(uniqueLod0_, 0u, c0Counts, c0Firsts, c0Bases);
+                if (hasConiferC0) {
                     glm::uvec4 cCounts = sh.foliageMeshes.indexCounts;
                     glm::uvec4 cFirsts = sh.foliageMeshes.firstIndices;
                     glm::ivec4 cBases  = sh.foliageMeshes.baseVertices;
-                    cCounts[2] = sh.foliageMeshes.coniferLod0IndexCount;
-                    cFirsts[2] = sh.foliageMeshes.coniferLod0FirstIndex;
-                    cBases[2]  = sh.foliageMeshes.coniferLod0BaseVertex;
+                    if (hasConiferLod1) {
+                        cCounts[2] = sh.foliageMeshes.coniferLod1IndexCount;
+                        cFirsts[2] = sh.foliageMeshes.coniferLod1FirstIndex;
+                        cBases[2]  = sh.foliageMeshes.coniferLod1BaseVertex;
+                    } else {
+                        cCounts[2] = sh.foliageMeshes.coniferLod0IndexCount;
+                        cFirsts[2] = sh.foliageMeshes.coniferLod0FirstIndex;
+                        cBases[2]  = sh.foliageMeshes.coniferLod0BaseVertex;
+                    }
                     dispatchLodPatch(uniqueLod0_, kMaxC, cCounts, cFirsts, cBases);
                 }
 
@@ -424,7 +417,7 @@ public:
             }
         }
 
-        glViewport(0, 0, kShadowRes, kShadowRes);
+        glViewport(0, 0, shadowRes_, shadowRes_);
         glColorMask(GL_FALSE, GL_FALSE, GL_FALSE, GL_FALSE);
         glEnable(GL_DEPTH_TEST);
         glDepthFunc(GL_LESS);
@@ -497,7 +490,7 @@ public:
                 const std::uint32_t kMaxC   = static_cast<std::uint32_t>(kMaxFoliageChunksPerFrame);
 
                 // Passe A : feuillus (+ buissons/rochers selon cascade)
-                const bool splitSpecies = (c == 0 && hasConiferLod0) || useOpaqueHere;
+                const bool splitSpecies = (c == 0 && hasConiferC0) || useOpaqueHere;
                 if (aLocSpec >= 0) glProgramUniform1i(aPid, aLocSpec, splitSpecies ? 1 : -1);
                 for (const std::uint32_t idx : list) {
                     const std::uint32_t slot = slotMap[idx];
@@ -565,15 +558,26 @@ public:
         foliagePatchedCmds_.Destroy();
         terrainProg_ = foliageProg_ = foliageOpaqueProg_ = foliagePatchProg_ = nullptr;
 
-        LightingShared& sh = SharedLighting();
-        sh.csmValid        = false;
-        sh.csmShadowTex    = 0;
-        c2Valid_           = false;
+        LightingShared& sh  = SharedLighting();
+        sh.csmValid         = false;
+        sh.csmShadowTex     = 0;
+        allocatedShadowRes_ = 0;
+        c2Valid_            = false;
     }
 
     void OnGui(EngineContext&) override {
         LightingShared& sh = SharedLighting();
-        ImGui::Checkbox("Activer CSM (2048x3)", &sh.csmEnabled);
+        ImGui::Checkbox("Activer CSM", &sh.csmEnabled);
+        static constexpr std::array<GLsizei, 3>     kResValues = {1024, 1536, 2048};
+        static constexpr std::array<const char*, 3> kResLabels = {
+            "1024x1024 (Rapide)",
+            "1536x1536 (Equilibre)",
+            "2048x2048 (Ultra)",
+        };
+        int resIdx = (shadowRes_ <= 1024) ? 0 : ((shadowRes_ >= 2048) ? 2 : 1);
+        if (ImGui::Combo("Resolution CSM", &resIdx, kResLabels.data(), static_cast<int>(kResLabels.size()))) {
+            shadowRes_ = kResValues[static_cast<std::size_t>(resIdx)];
+        }
         ImGui::Checkbox("Ombres herbe (cascade 0)", &grassShadows_);
         ImGui::SetItemTooltip("L'herbe proche est geree par grass_ring.comp (DeferredGPassSystem) ; non dessinee dans la CSM.");
         ImGui::Checkbox("Proxies opaques CSM C1-C2", &opaqueProxies_);
@@ -591,6 +595,44 @@ public:
     }
 
 private:
+    void EnsureShadowTargets(GLsizei res) {
+        res = std::clamp(res, static_cast<GLsizei>(512), static_cast<GLsizei>(4096));
+        if (shadowArray_ != 0 && allocatedShadowRes_ == res) return;
+
+        if (shadowArray_ != 0) {
+            glDeleteTextures(1, &shadowArray_);
+            shadowArray_ = 0;
+        }
+        glCreateTextures(GL_TEXTURE_2D_ARRAY, 1, &shadowArray_);
+        glTextureStorage3D(shadowArray_, 1, GL_DEPTH_COMPONENT32F, res, res, kCascadeCount);
+        glTextureParameteri(shadowArray_, GL_TEXTURE_MIN_FILTER, GL_LINEAR);
+        glTextureParameteri(shadowArray_, GL_TEXTURE_MAG_FILTER, GL_LINEAR);
+        glTextureParameteri(shadowArray_, GL_TEXTURE_WRAP_S, GL_CLAMP_TO_BORDER);
+        glTextureParameteri(shadowArray_, GL_TEXTURE_WRAP_T, GL_CLAMP_TO_BORDER);
+        const float border[4] = {1.0f, 1.0f, 1.0f, 1.0f};
+        glTextureParameterfv(shadowArray_, GL_TEXTURE_BORDER_COLOR, border);
+        glTextureParameteri(shadowArray_, GL_TEXTURE_COMPARE_MODE, GL_COMPARE_REF_TO_TEXTURE);
+        glTextureParameteri(shadowArray_, GL_TEXTURE_COMPARE_FUNC, GL_LEQUAL);
+        glObjectLabel(GL_TEXTURE, shadowArray_, -1, "csm.shadowArray");
+
+        if (fbos_[0] == 0) {
+            glCreateFramebuffers(kCascadeCount, fbos_.data());
+        }
+        for (int c = 0; c < kCascadeCount; ++c) {
+            const GLuint fbo = fbos_[static_cast<std::size_t>(c)];
+            glNamedFramebufferTextureLayer(fbo, GL_DEPTH_ATTACHMENT, shadowArray_, 0, c);
+            glNamedFramebufferDrawBuffer(fbo, GL_NONE);
+            glNamedFramebufferReadBuffer(fbo, GL_NONE);
+            const GLenum st = glCheckNamedFramebufferStatus(fbo, GL_FRAMEBUFFER);
+            if (st != GL_FRAMEBUFFER_COMPLETE) {
+                std::fprintf(stderr, "[CascadedShadowSystem] FBO cascade %d incomplet (0x%x)\n", c, st);
+            }
+        }
+        allocatedShadowRes_           = res;
+        c2Valid_                      = false;
+        SharedLighting().csmShadowTex = shadowArray_;
+    }
+
     struct ChunkItem {
         entt::entity entity = entt::null;
         glm::vec3    offset{0.0f};
@@ -606,7 +648,9 @@ private:
     gpu::ShaderProgram*                   foliagePatchProg_  = nullptr;
     std::array<TerrainGrid, kCascadeCount> terrainGrids_;
     gpu::GpuBuffer                        foliagePatchedCmds_;
-    GLuint                                shadowArray_ = 0;
+    GLuint                                shadowArray_        = 0;
+    GLsizei                               shadowRes_          = 1536;
+    GLsizei                               allocatedShadowRes_ = 0;
     std::array<GLuint, kCascadeCount>     fbos_{0, 0, 0};
 
     std::vector<ChunkItem>                            chunks_;
