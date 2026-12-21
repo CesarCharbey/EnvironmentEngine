@@ -203,7 +203,7 @@ void main() {
         vec3 posCurr = treeCenter + billRight * (localXY.x * scale) + billUp * (localXY.y * scale);
         vec3 posPrev = posCurr;
 
-        float impWindFade = 1.0 - smoothstep(200.0, 450.0, distCam);
+        float impWindFade = 1.0 - smoothstep(130.0, 360.0, distCam);
         float windSpeed   = envWindSpeed();
         if (impWindFade > 0.001 && windSpeed > 0.001 && uWindStrength > 0.0001) {
             vec2  windRaw = envWindDirection();
@@ -218,7 +218,7 @@ void main() {
                            + sin(tCurr * (1.45 + windSpeed * 0.10) + phase * 1.3 + 0.7) * 0.35;
             vec2  dCurr    = windDir * (swayAmp * wCurr) + windPerp * (swayAmp * 0.35 * sin(tCurr * 1.5 + phase * 1.7));
             posCurr.xz    += dCurr;
-            if (distCam < 280.0) {
+            if (distCam < 240.0) {
                 float tPrev = tCurr - clamp(envDeltaTime(), 0.0, 0.1);
                 float wPrev = sin(tPrev * (1.05 + windSpeed * 0.12) + phase) * 0.65
                             + sin(tPrev * (1.45 + windSpeed * 0.10) + phase * 1.3 + 0.7) * 0.35;

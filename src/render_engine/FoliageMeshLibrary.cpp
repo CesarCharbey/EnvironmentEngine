@@ -1048,6 +1048,174 @@ bool LoadImpostorMeta(const std::filesystem::path& metaPath, int& outGridSize,
     return true;
 }
 
+float LinearToSrgb01(float c) noexcept {
+    c = std::clamp(c, 0.0f, 1.0f);
+    return (c <= 0.0031308f) ? (c * 12.92f) : (1.055f * std::pow(c, 1.0f / 2.4f) - 0.055f);
+}
+
+std::uint8_t LinearToByte(float c, bool isSrgb) noexcept {
+    const float enc = isSrgb ? LinearToSrgb01(c) : std::clamp(c, 0.0f, 1.0f);
+    return static_cast<std::uint8_t>(std::clamp(static_cast<int>(std::lround(enc * 255.0f)), 0, 255));
+}
+
+/// Génère et upload la chaîne de mipmaps avec pondération RGB par alpha (évite le noircissement
+/// des bords de feuilles) et préservation de la couverture alpha par tuile (évite le dégonflement
+/// du feuillage à distance avant la transition vers l'imposteur).
+void UploadRgbaWithAlphaCoverageMipmaps(gpu::Texture2D& tex, const std::vector<std::uint8_t>& rgba,
+                                        int width, int height, float alphaCutoff, int tileDivisions,
+                                        bool isSrgb) {
+    tex.Upload(rgba.data(), GL_RGBA, GL_UNSIGNED_BYTE, 0);
+    const GLsizei levels = gpu::MipLevelCount(width, height);
+    if (levels <= 1 || width <= 0 || height <= 0) return;
+
+    std::array<float, 256> toLin{};
+    for (int i = 0; i < 256; ++i) {
+        const float v = static_cast<float>(i) * (1.0f / 255.0f);
+        toLin[static_cast<std::size_t>(i)] =
+            isSrgb ? ((v <= 0.04045f) ? (v / 12.92f) : std::pow((v + 0.055f) / 1.055f, 2.4f)) : v;
+    }
+
+    const std::size_t count0 = static_cast<std::size_t>(width) * static_cast<std::size_t>(height);
+    std::vector<float> curR(count0), curG(count0), curB(count0), curA(count0);
+    for (std::size_t i = 0; i < count0; ++i) {
+        curR[i] = toLin[rgba[i * 4u + 0u]];
+        curG[i] = toLin[rgba[i * 4u + 1u]];
+        curB[i] = toLin[rgba[i * 4u + 2u]];
+        curA[i] = static_cast<float>(rgba[i * 4u + 3u]) * (1.0f / 255.0f);
+    }
+
+    const int tileDiv = std::max(tileDivisions, 1);
+    const int numTiles = tileDiv * tileDiv;
+    std::vector<float> refCov(static_cast<std::size_t>(numTiles), 0.0f);
+    std::vector<bool>  tileHasAlpha(static_cast<std::size_t>(numTiles), false);
+    if (width >= tileDiv * 4 && height >= tileDiv * 4) {
+        for (int ty = 0; ty < tileDiv; ++ty) {
+            const int y0 = (ty * height) / tileDiv;
+            const int y1 = ((ty + 1) * height) / tileDiv;
+            for (int tx = 0; tx < tileDiv; ++tx) {
+                const int x0 = (tx * width) / tileDiv;
+                const int x1 = ((tx + 1) * width) / tileDiv;
+                std::size_t passCount = 0;
+                std::size_t total     = 0;
+                for (int y = y0; y < y1; ++y) {
+                    const std::size_t row = static_cast<std::size_t>(y) * static_cast<std::size_t>(width);
+                    for (int x = x0; x < x1; ++x) {
+                        if (curA[row + static_cast<std::size_t>(x)] >= alphaCutoff) ++passCount;
+                        ++total;
+                    }
+                }
+                const std::size_t tIdx = static_cast<std::size_t>(ty * tileDiv + tx);
+                if (total > 0 && passCount > 0 && passCount < total) {
+                    refCov[tIdx]       = static_cast<float>(passCount) / static_cast<float>(total);
+                    tileHasAlpha[tIdx] = true;
+                }
+            }
+        }
+    }
+
+    std::vector<float>        nextR, nextG, nextB, nextA;
+    std::vector<std::uint8_t> mipBytes;
+    int curW = width;
+    int curH = height;
+
+    for (GLint level = 1; level < levels; ++level) {
+        const int nextW = std::max(curW >> 1, 1);
+        const int nextH = std::max(curH >> 1, 1);
+        const std::size_t nextCount = static_cast<std::size_t>(nextW) * static_cast<std::size_t>(nextH);
+        nextR.resize(nextCount);
+        nextG.resize(nextCount);
+        nextB.resize(nextCount);
+        nextA.resize(nextCount);
+
+        for (int y = 0; y < nextH; ++y) {
+            const int sy0 = std::min(y * 2, curH - 1);
+            const int sy1 = std::min(y * 2 + 1, curH - 1);
+            for (int x = 0; x < nextW; ++x) {
+                const int sx0 = std::min(x * 2, curW - 1);
+                const int sx1 = std::min(x * 2 + 1, curW - 1);
+                const std::size_t i00 = static_cast<std::size_t>(sy0) * curW + sx0;
+                const std::size_t i10 = static_cast<std::size_t>(sy0) * curW + sx1;
+                const std::size_t i01 = static_cast<std::size_t>(sy1) * curW + sx0;
+                const std::size_t i11 = static_cast<std::size_t>(sy1) * curW + sx1;
+
+                const float a00 = curA[i00], a10 = curA[i10], a01 = curA[i01], a11 = curA[i11];
+                const float wSum = a00 + a10 + a01 + a11;
+                const std::size_t dst = static_cast<std::size_t>(y) * nextW + x;
+                nextA[dst] = 0.25f * wSum;
+                if (wSum > 1e-4f) {
+                    const float invW = 1.0f / wSum;
+                    nextR[dst] = (curR[i00] * a00 + curR[i10] * a10 + curR[i01] * a01 + curR[i11] * a11) * invW;
+                    nextG[dst] = (curG[i00] * a00 + curG[i10] * a10 + curG[i01] * a01 + curG[i11] * a11) * invW;
+                    nextB[dst] = (curB[i00] * a00 + curB[i10] * a10 + curB[i01] * a01 + curB[i11] * a11) * invW;
+                } else {
+                    nextR[dst] = 0.25f * (curR[i00] + curR[i10] + curR[i01] + curR[i11]);
+                    nextG[dst] = 0.25f * (curG[i00] + curG[i10] + curG[i01] + curG[i11]);
+                    nextB[dst] = 0.25f * (curB[i00] + curB[i10] + curB[i01] + curB[i11]);
+                }
+            }
+        }
+
+        if (nextW >= tileDiv * 4 && nextH >= tileDiv * 4) {
+            for (int ty = 0; ty < tileDiv; ++ty) {
+                const int y0 = (ty * nextH) / tileDiv;
+                const int y1 = ((ty + 1) * nextH) / tileDiv;
+                for (int tx = 0; tx < tileDiv; ++tx) {
+                    const std::size_t tIdx = static_cast<std::size_t>(ty * tileDiv + tx);
+                    if (!tileHasAlpha[tIdx]) continue;
+                    const int x0 = (tx * nextW) / tileDiv;
+                    const int x1 = ((tx + 1) * nextW) / tileDiv;
+                    const std::size_t total = static_cast<std::size_t>(std::max(x1 - x0, 0)) *
+                                              static_cast<std::size_t>(std::max(y1 - y0, 0));
+                    if (total == 0) continue;
+
+                    const float target = refCov[tIdx];
+                    float lo = 0.5f, hi = 4.0f;
+                    for (int it = 0; it < 10; ++it) {
+                        const float mid = 0.5f * (lo + hi);
+                        std::size_t pass = 0;
+                        for (int y = y0; y < y1; ++y) {
+                            const std::size_t row = static_cast<std::size_t>(y) * nextW;
+                            for (int x = x0; x < x1; ++x) {
+                                if (std::min(1.0f, nextA[row + static_cast<std::size_t>(x)] * mid) >= alphaCutoff) {
+                                    ++pass;
+                                }
+                            }
+                        }
+                        const float cov = static_cast<float>(pass) / static_cast<float>(total);
+                        if (cov < target) lo = mid;
+                        else              hi = mid;
+                    }
+                    const float scale = 0.5f * (lo + hi);
+                    for (int y = y0; y < y1; ++y) {
+                        const std::size_t row = static_cast<std::size_t>(y) * nextW;
+                        for (int x = x0; x < x1; ++x) {
+                            float& a = nextA[row + static_cast<std::size_t>(x)];
+                            a = std::min(1.0f, a * scale);
+                        }
+                    }
+                }
+            }
+        }
+
+        mipBytes.resize(nextCount * 4u);
+        for (std::size_t i = 0; i < nextCount; ++i) {
+            mipBytes[i * 4u + 0u] = LinearToByte(nextR[i], isSrgb);
+            mipBytes[i * 4u + 1u] = LinearToByte(nextG[i], isSrgb);
+            mipBytes[i * 4u + 2u] = LinearToByte(nextB[i], isSrgb);
+            mipBytes[i * 4u + 3u] = static_cast<std::uint8_t>(
+                std::clamp(static_cast<int>(std::lround(nextA[i] * 255.0f)), 0, 255));
+        }
+        tex.Upload(mipBytes.data(), GL_RGBA, GL_UNSIGNED_BYTE, level);
+
+        curR.swap(nextR);
+        curG.swap(nextG);
+        curB.swap(nextB);
+        curA.swap(nextA);
+        curW = nextW;
+        curH = nextH;
+    }
+}
+
 void BuildProceduralTreeImpostorAtlas(int& outW, int& outH, std::vector<std::uint8_t>& outRgba) {
     // Repli procédural 256×64 (4 variantes de silhouette d'arbre : conifère, feuillu, jungle, marais)
     constexpr int kCell = 64;
@@ -1430,8 +1598,11 @@ bool FoliageMeshLibrary::Reload() {
     texDesc.sampler        = hasCustomAtlas_ ? gpu::SamplerDesc::LinearMipmapped(4.0f) : gpu::SamplerDesc::Nearest();
     texDesc.debugName      = "gpass.foliageAlbedoAtlas";
     albedoAtlas_.Create(texDesc);
-    albedoAtlas_.Upload(rgba.data(), GL_RGBA, GL_UNSIGNED_BYTE);
-    if (hasCustomAtlas_) albedoAtlas_.GenerateMipmaps();
+    if (hasCustomAtlas_) {
+        UploadRgbaWithAlphaCoverageMipmaps(albedoAtlas_, rgba, tw, th, 0.42f, 4, true);
+    } else {
+        albedoAtlas_.Upload(rgba.data(), GL_RGBA, GL_UNSIGNED_BYTE);
+    }
 
     // Atlas d'imposteurs d'arbres LOD2 (assets/foliage/tree_impostor.tga, 4 variantes côte à côte)
     int                       iw = 0, ih = 0;
@@ -1454,8 +1625,7 @@ bool FoliageMeshLibrary::Reload() {
     impDesc.sampler.wrapT  = GL_CLAMP_TO_EDGE;
     impDesc.debugName      = "gpass.treeImpostorAtlas";
     impostorAtlas_.Create(impDesc);
-    impostorAtlas_.Upload(impRgba.data(), GL_RGBA, GL_UNSIGNED_BYTE);
-    impostorAtlas_.GenerateMipmaps();
+    UploadRgbaWithAlphaCoverageMipmaps(impostorAtlas_, impRgba, iw, ih, 0.42f, 2, true);
 
     // Métadonnées hémi-octaédriques + enveloppes convexes 8 sommets (tree_impostor_meta.txt)
     const bool hasMeta = !assetDir_.empty() &&

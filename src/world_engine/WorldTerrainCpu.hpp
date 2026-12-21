@@ -36,6 +36,8 @@ glm::ivec2 WorldPosToPlateCell(glm::vec2 worldPos, const WorldGenParams& p);
 
 ClimateSample EvalClimateCpu(glm::vec2 worldPos, const WorldGenParams& p);
 float         EvalMacroBaseHeightCpu(glm::vec2 worldPos, const WorldGenParams& p, ClimateSample* outClimate = nullptr);
+float         EvalTerrainHeightFromMacroCpu(glm::vec2 worldPos, float hMacro, const ClimateSample& c,
+                                            const WorldGenParams& p, bool applySwamp = true);
 float         EvalTerrainHeightCpu(glm::vec2 worldPos, const WorldGenParams& p, ClimateSample* outClimate = nullptr);
 glm::vec2     EstimateChunkHeightRange(glm::ivec2 chunkCoord, const WorldGenParams& p);
 

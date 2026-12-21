@@ -81,15 +81,18 @@ void EvalCarvedColumn(glm::vec2 wp, const std::vector<const MacroEdge*>& localEd
                       float& outUncarved, float& outCarved, float& outMtnFactor) {
     ClimateSample c;
     const float   hMacro   = EvalMacroBaseHeightCpu(wp, p, &c);
-    const float   hFull    = EvalTerrainHeightCpu(wp, p);
-    const float   hDetail  = hFull - hMacro;
-    outUncarved            = hFull;
     outMtnFactor           = std::max(c.alpineMask, c.plateauMask);
 
     if (c.continentalness < 0.25f || localEdges.empty()) {
-        outCarved = hFull;
+        const float hFull = EvalTerrainHeightFromMacroCpu(wp, hMacro, c, p, true);
+        outUncarved = hFull;
+        outCarved   = hFull;
         return;
     }
+
+    const float hNoSwamp = EvalTerrainHeightFromMacroCpu(wp, hMacro, c, p, false);
+    const float hDetail  = hNoSwamp - hMacro;
+    outUncarved          = hNoSwamp;
 
     const glm::vec2 meanderPos = ApplyMeanderOffset(wp, outMtnFactor, p);
     float           minSdf     = 500.0f;
@@ -204,8 +207,10 @@ void EvalCarvedColumn(glm::vec2 wp, const std::vector<const MacroEdge*>& localEd
         const float macroIsland   = PerlinCpu(wp / 72.0f + glm::vec2(17.1f, 4.3f), p.seed) * 0.65f
                                   + PerlinCpu(wp / 26.0f + glm::vec2(8.4f, 21.7f), p.seed) * 0.35f;
         const float microBump     = PerlinCpu(wp / 11.0f + glm::vec2(2.7f, 13.9f), p.seed) * 0.16f;
-        const float islandH       = std::max(waterBase + 0.38f + macroIsland * 1.15f + microBump - channel * 1.15f,
-                                             p.oceanLevel + 0.25f);
+        const float rawIslandH    = waterBase + 0.38f + macroIsland * 1.15f + microBump - channel * 1.15f;
+        const float floorIsland   = p.oceanLevel + 0.25f;
+        const float smH           = std::max(0.35f - std::abs(rawIslandH - floorIsland), 0.0f) / 0.35f;
+        const float islandH       = std::max(rawIslandH, floorIsland) + smH * smH * 0.35f * 0.25f;
         const float riverBedKeep  = 1.0f - SmoothStep(-1.5f, 1.5f, sdf);
         const float riverBankKeep = 1.0f - SmoothStep(1.5f, 8.5f, sdf);
         const float bankH         = std::min(islandH, std::max(h, waterBase + 0.15f));

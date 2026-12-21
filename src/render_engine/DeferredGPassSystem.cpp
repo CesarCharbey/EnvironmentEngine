@@ -57,12 +57,12 @@ constexpr float            kFoliageHeightMargin       = 32.0f;
 /// 0=ConiferLOD0, 1=BroadLOD0, 2=ConiferLOD1, 3=BroadLOD1, 4=Shrub, 5=Rock, 6=TreeLOD2.
 constexpr std::size_t      kFoliageBucketCount        = 7;
 constexpr std::array<std::uint32_t, kFoliageBucketCount> kFoliageBucketCaps = {
-    32768u, 32768u, 65536u, 65536u, 131072u, 65536u, 655360u
+    65536u, 65536u, 0u, 0u, 131072u, 65536u, 655360u
 };
 constexpr std::array<std::uint32_t, kFoliageBucketCount> kFoliageBucketBases = {
-    0u, 32768u, 65536u, 131072u, 196608u, 327680u, 393216u
+    0u, 65536u, 131072u, 131072u, 131072u, 262144u, 327680u
 };
-constexpr std::uint32_t    kFoliageVisibleTotalCap    = 1048576u;
+constexpr std::uint32_t    kFoliageVisibleTotalCap    = 983040u;
 /// Capacités des 5 buckets d'herbe dynamique (0=Fétuque, 1=Avoine/épis, 2=Trèfle/fleurs, 3=Laîche/roseaux, 4=LOD1).
 constexpr std::size_t                                          kGrassRingBucketCount = FoliageMeshLibrary::kGrassRingBucketCount;
 constexpr std::array<std::uint32_t, kGrassRingBucketCount>     kGrassRingBucketCaps = {
@@ -326,7 +326,7 @@ public:
 
             const bool isReady = (state.readyMask & ChunkReady::HeightNormal) != 0 && res.heightNormalTex != 0;
             if (!isReady) {
-                if (!ctx.registry.all_of<MockChunkTag>(e)) {
+                if (!ctx.registry.all_of<MockChunkTag>(e) && state.generation == 0) {
                     sectorMinUnready[static_cast<std::size_t>(sec)] =
                         std::min(sectorMinUnready[static_cast<std::size_t>(sec)],
                                  std::max(0.0f, dChunk - kChunkSizeMeters * 0.75f));
@@ -478,7 +478,7 @@ public:
                 prog->Set("uTerrainNormalStrength", terrainNormalStrength_);
                 prog->Set("uTerrainHeightBlend", terrainHeightBlend_);
                 const GLuint tPid             = prog->Id();
-                const GLint  locTerrainOffset = glGetUniformLocation(tPid, "uChunkOffset");
+                const GLint  locTerrainOffset = prog->UniformLocation("uChunkOffset");
                 int          boundLod         = -1;
                 for (const DrawItem& item : drawList_) {
                     if (item.cave != wantCave) continue;
@@ -510,7 +510,7 @@ public:
             caveProg_->Set("uTerrainTileScale", terrainTileScale_);
             caveProg_->Set("uTerrainNormalStrength", terrainNormalStrength_);
             const GLuint cPid          = caveProg_->Id();
-            const GLint  locCaveOffset = glGetUniformLocation(cPid, "uChunkOffset");
+            const GLint  locCaveOffset = caveProg_->UniformLocation("uChunkOffset");
             caveVao_.Bind();
             for (const DrawItem& item : drawList_) {
                 if (!item.cave) continue;
@@ -593,11 +593,9 @@ public:
                     normPlanes[i]      = rawPlanes[i] * invLen;
                 }
 
-                const float     lod1End   = std::max(foliageImpostorDistance_, 120.0f);
-                const float     lod2Start = std::max(lod1End - 30.0f, 90.0f);
-                const float     lod0End   = std::clamp(lod2Start * 0.50f, 55.0f, 120.0f);
-                const float     lod1Start = std::max(lod0End - 20.0f, 35.0f);
-                const glm::vec4 lodRanges(lod0End, lod1Start, lod1End, lod2Start);
+                const float     impEnd   = std::max(foliageImpostorDistance_, 90.0f);
+                const float     impStart = std::max(impEnd - 55.0f, 35.0f);
+                const glm::vec4 lodRanges(impEnd, impStart, impEnd, impStart);
                 const glm::vec4 maxDists(340.0f, 500.0f, foliageDrawDistance_, 0.0f);
 
                 // 1b. Pyramide Hi-Z conservatrice (MIN Reverse-Z) depuis Terrain+Cavernes (même frame, zéro pop)
@@ -705,9 +703,9 @@ public:
                     glEnable(GL_FRAMEBUFFER_SRGB);
                 }
 
-                // 3. Tirage G-Buffer : LOD0 (3D) <-> LOD1 (3D simplifié) <-> Imposteur 2D
+                // 3. Tirage G-Buffer : transition directe LOD0 (3D) <-> Imposteur 2D (parité silhouette 1:1)
                 glDisable(GL_CULL_FACE);
-                const glm::vec4 fadeDist(lod1Start, lod0End, foliageDrawDistance_ * 0.86f, foliageDrawDistance_ - 50.0f);
+                const glm::vec4 fadeDist(impStart, impEnd, foliageDrawDistance_ * 0.86f, foliageDrawDistance_ - 50.0f);
                 SharedLighting().foliageMeshes.fadeDistances = fadeDist;
 
                 foliageProg_->Use();
@@ -747,11 +745,6 @@ public:
                 if (locLodStage >= 0) glProgramUniform1i(fPid, locLodStage, 0);
                 drawBucket(0);
                 drawBucket(1);
-
-                // LOD1 : Conifères + Feuillus simplifiés (pont 3D entre LOD0 et Imposteur LOD2)
-                if (locLodStage >= 0) glProgramUniform1i(fPid, locLodStage, 1);
-                drawBucket(2);
-                drawBucket(3);
 
                 // Buissons/fougères + rochers (sans dither de LOD arbre)
                 if (locLodStage >= 0) glProgramUniform1i(fPid, locLodStage, -1);
@@ -993,7 +986,7 @@ public:
         ImGui::DragFloat3("Distances LOD terrain", lodDistances_, 4.0f, 16.0f, 8192.0f, "%.0f m");
         ImGui::SliderFloat("Profondeur des jupes", &skirtDepth_, 0.0f, 50.0f, "%.1f m");
         ImGui::SliderFloat("Distance vegetation", &foliageDrawDistance_, 32.0f, 4608.0f, "%.0f m");
-        ImGui::SliderFloat("Distance imposteurs (LOD1 -> 2D)", &foliageImpostorDistance_, 120.0f, 600.0f, "%.0f m");
+        ImGui::SliderFloat("Distance imposteurs (LOD0 -> 2D)", &foliageImpostorDistance_, 90.0f, 500.0f, "%.0f m");
         ImGui::Checkbox("Occlusion Hi-Z terrain", &hizOcclusionEnabled_);
         ImGui::SliderFloat("Force du vent (vegetation)", &windStrength_, 0.0f, 4.0f);
         if (ImGui::Checkbox("Herbe dynamique (anneau Early-Z)", &grassRingEnabled_)) {
@@ -1191,10 +1184,10 @@ private:
     bool  drawFoliage_           = true;
     bool  wireframe_             = false;
     int   terrainGridResolution_ = 128;
-    float lodDistances_[3]       = {256.0f, 768.0f, 2048.0f};
+    float lodDistances_[3]       = {384.0f, 1024.0f, 2560.0f};
     float skirtDepth_            = 28.0f;
     float foliageDrawDistance_     = 3600.0f;
-    float foliageImpostorDistance_ = 240.0f;
+    float foliageImpostorDistance_ = 190.0f;
     bool  hizOcclusionEnabled_     = true;
     float windStrength_          = 1.0f;
     bool  grassRingEnabled_      = true;

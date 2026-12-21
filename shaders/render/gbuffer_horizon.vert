@@ -40,7 +40,7 @@ void main() {
 
     float sink = 0.0;
     if (readyR >= 256.0) {
-        float deepSink = (1.0 - smoothstep(max(readyR - 448.0, 0.0), max(readyR - 128.0, 64.0), distCamXZ)) * 140.0;
+        float deepSink = (1.0 - smoothstep(max(readyR - 448.0, 0.0), max(readyR - 128.0, 64.0), distCamXZ)) * 1600.0;
         float seamBias = (1.0 - smoothstep(max(readyR - 64.0, 0.0), readyR + 256.0, distCamXZ)) * 6.0;
         sink = max(deepSink, seamBias);
     }

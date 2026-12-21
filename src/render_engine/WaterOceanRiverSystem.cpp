@@ -57,10 +57,10 @@ namespace {
 
 constexpr int           kCascades     = 3;
 constexpr int           kRiverVerts   = 129;  ///< sommets par côté de la grille d'un chunk (2 m)
-constexpr int           kRiverSlots   = 81;   ///< chunks porteurs d'eau simultanés (9 × 9)
+constexpr int           kRiverSlots   = 400;  ///< chunks porteurs d'eau simultanés (couvre ~2.6 km)
 constexpr int           kRiverCmdVec4s = kRiverSlots * 4;  ///< 2 commandes indirectes / slot (LOD0 + LOD1, 64 o / slot)
 constexpr GLsizeiptr    kRiverSlotBytes = static_cast<GLsizeiptr>(kRiverVerts) * kRiverVerts * 16;
-constexpr int           kRiverJobsPerFrame = 2;
+constexpr int           kRiverJobsPerFrame = 12;
 constexpr float         kPi = 3.14159265358979f;
 
 /// Miroir std140 de WaterParamsBlock (shaders/render/ocean_common.glsl), UBO_WaterParams.
@@ -365,8 +365,8 @@ public:
             glDepthMask(GL_FALSE);
             p.Use();
             const GLuint pid        = p.Id();
-            const GLint  locSlot    = glGetUniformLocation(pid, "uSlotBase");
-            const GLint  locOffset  = glGetUniformLocation(pid, "uChunkOffset");
+            const GLint  locSlot    = p.UniformLocation("uSlotBase");
+            const GLint  locOffset  = p.UniformLocation("uChunkOffset");
             int boundLod = -1;
             for (const RiverDraw& d : riverDraws_) {
                 const auto it = riverChunks_.find(d.entity);
@@ -395,7 +395,7 @@ public:
             glBlendFunc(GL_SRC_ALPHA, GL_ONE_MINUS_SRC_ALPHA);
             p.Use();
             const GLuint pid       = p.Id();
-            const GLint  locOffset = glGetUniformLocation(pid, "uChunkOffset");
+            const GLint  locOffset = p.UniformLocation("uChunkOffset");
             caveWaterVao_.Bind();
             for (const CaveWaterDraw& d : caveWaterDraws_) {
                 if (!ctx.registry.valid(d.entity)) continue;
@@ -463,7 +463,7 @@ public:
         ImGui::SliderFloat("Force des normales", &normalStrength_, 0.0f, 2.0f);
         ImGui::SliderFloat("Douceur des berges", &bankSoftness_, 0.1f, 10.0f, "%.1f m");
         ImGui::SliderFloat("Turbidite du marais", &murkiness_, 0.0f, 1.0f);
-        ImGui::SliderFloat("Distance des rivieres", &riverDistance_, 256.0f, 2048.0f, "%.0f m");
+        ImGui::SliderFloat("Distance des rivieres", &riverDistance_, 256.0f, 3600.0f, "%.0f m");
         if (ImGui::SmallButton("Recalculer les surfaces")) {
             for (auto& [e, rc] : riverChunks_) rc.baked = false;
         }
@@ -640,6 +640,21 @@ private:
         std::sort(wanted.begin(), wanted.end(), [](const Candidate& a, const Candidate& b) { return a.dist < b.dist; });
         if (wanted.size() > static_cast<std::size_t>(kRiverSlots)) wanted.resize(kRiverSlots);
 
+        // Marquer d'abord les chunks déjà résidents puis libérer immédiatement les slots sortis de portée.
+        for (const Candidate& c : wanted) {
+            if (auto it = riverChunks_.find(c.e); it != riverChunks_.end()) {
+                it->second.lastSeenFrame = poolFrame_;
+            }
+        }
+        for (auto it = riverChunks_.begin(); it != riverChunks_.end();) {
+            if (it->second.lastSeenFrame != poolFrame_) {
+                freeSlots_.push_back(it->second.slot);
+                it = riverChunks_.erase(it);
+            } else {
+                ++it;
+            }
+        }
+
         for (const Candidate& c : wanted) {
             const auto& state = ctx.registry.get<ChunkStateComponent>(c.e);
             const auto& res   = ctx.registry.get<ChunkGpuResources>(c.e);
@@ -672,16 +687,6 @@ private:
                                                       kChunkSizeMeters);
             if (AabbInFrustum(planes, mn, mx)) riverDraws_.push_back({c.e, c.offset, c.dist});
         }
-
-        // Libère en O(N) les emplacements des chunks disparus ou trop loin.
-        for (auto it = riverChunks_.begin(); it != riverChunks_.end();) {
-            if (it->second.lastSeenFrame != poolFrame_) {
-                freeSlots_.push_back(it->second.slot);
-                it = riverChunks_.erase(it);
-            } else {
-                ++it;
-            }
-        }
         std::sort(riverDraws_.begin(), riverDraws_.end(), [](const RiverDraw& a, const RiverDraw& b) {
             const int lodA = a.dist >= 350.0f ? 1 : 0;
             const int lodB = b.dist >= 350.0f ? 1 : 0;
@@ -707,6 +712,7 @@ private:
                 static_cast<std::uint32_t>(riverGridFar_.indexCount), 0u, 0u, 0u, 0u};
             riverPool_.Upload(&cmdNear, sizeof(cmdNear), static_cast<GLintptr>(rc.slot) * 64);
             riverPool_.Upload(&cmdFar, sizeof(cmdFar), static_cast<GLintptr>(rc.slot) * 64 + 32);
+            glMemoryBarrier(GL_BUFFER_UPDATE_BARRIER_BIT);
             // Lecture seule des textures du chunk (slots Dev 1 existants).
             glBindTextureUnit(env::bind::tex::HeightNormal, rc.heightTex);
             glBindTextureUnit(env::bind::tex::BiomeHydro, rc.biomeTex);
@@ -783,7 +789,7 @@ private:
     float normalStrength_     = 0.8f;
     float bankSoftness_       = 1.5f;
     float murkiness_          = 0.7f;
-    float riverDistance_      = 1024.0f;
+    float riverDistance_      = 2600.0f;
     // Eau claire (ordre de grandeur de l'eau de mer du large) : le rouge est absorbé en quelques mètres,
     // la diffusion favorise le bleu -> bleu profond au large, transparence turquoise sur les hauts-fonds.
     float absorption_[3]      = {0.45f, 0.06f, 0.02f};

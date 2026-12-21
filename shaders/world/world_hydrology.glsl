@@ -181,8 +181,8 @@ float applyDrainageValleyAndRiver(vec2 worldPos, float hMacro, float hDetail, Cl
     float effectiveDepth = max(uRiverDepth * 0.85, 2.4) + lakeExtra;
     h -= effectiveDepth * bedBlend * carveInt;
 
-    // Transition douce sous la voûte (évite une discontinuité brutale dans river_surface.comp / foliage)
-    outRiverSDF = mix(sdf, RIVER_SDF_FAR, smoothstep(0.18, 0.45, bestTunnel));
+    // Coupe nette sous la voûte (évite que river_surface.comp ne confonde le lit creusé avec une berge)
+    outRiverSDF = (bestTunnel > 0.24) ? RIVER_SDF_FAR : sdf;
 
     // Masque de portail : perce le terrain intact aux embouchures sur toute la section du tunnel (pas de seuil en Y)
     float dAxis    = rawSdf + localWidth;

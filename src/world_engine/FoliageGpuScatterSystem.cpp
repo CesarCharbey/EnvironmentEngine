@@ -41,6 +41,7 @@ namespace {
 constexpr std::string_view kProducer                  = "FoliageGpuScatterSystem";
 constexpr std::size_t      kMaxFullFoliageChunks      = 110;
 constexpr std::size_t      kMaxImpostorFoliageChunks  = 720;
+constexpr std::uint32_t    kFullSlotMaxInstances      = 8192;
 constexpr std::uint32_t    kImpostorMaxTreesPerChunk  = 2560;
 constexpr std::size_t      kMaxFreeFullSlots          = 16;
 constexpr std::size_t      kMaxFreeImpostorSlots      = 64;
@@ -163,7 +164,7 @@ public:
         if (!enabled_) return;
 
         // 2. Sélection des chunks éligibles à générer / mettre à jour cette frame.
-        std::vector<ScatterCandidate> candidates;
+        candidates_.clear();
         auto view = ctx.registry.view<const ChunkCoordComponent, ChunkStateComponent, const ChunkGpuResources>(
             entt::exclude<MockChunkTag>);
         for (const entt::entity e : view) {
@@ -196,15 +197,15 @@ public:
                                ((state.readyMask & ChunkReady::Foliage) == 0);
             if (!dirty) continue;
 
-            candidates.push_back({e, coord.coord, dist, desiredTier});
+            candidates_.push_back({e, coord.coord, dist, desiredTier});
         }
 
-        std::sort(candidates.begin(), candidates.end(),
+        std::sort(candidates_.begin(), candidates_.end(),
                   [](const ScatterCandidate& a, const ScatterCandidate& b) { return a.distMeters < b.distMeters; });
 
         const std::size_t budget = static_cast<std::size_t>(std::max(maxChunksPerFrame_, 1));
-        if (candidates.size() > budget) candidates.resize(budget);
-        pendingQueue_ = std::move(candidates);
+        if (candidates_.size() > budget) candidates_.resize(budget);
+        pendingQueue_ = candidates_;
     }
 
     void Render(EngineContext& ctx) override {
@@ -231,7 +232,7 @@ public:
         }
 
         const std::uint32_t maxTotal = static_cast<std::uint32_t>(
-            std::clamp(maxInstancesPerChunk_, 0, static_cast<int>(kFoliageMaxInstancesPerChunk)));
+            std::clamp(maxInstancesPerChunk_, 0, static_cast<int>(kFullSlotMaxInstances)));
         const std::uint32_t cap0 = 0u;                                               // Grass gérée par l'anneau dynamique Early-Z
         const std::uint32_t cap2 = std::min(kImpostorMaxTreesPerChunk, (maxTotal * 420u) / 1000u);  // Tree (identique tier 0/1)
         const std::uint32_t cap1 = std::min(1792u, (maxTotal - cap2) / 2u);          // Shrub
@@ -271,17 +272,11 @@ public:
         countersSsbo_.ClearRangeZero(static_cast<GLintptr>(8u * sizeof(std::uint32_t)),
                                      static_cast<GLsizeiptr>(kMaxScatterBatch * 4u * sizeof(std::uint32_t)));
 
-        struct PreparedDispatch {
-            entt::entity entity = entt::null;
-            std::uint8_t desiredTier = 0;
-            bool         wantCompact = false;
-            std::size_t  slotIdx = 0;
-        };
-        std::vector<PreparedDispatch> prepared;
-        prepared.reserve(std::min(pendingQueue_.size(), kMaxScatterBatch));
+        prepared_.clear();
+        prepared_.reserve(std::min(pendingQueue_.size(), kMaxScatterBatch));
 
         for (const ScatterCandidate& cand : pendingQueue_) {
-            if (prepared.size() >= kMaxScatterBatch) break;
+            if (prepared_.size() >= kMaxScatterBatch) break;
             if (!ctx.registry.valid(cand.entity)) continue;
             const auto& state  = ctx.registry.get<ChunkStateComponent>(cand.entity);
             const auto& gpuRes = ctx.registry.get<ChunkGpuResources>(cand.entity);
@@ -289,7 +284,7 @@ public:
                 continue;
             }
             const bool        wantCompact = (cand.desiredTier == 1);
-            const std::size_t slotIdx     = prepared.size();
+            const std::size_t slotIdx     = prepared_.size();
             if (wantCompact) {
                 params.partBase   = impPartBase;
                 params.partCap    = impPartCap;
@@ -301,25 +296,18 @@ public:
             }
             params.chunkInfo = {cand.coord.x, cand.coord.y, seed_, static_cast<int>(slotIdx)};
             std::memcpy(paramsStaging_.data() + slotIdx * paramsStride_, &params, sizeof(FoliageParamsUbo));
-            prepared.push_back({cand.entity, cand.desiredTier, wantCompact, slotIdx});
+            prepared_.push_back({cand.entity, cand.desiredTier, wantCompact, slotIdx});
         }
 
-        if (prepared.empty()) return;
+        if (prepared_.empty()) return;
 
-        paramsUbo_.Upload(paramsStaging_.data(), static_cast<GLsizeiptr>(prepared.size() * paramsStride_));
+        paramsUbo_.Upload(paramsStaging_.data(), static_cast<GLsizeiptr>(prepared_.size() * paramsStride_));
         glMemoryBarrier(GL_BUFFER_UPDATE_BARRIER_BIT | GL_SHADER_STORAGE_BARRIER_BIT);
 
         // Passe 1 : acquisition des slots + réinitialisation CPU des commandes indirectes.
-        struct ActiveDispatch {
-            entt::entity         entity      = entt::null;
-            std::uint8_t         desiredTier = 0;
-            bool                 wantCompact = false;
-            std::size_t          slotIdx     = 0;
-            ChunkFoliageBinding* binding     = nullptr;
-        };
-        std::vector<ActiveDispatch> activeJobs;
-        activeJobs.reserve(prepared.size());
-        for (const PreparedDispatch& job : prepared) {
+        activeJobs_.clear();
+        activeJobs_.reserve(prepared_.size());
+        for (const PreparedDispatch& job : prepared_) {
             if (!ctx.registry.valid(job.entity)) continue;
             const auto& state  = ctx.registry.get<const ChunkStateComponent>(job.entity);
             const auto& gpuRes = ctx.registry.get<const ChunkGpuResources>(job.entity);
@@ -333,16 +321,16 @@ public:
             } else {
                 binding.slot.indirectCmdBuf.UploadSpan(std::span<const DrawElementsIndirectCommand>(fullInitCmds));
             }
-            activeJobs.push_back({job.entity, job.desiredTier, job.wantCompact, job.slotIdx, &binding});
+            activeJobs_.push_back({job.entity, job.desiredTier, job.wantCompact, job.slotIdx, &binding});
         }
-        if (activeJobs.empty()) return;
+        if (activeJobs_.empty()) return;
 
         // Barrière obligatoire entre UploadSpan (glNamedBufferSubData) et les atomicAdd du compute shader.
         glMemoryBarrier(GL_BUFFER_UPDATE_BARRIER_BIT | GL_SHADER_STORAGE_BARRIER_BIT);
 
         // Passe 2 : dispatches compute GPU sur les commandes fraîchement remises à zéro.
         bool dispatchedAny = false;
-        for (const ActiveDispatch& job : activeJobs) {
+        for (const ActiveDispatch& job : activeJobs_) {
             if (!ctx.registry.valid(job.entity)) continue;
             auto& state  = ctx.registry.get<ChunkStateComponent>(job.entity);
             auto& gpuRes = ctx.registry.get<ChunkGpuResources>(job.entity);
@@ -363,7 +351,7 @@ public:
 
             gpuRes.foliageInstanceSSBO      = binding.slot.instanceSsbo.Id();
             gpuRes.foliageIndirectCmdBuffer = binding.slot.indirectCmdBuf.Id();
-            gpuRes.foliageInstanceCapacity  = job.wantCompact ? kImpostorMaxTreesPerChunk : kFoliageMaxInstancesPerChunk;
+            gpuRes.foliageInstanceCapacity  = job.wantCompact ? kImpostorMaxTreesPerChunk : kFullSlotMaxInstances;
             gpuRes.foliageCommandCount      = kFoliageArchetypeCount;
             state.readyMask                |= ChunkReady::Foliage;
 
@@ -412,7 +400,7 @@ public:
         }
         const double vramMb =
             static_cast<double>(fullAct + freeFullPool_.size()) *
-                (static_cast<double>(kFoliageMaxInstancesPerChunk) * sizeof(FoliageInstance) + 128.0) / (1024.0 * 1024.0)
+                (static_cast<double>(kFullSlotMaxInstances) * sizeof(FoliageInstance) + 128.0) / (1024.0 * 1024.0)
             + static_cast<double>(impAct + freeImpostorPool_.size()) *
                 (static_cast<double>(kImpostorMaxTreesPerChunk) * sizeof(FoliageInstance) + 128.0) / (1024.0 * 1024.0);
         ImGui::Text("Chunks complets : %zu / %zu | Imposteurs : %zu / %zu (~%.0f Mio)",
@@ -430,7 +418,7 @@ public:
         ImGui::SeparatorText("Densite");
         changed |= ImGui::SliderFloat("Densite globale", &globalDensity_, 0.0f, 50.0f, "%.2f inst / 100 m2");
         changed |= ImGui::SliderInt("Instances max / chunk", &maxInstancesPerChunk_, 0,
-                                    static_cast<int>(kFoliageMaxInstancesPerChunk));
+                                    static_cast<int>(kFullSlotMaxInstances));
         if (ImGui::BeginTable("##density", 1 + static_cast<int>(kFoliageArchetypeCount),
                               ImGuiTableFlags_Borders | ImGuiTableFlags_RowBg | ImGuiTableFlags_SizingStretchSame)) {
             ImGui::TableSetupColumn("Biome");
@@ -472,7 +460,7 @@ private:
             return s;
         }
         PooledFoliageSlot s;
-        const std::size_t cap = compact ? kImpostorMaxTreesPerChunk : kFoliageMaxInstancesPerChunk;
+        const std::size_t cap = compact ? kImpostorMaxTreesPerChunk : kFullSlotMaxInstances;
         s.instanceSsbo.Create(
             static_cast<GLsizeiptr>(cap * sizeof(FoliageInstance)),
             0, nullptr, compact ? "world.foliageImpostors" : "world.foliageInstances");
@@ -511,7 +499,24 @@ private:
     std::array<std::vector<PooledFoliageSlot>, 3>         retiredFull_;
     std::array<std::vector<PooledFoliageSlot>, 3>         retiredImpostor_;
     std::size_t                                           retireSlot_ = 0;
-    std::vector<ScatterCandidate>                         pendingQueue_;
+    struct PreparedDispatch {
+        entt::entity entity      = entt::null;
+        std::uint8_t desiredTier = 0;
+        bool         wantCompact = false;
+        std::size_t  slotIdx     = 0;
+    };
+    struct ActiveDispatch {
+        entt::entity         entity      = entt::null;
+        std::uint8_t         desiredTier = 0;
+        bool                 wantCompact = false;
+        std::size_t          slotIdx     = 0;
+        ChunkFoliageBinding* binding     = nullptr;
+    };
+
+    std::vector<ScatterCandidate> candidates_;
+    std::vector<PreparedDispatch> prepared_;
+    std::vector<ActiveDispatch>   activeJobs_;
+    std::vector<ScatterCandidate> pendingQueue_;
 
     std::uint32_t shaderGen_       = 0;
     std::uint32_t paramsVersion_   = 1;

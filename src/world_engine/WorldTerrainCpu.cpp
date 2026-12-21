@@ -429,10 +429,9 @@ float EvalMacroBaseHeightCpu(glm::vec2 worldPos, const WorldGenParams& p, Climat
     return h;
 }
 
-float EvalTerrainHeightCpu(glm::vec2 worldPos, const WorldGenParams& p, ClimateSample* outClimate) {
-    ClimateSample c;
-    float h = EvalMacroBaseHeightCpu(worldPos, p, &c);
-    if (outClimate) *outClimate = c;
+float EvalTerrainHeightFromMacroCpu(glm::vec2 worldPos, float hMacro, const ClimateSample& c,
+                                    const WorldGenParams& p, bool applySwamp) {
+    float h = hMacro;
     if (c.continentalness < kOceanEarlyOut) return h;
 
     // 2. Micro-relief de surface (dunes & ondulations synchronisées avec world_relief.glsl)
@@ -589,7 +588,7 @@ float EvalTerrainHeightCpu(glm::vec2 worldPos, const WorldGenParams& p, ClimateS
     }
 
     // 6. Mosaïque de bayou (îlots émergés & chenaux peu profonds)
-    if (c.swamp > 0.001f) {
+    if (applySwamp && c.swamp > 0.001f) {
         const float     basinBlend = glm::smoothstep(0.18f, 0.58f, c.swamp);
         const float     waterBase  = std::max(p.swampLevel, p.oceanLevel + 0.5f);
         const glm::vec2 chWarp     = worldPos
@@ -607,6 +606,13 @@ float EvalTerrainHeightCpu(glm::vec2 worldPos, const WorldGenParams& p, ClimateS
     return h;
 }
 
+float EvalTerrainHeightCpu(glm::vec2 worldPos, const WorldGenParams& p, ClimateSample* outClimate) {
+    ClimateSample c;
+    const float   hMacro = EvalMacroBaseHeightCpu(worldPos, p, &c);
+    if (outClimate) *outClimate = c;
+    return EvalTerrainHeightFromMacroCpu(worldPos, hMacro, c, p, true);
+}
+
 glm::vec2 EstimateChunkHeightRange(glm::ivec2 chunkCoord, const WorldGenParams& p) {
     float           minH   = std::numeric_limits<float>::max();
     float           maxH   = std::numeric_limits<float>::lowest();
@@ -621,7 +627,7 @@ glm::vec2 EstimateChunkHeightRange(glm::ivec2 chunkCoord, const WorldGenParams& 
         }
     }
     const float detailMargin = p.heightAmplitude * 0.12f + 40.0f;
-    const float minBound     = std::min(minH - detailMargin - p.riverDepth - 220.0f, p.oceanLevel - 10.0f);
+    const float minBound     = std::min(minH - detailMargin - p.riverDepth - 120.0f, p.oceanLevel - 10.0f);
     return {minBound, maxH + detailMargin};
 }
 

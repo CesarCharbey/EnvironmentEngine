@@ -243,8 +243,15 @@ void main() {
         float sunShadow   = 0.0;
         if (sunLit && caveDirectVis > 0.001 && (sunCloud > 0.001 || uDebugView == 9 || uDebugView == 12)) {
             if (isImpostor) {
-                // Les imposteurs LOD2 (plans 2D) ne doivent pas s'auto-ombrer contre le volume 3D CSM.
+                // Les imposteurs LOD2 (plans 2D) avancent leur lookup CSM de 7 m vers le soleil pour éviter
+                // l'auto-ombrage contre leur propre proxy 3D tout en recevant les ombres des arbres voisins.
                 sunShadow = TerrainMacroShadow(P + shSunN * 1.5, sunDir, uTerrainShadowTexel * 0.45);
+                if (sunShadow > 0.001 && uCsmAvailable && dot(sunDir, uCsmLightDir) > 0.99 && dist < uLight.csmSplits.z) {
+                    int   impCasc = -1;
+                    float csmImp  = CascadedShadow(P + sunDir * 7.0, sunDir, sunDir, dist, shadowNoise, impCasc);
+                    float csmFade = 1.0 - smoothstep(uLight.csmSplits.z * 0.78, uLight.csmSplits.z, dist);
+                    sunShadow     = min(sunShadow, mix(1.0, csmImp, csmFade));
+                }
                 if (sunShadow > 0.001 && !(uTerrainShadowAvailable && uTerrainShadows)) {
                     sunShadow = min(sunShadow, VoxelShadow(P, shSunN, sunDir, shadowNoise));
                 }

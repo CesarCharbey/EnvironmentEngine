@@ -43,14 +43,10 @@ in VS_OUT {
     flat float impDistCam;
 } fsIn;
 
-float Bayer4x4(ivec2 p) {
-    const float kBayer[16] = float[16](
-         0.0 / 16.0,  8.0 / 16.0,  2.0 / 16.0, 10.0 / 16.0,
-        12.0 / 16.0,  4.0 / 16.0, 14.0 / 16.0,  6.0 / 16.0,
-         3.0 / 16.0, 11.0 / 16.0,  1.0 / 16.0,  9.0 / 16.0,
-        15.0 / 16.0,  7.0 / 16.0, 13.0 / 16.0,  5.0 / 16.0
-    );
-    return kBayer[(p.y & 3) * 4 + (p.x & 3)];
+float TemporalDither(vec2 fragCoord) {
+    float frame = float(uEnv.frameInfo.x & 63u);
+    vec2  p     = fragCoord + vec2(5.588238) * frame;
+    return fract(52.9829189 * fract(dot(p, vec2(0.06711056, 0.00583715))));
 }
 
 layout(location = 0) out vec4 oAlbedo;
@@ -98,20 +94,20 @@ vec3 BiomeFoliageTint(int archetype, int variant) {
 }
 
 void main() {
-    // Cross-fade dithéré complémentaire 4x4 Bayer (LOD_out + LOD_in couvrent 100 % des pixels)
+    // Cross-fade spatio-temporel IGN complémentaire (intégré par le TAA sans motif de grille fixe)
     if (fsIn.archetype == FOLIAGE_TREE && uLodStage >= 0) {
-        float bayer = Bayer4x4(ivec2(gl_FragCoord.xy));
+        float dither = TemporalDither(gl_FragCoord.xy);
         if (uLodStage == 0) {
             float fOut = 1.0 - smoothstep(uLodRanges.y, uLodRanges.x, fsIn.distCam);
-            if (fOut < 0.999 && bayer >= fOut) discard;
+            if (fOut < 0.999 && dither >= fOut) discard;
         } else if (uLodStage == 1) {
             float fIn  = smoothstep(uLodRanges.y, uLodRanges.x, fsIn.distCam);
             float fOut = 1.0 - smoothstep(uLodRanges.w, uLodRanges.z, fsIn.distCam);
-            if (fIn < 0.999 && (1.0 - bayer) >= fIn) discard;
-            if (fOut < 0.999 && bayer >= fOut) discard;
+            if (fIn < 0.999 && (1.0 - dither) >= fIn) discard;
+            if (fOut < 0.999 && dither >= fOut) discard;
         } else if (uLodStage == 2) {
             float fIn = smoothstep(uLodRanges.w, uLodRanges.z, fsIn.distCam);
-            if (fIn < 0.999 && (1.0 - bayer) >= fIn) discard;
+            if (fIn < 0.999 && (1.0 - dither) >= fIn) discard;
         }
     }
 
@@ -137,14 +133,19 @@ void main() {
         vec2 quadOrigin = vec2(float(vIdx & 1), float(vIdx >> 1)) * 0.5;
         vec2 padUv      = mix(vec2(2.0 / 64.0), vec2(62.0 / 64.0), uvLocal);
 
-        vec4 nSample;
-        if (fsIn.impDistCam > 480.0) {
-            vec2 domCell = fsIn.impCell0;
-            if (fsIn.impWeights.y >= fsIn.impWeights.x && fsIn.impWeights.y >= fsIn.impWeights.z) {
-                domCell = fsIn.impCell1;
-            } else if (fsIn.impWeights.z >= fsIn.impWeights.x) {
-                domCell = fsIn.impCell2;
-            }
+        vec4  nSample;
+        float blend1Tap = smoothstep(460.0, 620.0, fsIn.impDistCam);
+        vec2  domCell   = fsIn.impCell0;
+        vec3  domMask   = vec3(1.0, 0.0, 0.0);
+        if (fsIn.impWeights.y >= fsIn.impWeights.x && fsIn.impWeights.y >= fsIn.impWeights.z) {
+            domCell = fsIn.impCell1;
+            domMask = vec3(0.0, 1.0, 0.0);
+        } else if (fsIn.impWeights.z >= fsIn.impWeights.x) {
+            domCell = fsIn.impCell2;
+            domMask = vec3(0.0, 0.0, 1.0);
+        }
+
+        if (blend1Tap >= 0.999) {
             vec2 uvA = quadOrigin + (domCell + padUv) * cellStep;
             vec4 tA  = textureGrad(uFoliageAlbedoAtlas, uvA, duvDx, duvDy);
             if (tA.a < 0.42) discard;
@@ -157,7 +158,7 @@ void main() {
             vec4 t0  = textureGrad(uFoliageAlbedoAtlas, uv0, duvDx, duvDy);
             vec4 t1  = textureGrad(uFoliageAlbedoAtlas, uv1, duvDx, duvDy);
             vec4 t2  = textureGrad(uFoliageAlbedoAtlas, uv2, duvDx, duvDy);
-            vec3 w   = fsIn.impWeights;
+            vec3 w   = mix(fsIn.impWeights, domMask, blend1Tap);
             float aAcc = t0.a * w.x + t1.a * w.y + t2.a * w.z;
             if (aAcc < 0.42) discard;
             float iw0 = t0.a * w.x;
@@ -210,10 +211,13 @@ void main() {
         } else if (fsIn.archetype == FOLIAGE_GRASS && fsIn.variant == 1) {
             zoneTint = mix(vec3(1.06, 0.90, 0.58), vec3(0.78, 0.94, 0.56), lush);
         }
-        albedo *= zoneTint;
-        // Raccord auto-ombrage de canopée aligné sur la transition LOD1 -> imposteur (200..340 m)
         if (uIsImpostor != 0) {
-            albedo *= mix(1.0, 0.84, smoothstep(200.0, 340.0, fsIn.impDistCam));
+            float impLeafMask = smoothstep(0.02, 0.12, albedo.g - albedo.r * 0.78);
+            albedo *= mix(vec3(1.0), zoneTint, mix(0.25, 1.0, impLeafMask));
+            // Raccord auto-ombrage de canopée là où CSM C2 s'estompe (380..520 m)
+            albedo *= mix(1.0, 0.84, smoothstep(380.0, 520.0, fsIn.impDistCam));
+        } else {
+            albedo *= zoneTint;
         }
     }
 
@@ -222,7 +226,7 @@ void main() {
     albedo *= varTint;
 
     float roughness = (fsIn.archetype == FOLIAGE_ROCK) ? 0.82 : (fsIn.leafMask > 0.5 ? 0.86 : 0.93);
-    float bendUp    = (uIsImpostor != 0) ? 0.54
+    float bendUp    = (uIsImpostor != 0) ? 0.58
                     : ((fsIn.archetype == FOLIAGE_GRASS) ? 0.94 : (fsIn.leafMask * 0.58));
 
     vec3 N = normalize(mix(geomN, vec3(0.0, 1.0, 0.0), bendUp));

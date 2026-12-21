@@ -60,7 +60,7 @@ public:
         const std::array<float, kLodCount> area = {pi * r0 * r0, pi * std::max(0.0f, r1 * r1 - r0 * r0),
                                                    pi * std::max(0.0f, r * r - r1 * r1)};
         for (std::size_t lod = 0; lod < kLodCount; ++lod) {
-            const int count = static_cast<int>(area[lod] * 1.1f) + 24;
+            const int count = std::min(static_cast<int>(area[lod] * 1.1f) + 24, maxFreeSlotsPerLod_);
             pools_[lod].reserve(static_cast<std::size_t>(count));
             for (int i = 0; i < count; ++i) pools_[lod].push_back(AllocateSlot(static_cast<std::uint8_t>(lod)));
         }
@@ -87,14 +87,14 @@ public:
                                    static_cast<float>(absoluteCamPos.z / kChunkSizeMeters));
 
         // 1. Finalisation des évictions marquées à la frame N-1 (destruction sécurisée à N+1)
-        std::vector<entt::entity> toDestroy;
+        toDestroy_.clear();
         auto view = ctx.registry.view<ChunkCoordComponent, ChunkStateComponent>(entt::exclude<MockChunkTag>);
         for (auto [entity, coord, state] : view.each()) {
             if (state.state == ChunkState::Evicting) {
-                toDestroy.push_back(entity);
+                toDestroy_.push_back(entity);
             }
         }
-        for (entt::entity entity : toDestroy) {
+        for (entt::entity entity : toDestroy_) {
             const auto& coord = ctx.registry.get<ChunkCoordComponent>(entity);
             auto it = activeResources_.find(entity);
             if (it != activeResources_.end()) {
@@ -154,8 +154,6 @@ public:
             gpuRes.heightNormalTex = fresh.heightNormalTex.Id();
             gpuRes.biomeHydroTex   = fresh.biomeHydroTex.Id();
             ctx.registry.get<ChunkCoordComponent>(cand.entity).lod = cand.lod;
-            auto& st = ctx.registry.get<ChunkStateComponent>(cand.entity);
-            st.readyMask &= ~(ChunkReady::HeightNormal | ChunkReady::BiomeHydro);
 
             resIt->second = std::move(fresh);
             retiredPools_[retireSlot_][old.lod].push_back(std::move(old));
@@ -165,8 +163,7 @@ public:
         }
 
         // 3. Collecte et tri des chunks manquants par distance croissante à la caméra
-        struct Candidate { glm::ivec2 coord; int distSq; };
-        std::vector<Candidate> candidates;
+        streamCandidates_.clear();
         const int viewSq = viewRadiusChunks_ * viewRadiusChunks_;
 
         for (int x = -viewRadiusChunks_; x <= viewRadiusChunks_; ++x) {
@@ -175,18 +172,18 @@ public:
                 if (dSq <= viewSq) {
                     glm::ivec2 target(centerChunk.x + x, centerChunk.y + y);
                     if (chunkMap_.find(target) == chunkMap_.end()) {
-                        candidates.push_back({target, dSq});
+                        streamCandidates_.push_back({target, dSq});
                     }
                 }
             }
         }
 
-        std::sort(candidates.begin(), candidates.end(),
-                  [](const Candidate& a, const Candidate& b) { return a.distSq < b.distSq; });
+        std::sort(streamCandidates_.begin(), streamCandidates_.end(),
+                  [](const StreamCandidate& a, const StreamCandidate& b) { return a.distSq < b.distSq; });
 
         // 4. Création des chunks les plus proches en priorité, directement au bon LOD
         int requests = 0;
-        for (const auto& cand : candidates) {
+        for (const auto& cand : streamCandidates_) {
             if (requests >= maxRequestsPerFrame_) break;
 
             const float        dist = glm::length(glm::vec2(cand.coord) + 0.5f - camChunkF);
@@ -366,15 +363,15 @@ private:
 
     int   viewRadiusChunks_     = 14;
     int   unloadRadiusChunks_   = 16;
-    int   maxRequestsPerFrame_  = 14;
-    int   maxEvictionsPerFrame_ = 18;
+    int   maxRequestsPerFrame_  = 24;
+    int   maxEvictionsPerFrame_ = 28;
     bool  freezeStreaming_      = false;
 
     // LOD : seuils en chunks (distance caméra -> centre du chunk) : LOD 0 < [0] <= LOD 1 < [1] <= LOD 2
     bool  lodEnabled_           = true;
     float lodDistances_[kLodCount - 1] = {7.0f, 11.5f};
     float lodHysteresis_        = 1.0f;
-    int   maxLodSwapsPerFrame_  = 4;
+    int   maxLodSwapsPerFrame_  = 10;
     int   maxFreeSlotsPerLod_   = 96;
 
     std::array<int, kLodCount> pendingSlotsNeeded_{};
@@ -385,7 +382,13 @@ private:
     std::array<std::vector<PooledChunk>, kLodCount>                  pools_;
     std::array<std::array<std::vector<PooledChunk>, kLodCount>, 3>   retiredPools_;
     std::size_t                                                      retireSlot_ = 0;
-    std::vector<LodSwap> lodSwapCandidates_;
+    struct StreamCandidate {
+        glm::ivec2 coord{0};
+        int        distSq = 0;
+    };
+    std::vector<entt::entity>    toDestroy_;
+    std::vector<StreamCandidate> streamCandidates_;
+    std::vector<LodSwap>         lodSwapCandidates_;
     std::unordered_map<entt::entity, PooledChunk> activeResources_;
     std::unordered_map<glm::ivec2, entt::entity, IVec2Hash> chunkMap_;
 };

@@ -87,55 +87,95 @@ bool SphereInFrustum(vec3 center, float radius) {
     return true;
 }
 
-void EmitInstance(uint bucket, FoliageInstance inst, vec3 relPos) {
-    uint slot = atomicAdd(dstCmds[bucket].instanceCount, 1u);
-    if (slot < uBucketCap[bucket]) {
-        inst.positionScale.xyz = relPos;
-        dstInstances[uBucketBase[bucket] + slot] = inst;
-    }
-}
+shared uint sBucketCount[7];
+shared uint sBucketBase[7];
 
 void main() {
-    uint arch = uint(uFirstArch) + gl_WorkGroupID.y;
-    if (arch < 1u || arch >= 4u) return;
+    if (gl_LocalInvocationIndex < 7u) {
+        sBucketCount[gl_LocalInvocationIndex] = 0u;
+    }
+    barrier();
 
-    DrawElementsIndirectCommand sc = srcCmds[arch];
-    uint idx = gl_GlobalInvocationID.x;
-    if (idx >= sc.instanceCount) return;
+    uint arch     = uint(uFirstArch) + gl_WorkGroupID.y;
+    uint idx      = gl_GlobalInvocationID.x;
+    bool isActive = (arch >= 1u && arch < 4u);
 
-    FoliageInstance inst = srcInstances[sc.baseInstance + idx];
-    vec3 relPos = uChunkOffset + inst.positionScale.xyz;
+    FoliageInstance inst;
+    vec3 relPos = vec3(0.0);
+    int  b0     = -1;
+    int  b1     = -1;
+    uint slot0  = 0u;
+    uint slot1  = 0u;
 
-    float radius = (arch == 2u) ? 18.0 : 3.0;
-    if (!SphereInFrustum(relPos + vec3(0.0, (arch == 2u) ? 9.0 : 1.5, 0.0), radius)) return;
+    if (isActive) {
+        DrawElementsIndirectCommand sc = srcCmds[arch];
+        if (idx >= sc.instanceCount) {
+            isActive = false;
+        } else {
+            inst   = srcInstances[sc.baseInstance + idx];
+            relPos = uChunkOffset + inst.positionScale.xyz;
 
-    float d = length(relPos - envCameraPosition());
-    if (uUseHiz != 0 && d > 60.0) {
-        float sc       = max(inst.positionScale.w, 0.5);
-        float radiusXZ = (arch == 2u) ? (7.5 * sc) : 2.5;
-        float heightY  = (arch == 2u) ? (22.0 * sc) : 3.5;
-        if (IsOccludedByTerrainHiz(relPos, radiusXZ, heightY)) return;
+            float radius = (arch == 2u) ? 18.0 : 3.0;
+            if (!SphereInFrustum(relPos + vec3(0.0, (arch == 2u) ? 9.0 : 1.5, 0.0), radius)) {
+                isActive = false;
+            } else {
+                float d = length(relPos - envCameraPosition());
+                if (uUseHiz != 0 && d > 60.0) {
+                    float scF      = max(inst.positionScale.w, 0.5);
+                    float radiusXZ = (arch == 2u) ? (7.5 * scF) : 2.5;
+                    float heightY  = (arch == 2u) ? (22.0 * scF) : 3.5;
+                    if (IsOccludedByTerrainHiz(relPos, radiusXZ, heightY)) {
+                        isActive = false;
+                    }
+                }
+                if (isActive) {
+                    if (arch == 2u) {
+                        if (d <= uMaxDists.z) {
+                            bool isConifer = (int(inst.params.z + 0.5) == 0);
+                            if (d <= uLodRanges.x) {
+                                b0 = isConifer ? 0 : 1;
+                            }
+                            if (uLodRanges.z > uLodRanges.x + 1.0 && d >= uLodRanges.y && d <= uLodRanges.z) {
+                                if (b0 < 0) b0 = isConifer ? 2 : 3;
+                                else        b1 = isConifer ? 2 : 3;
+                            }
+                            if (d >= uLodRanges.w) {
+                                if (b0 < 0) b0 = 6;
+                                else        b1 = 6;
+                            }
+                        }
+                    } else if (arch == 1u) {
+                        if (d <= uMaxDists.x) b0 = 4;
+                    } else if (arch == 3u) {
+                        if (d <= uMaxDists.y) b0 = 5;
+                    }
+                }
+            }
+        }
     }
 
-    if (arch == 2u) {
-        if (d > uMaxDists.z) return;
-        bool isConifer = (int(inst.params.z + 0.5) == 0);
-        if (d <= uLodRanges.x) {
-            EmitInstance(isConifer ? 0u : 1u, inst, relPos);
+    if (b0 >= 0) slot0 = atomicAdd(sBucketCount[b0], 1u);
+    if (b1 >= 0) slot1 = atomicAdd(sBucketCount[b1], 1u);
+    barrier();
+
+    if (gl_LocalInvocationIndex < 7u) {
+        uint cnt = sBucketCount[gl_LocalInvocationIndex];
+        sBucketBase[gl_LocalInvocationIndex] = (cnt > 0u) ? atomicAdd(dstCmds[gl_LocalInvocationIndex].instanceCount, cnt) : 0u;
+    }
+    barrier();
+
+    if (b0 >= 0) {
+        uint gSlot = sBucketBase[b0] + slot0;
+        if (gSlot < uBucketCap[b0]) {
+            inst.positionScale.xyz = relPos;
+            dstInstances[uBucketBase[b0] + gSlot] = inst;
         }
-        if (d >= uLodRanges.y && d <= uLodRanges.z) {
-            EmitInstance(isConifer ? 2u : 3u, inst, relPos);
-        }
-        if (d >= uLodRanges.w) {
-            EmitInstance(6u, inst, relPos);
-        }
-    } else if (arch == 1u) {
-        if (d <= uMaxDists.x) {
-            EmitInstance(4u, inst, relPos);
-        }
-    } else if (arch == 3u) {
-        if (d <= uMaxDists.y) {
-            EmitInstance(5u, inst, relPos);
+    }
+    if (b1 >= 0) {
+        uint gSlot = sBucketBase[b1] + slot1;
+        if (gSlot < uBucketCap[b1]) {
+            inst.positionScale.xyz = relPos;
+            dstInstances[uBucketBase[b1] + gSlot] = inst;
         }
     }
 }
