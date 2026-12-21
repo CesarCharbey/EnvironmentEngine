@@ -474,11 +474,17 @@ void BuildPlateHydrology(glm::ivec2 plateCell, const WorldGenParams& p,
                 }
             }
         } else {
-            // Embouchure : prolongée jusque dans l'océan de la plaque avec estuaire élargi
+            // Embouchure : prolongée loin dans l'océan pour franchir les dunes côtières et méandres
             const bool  hitsOcean = !inPlate[v] || outNodes[v].altitude <= p.oceanLevel;
-            const float endH      = std::min(altUV, hitsOcean ? (p.oceanLevel - 3.0f) : altV);
-            const float endW      = hitsOcean ? std::min(wV * 1.45f, p.riverWidthMax * 0.65f) : wV * 1.15f;
-            pushEdge(midUV, outNodes[v].position, altUV, endH, wMidU, endW);
+            const float endH      = std::min(altUV, hitsOcean ? (p.oceanLevel - 4.0f) : altV);
+            const float endW      = hitsOcean ? std::min(wV * 1.65f, p.riverWidthMax * 0.70f) : wV * 1.15f;
+            glm::vec2   endP      = outNodes[v].position;
+            if (hitsOcean) {
+                const glm::vec2 dir = outNodes[v].position - midUV;
+                const float     len = glm::length(dir);
+                if (len > 1e-3f) endP += (dir / len) * 75.0f;
+            }
+            pushEdge(midUV, endP, altUV, endH, wMidU, endW);
         }
     }
 }

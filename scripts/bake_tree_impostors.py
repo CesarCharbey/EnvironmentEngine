@@ -36,9 +36,7 @@ from fetch_polyhaven_assets import (  # noqa: E402
 
 REPO_ROOT = SCRIPT_DIR.parent
 OUT_DIR = REPO_ROOT / "assets" / "foliage"
-PREVIEW_PATH = pathlib.Path(
-    "/home/thomas/.gemini/antigravity/brain/0a5c6ee3-75b4-4d11-9a20-3925003eaf6d/scratch/impostor_preview.png"
-)
+PREVIEW_PATH = pathlib.Path("/tmp/impostor_preview.png")
 
 GRID_SIZE = 8          # 8x8 = 64 views (even -> avoids zenith singularity)
 CELL_SIZE = 128        # 128x128 px per view -> 1024x1024 per species -> 2048x2048 total

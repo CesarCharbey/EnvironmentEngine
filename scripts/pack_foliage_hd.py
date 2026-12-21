@@ -375,7 +375,7 @@ class MeshBuilderHD:
 
     def add_arched_bough_card(self, stem_pos: np.ndarray, fwd: np.ndarray, right: np.ndarray,
                               length: float, width: float, arch_drop: float, tip_lift: float,
-                              v_fold: float, normal_bias: np.ndarray, rect):
+                              v_fold: float, normal_bias: np.ndarray, rect, roll: float = 0.0):
         """
         True 3D arched V-dihedral branch card (8 tris / 9 verts? No: 4 tris / 6 verts? Actually
         2 lengthwise segments x 2 side halves = 3x3 grid = 8 tris OR lightweight 2x3 = 4 tris).
@@ -393,6 +393,11 @@ class MeshBuilderHD:
         f /= max(float(np.linalg.norm(f)), 1e-5)
         r = np.asarray(right, dtype=np.float32)
         r /= max(float(np.linalg.norm(r)), 1e-5)
+        if abs(roll) > 1e-5:
+            cr = math.cos(roll)
+            sr = math.sin(roll)
+            r = r * cr + np.cross(f, r) * sr + f * (float(np.dot(f, r)) * (1.0 - cr))
+            r /= max(float(np.linalg.norm(r)), 1e-5)
         u_ax = np.cross(r, f)
         if float(u_ax[1]) < 0.0:
             u_ax = -u_ax
@@ -477,67 +482,75 @@ class MeshBuilderHD:
 
 
 def build_conifer_hd(lod: int = 0, seed: int = 11):
-    """Photorealistic 18.0 m alpine spruce/fir with arched V-dihedral whorls anchored into trunk."""
+    """Lush, dense 18.0 m alpine spruce/fir with overlapping fronds anchored inside the trunk."""
     rng = np.random.default_rng(seed)
     bark = MeshBuilderHD("bark_mat")
     leaves = MeshBuilderHD("leaf_mat")
 
     bark.add_tube(
         [np.array([0.0,  -0.6, 0.0]),
-         np.array([0.04,  1.2, -0.02]),
-         np.array([0.07,  5.0, -0.04]),
-         np.array([-0.04, 10.2, 0.05]),
+         np.array([0.03,  1.2, -0.02]),
+         np.array([0.05,  5.0, -0.03]),
+         np.array([-0.03, 10.2, 0.04]),
          np.array([0.02,  14.8, -0.02]),
          np.array([0.0,   17.6, 0.0])],
-        [0.58, 0.36, 0.26, 0.16, 0.08, 0.03], 6 if lod == 0 else 4, R_CONIFER_BARK)
+        [0.46, 0.29, 0.21, 0.13, 0.065, 0.025], 6 if lod == 0 else 4, R_CONIFER_BARK)
 
-    n_whorls = 13 if lod == 0 else 7
+    n_whorls = 20 if lod == 0 else 10
     for wi in range(n_whorls):
         ft = wi / max(n_whorls - 1, 1)
-        y = 1.6 + ft * 14.8
-        # Classic sweeping conical spruce silhouette
-        r_whorl = (1.0 - ft * 0.85) * 4.55 + (0.28 if wi % 2 == 0 else -0.14) * (1.0 - ft)
-        r_whorl = max(r_whorl, 0.72)
+        y = 1.6 + ft * 15.2
+        base_env = math.pow(1.0 - ft * 0.85, 0.92)
+        r_whorl = base_env * 4.50 + (0.28 if wi % 2 == 0 else -0.16) * (1.0 - ft * 0.65)
+        r_whorl = max(r_whorl, 0.85)
 
         if lod == 0:
-            n_boughs = 7 if ft < 0.32 else (6 if ft < 0.68 else (5 if ft < 0.88 else 4))
+            n_boughs = 7 if ft < 0.45 else (6 if ft < 0.78 else 5)
         else:
-            n_boughs = 4 if ft < 0.55 else 3
+            n_boughs = 4 if ft < 0.65 else 3
 
-        pitch = -0.32 + ft * 0.62  # lower whorls droop, upper whorls reach upward
-        arch_drop = 0.55 * (1.0 - ft * 0.80) if lod == 0 else 0.38 * (1.0 - ft * 0.75)
-        tip_lift = 0.28 * (1.0 - ft * 0.45)
+        pitch = -0.34 + ft * 0.56
+        arch_drop = 0.52 * (1.0 - ft * 0.70) if lod == 0 else 0.40 * (1.0 - ft * 0.65)
+        tip_lift = 0.24 * (1.0 - ft * 0.35)
 
         for k in range(n_boughs):
-            a = k * (2.0 * math.pi / n_boughs) + wi * 0.89 + float(rng.uniform(-0.18, 0.18))
+            a = k * (2.0 * math.pi / n_boughs) + wi * 1.13 + float(rng.uniform(-0.20, 0.20))
             d_xz = np.array([math.cos(a), 0.0, math.sin(a)], dtype=np.float32)
             rt = np.array([-math.sin(a), 0.0, math.cos(a)], dtype=np.float32)
-            fwd = np.array([d_xz[0], pitch + float(rng.uniform(-0.10, 0.10)), d_xz[2]], dtype=np.float32)
+            b_pitch = pitch + float(rng.uniform(-0.12, 0.12))
+            fwd = np.array([d_xz[0], b_pitch, d_xz[2]], dtype=np.float32)
             fwd /= max(float(np.linalg.norm(fwd)), 1e-5)
 
-            trunk_r = 0.32 * (1.0 - ft * 0.78)
-            stem = np.array([d_xz[0] * trunk_r, y + float(rng.uniform(-0.16, 0.16)), d_xz[2] * trunk_r],
-                            dtype=np.float32)
-            b_len = r_whorl * float(rng.uniform(0.92, 1.12))
-            b_wid = b_len * (0.76 if lod == 0 else 0.92)
-            v_fold = 0.26 * (1.0 - ft * 0.45)
+            # Anchor slightly INSIDE trunk so wind & silhouette never expose a ring gap
+            inward = -0.15 * (1.0 - ft * 0.5)
+            y_off = float(rng.uniform(-0.28, 0.28))
+            stem = np.array([d_xz[0] * inward, y + y_off, d_xz[2] * inward], dtype=np.float32)
+            b_len = r_whorl * float(rng.uniform(0.90, 1.14))
+            b_wid = b_len * (1.12 if lod == 0 else 1.22)
+            v_fold = 0.32 * (1.0 - ft * 0.35)
+            roll = (0.26 if (wi + k) % 2 == 0 else -0.26) + float(rng.uniform(-0.07, 0.07))
 
-            # Outward+upward spherical crown normal
-            nb = np.array([d_xz[0] * 0.62, 0.78, d_xz[2] * 0.62], dtype=np.float32)
+            nb = np.array([d_xz[0] * 0.68, 0.73, d_xz[2] * 0.68], dtype=np.float32)
             nb /= max(float(np.linalg.norm(nb)), 1e-5)
 
-            if lod == 0 and wi < 4 and k % 2 == 0:
-                # Subtle woody primary branch stubs under lowest whorls
-                stub_end = stem + fwd * (b_len * 0.56) - np.array([0.0, arch_drop * 0.55, 0.0], dtype=np.float32)
-                bark.add_tube([stem, stub_end], [0.09, 0.035], 3, R_CONIFER_BARK)
+            leaves.add_arched_bough_card(stem, fwd, rt, b_len, b_wid, arch_drop, tip_lift, v_fold, nb,
+                                         R_CONIFER_LEAF, roll=roll)
 
-            leaves.add_arched_bough_card(stem, fwd, rt, b_len, b_wid, arch_drop, tip_lift, v_fold, nb, R_CONIFER_LEAF)
+            # Angled fill sub-cards for dense, bushy 3D volume from all viewing angles
+            if lod == 0 and ft < 0.82 and (k % 2 == 0):
+                drape_roll = 0.58 if (wi + k) % 2 == 0 else -0.58
+                drape_fwd = np.array([d_xz[0], b_pitch - 0.18, d_xz[2]], dtype=np.float32)
+                drape_fwd /= max(float(np.linalg.norm(drape_fwd)), 1e-5)
+                drape_stem = stem + fwd * (b_len * 0.08) - np.array([0.0, 0.10, 0.0], dtype=np.float32)
+                leaves.add_arched_bough_card(drape_stem, drape_fwd, rt, b_len * 0.78, b_wid * 0.88,
+                                             arch_drop * 0.80, tip_lift * 0.55, v_fold * 0.85, nb,
+                                             R_CONIFER_LEAF, roll=drape_roll)
 
-    # Narrow alpine leader spire (y = 16.0..18.0 m)
-    for a in (0.0, 1.05):
+    # Dense bushy 4-plane crossed alpine leader crown (y = 15.6..18.0 m)
+    for a in (0.0, 0.7854, 1.5708, 2.3562):
         rt = np.array([math.cos(a), 0.0, math.sin(a)], dtype=np.float32)
-        leaves.add_bough_quad(np.array([0.0, 16.9, 0.0]), rt, np.array([0.0, 1.0, 0.0]),
-                              0.85, 1.25, np.array([0.0, 1.0, 0.0]), R_CONIFER_LEAF)
+        leaves.add_bough_quad(np.array([0.0, 16.82, 0.0]), rt, np.array([0.0, 1.0, 0.0]),
+                              1.35, 2.45, np.array([0.0, 1.0, 0.0]), R_CONIFER_LEAF)
     return [bark.to_part(), leaves.to_part()]
 
 

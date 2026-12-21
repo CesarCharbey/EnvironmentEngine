@@ -861,6 +861,7 @@ public:
         // 4a. Rochers opaques (shader dédié Early-Z sans discard)
         if (hasFoliagePass) {
             SharedLighting().foliageMeshes.fadeDistances = fadeDist;
+            foliageMeshes_.BindAlbedoAtlas(env::bind::tex::FoliageAlbedoAtlas);
             foliageVisibleInstances_.BindBase(GL_SHADER_STORAGE_BUFFER, env::bind::ssbo::FoliageInstances);
             foliageMeshes_.Vao().Bind();
             foliageVisibleCmds_.Bind(GL_DRAW_INDIRECT_BUFFER);

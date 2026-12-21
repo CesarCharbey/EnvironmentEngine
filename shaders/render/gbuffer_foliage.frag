@@ -205,7 +205,7 @@ void main() {
         vec3 lushMul   = vec3(0.62, 0.90, 0.52);
         vec3 zoneTint  = mix(safariMul, lushMul, lush);
         if (fsIn.archetype == FOLIAGE_TREE) {
-            if (fsIn.variant == 0)      zoneTint = mix(vec3(0.84, 0.98, 0.78), vec3(0.76, 1.00, 0.76), lush);  // épicéa alpin naturel
+            if (fsIn.variant == 0)      zoneTint = mix(vec3(0.74, 0.90, 0.70), vec3(0.66, 0.92, 0.68), lush);  // épicéa alpin naturel
             else if (fsIn.variant == 2) zoneTint *= vec3(0.76, 0.96, 0.68);  // jungle émeraude
             else if (fsIn.variant == 3) zoneTint *= vec3(0.84, 0.84, 0.66);  // marais olive
         } else if (fsIn.archetype == FOLIAGE_GRASS && fsIn.variant == 1) {
@@ -220,6 +220,9 @@ void main() {
             albedo *= zoneTint;
         }
     }
+    if (uIsImpostor == 0 && fsIn.archetype == FOLIAGE_TREE && fsIn.variant == 0 && fsIn.leafMask <= 0.5) {
+        albedo *= vec3(0.78, 0.70, 0.64);
+    }
 
     // Variation organique par instance (chaleur / luminosité)
     vec3 varTint = mix(vec3(0.88, 0.92, 0.86), vec3(1.14, 1.08, 0.94), fsIn.variation);
@@ -227,7 +230,9 @@ void main() {
 
     float roughness = (fsIn.archetype == FOLIAGE_ROCK) ? 0.82 : (fsIn.leafMask > 0.5 ? 0.86 : 0.93);
     float bendUp    = (uIsImpostor != 0) ? 0.58
-                    : ((fsIn.archetype == FOLIAGE_GRASS) ? 0.94 : (fsIn.leafMask * 0.58));
+                    : ((fsIn.archetype == FOLIAGE_GRASS) ? 0.94
+                    : ((fsIn.archetype == FOLIAGE_TREE && fsIn.variant == 0) ? 0.38 * fsIn.leafMask
+                    : (fsIn.leafMask * 0.58)));
 
     vec3 N = normalize(mix(geomN, vec3(0.0, 1.0, 0.0), bendUp));
 

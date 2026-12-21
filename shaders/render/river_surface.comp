@@ -34,7 +34,7 @@ shared uint sGroupHasWater;
 const int   kVerts     = 129;      // sommets par côté (2 m)
 const float kSpacing   = 2.0;      // m
 const float kNoRiver   = -1.0e4;
-const float kFreeboard = 0.3;      // m : l'eau affleure sous le haut de la berge
+const float kFreeboard = 0.25;     // m : l'eau affleure sous le haut de la berge
 const float kSigmaAcrossMin = 6.0; // m : noyau en travers (au moins ; grandit avec la largeur du lit)
 const float kSigmaAlong  = 3.0;    // m : étroit le long du lit (suit la pente de la rivière)
 
@@ -58,7 +58,7 @@ vec2 AcrossDirection(vec2 local) {
 
 // Échantillonnage anisotrope des berges dans un repère (axisAlong, axisAcross)
 void SampleBankAxis(vec2 local, vec2 axisAlong, vec2 axisAcross, float sigmaC, float stepC, float bandHalf,
-                    out float swL, out float shL, out float swR, out float shR) {
+                    float hv, out float swL, out float shL, out float swR, out float shR) {
     swL = 0.0; shL = 0.0; swR = 0.0; shR = 0.0;
     for (int j = -2; j <= 2; ++j) {
         float da = float(j) * 2.0;
@@ -66,12 +66,14 @@ void SampleBankAxis(vec2 local, vec2 axisAlong, vec2 axisAcross, float sigmaC, f
         for (int i = -12; i <= 12; ++i) {
             float dc  = float(i) * stepC;
             vec2  uvp = ChunkUv(local + axisAlong * da + axisAcross * dc);
-            float sdf = textureLod(uBiomeHydro, uvp, 0.0).g;
-            if (sdf >= 500.0 || sdf <= -1.5 || sdf >= 4.0 + bandHalf) continue;
-            float dBank = (sdf - 1.0) / bandHalf;
+            vec4  bhp = textureLod(uBiomeHydro, uvp, 0.0);
+            float sdf = bhp.g;
+            if (bhp.r < -0.5 || sdf >= 500.0 || sdf <= 0.65 || sdf >= 4.5 + bandHalf) continue;
+            float hr = textureLod(uHeightNormal, uvp, 0.0).r;
+            if (hr > hv + 5.5) continue;  // rejette les parois de falaise au-dessus des berges
+            float dBank = (sdf - 2.0) / bandHalf;
             float bank  = exp(-0.5 * dBank * dBank);
             float w     = bank * ga * exp(-0.5 * dc * dc / (sigmaC * sigmaC));
-            float hr    = textureLod(uHeightNormal, uvp, 0.0).r;
             if (i < 0) {
                 swL += w;
                 shL += w * hr;
@@ -101,17 +103,17 @@ void main() {
         vec4  bh = textureLod(uBiomeHydro, uv, 0.0);
         float swL = 0.0, shL = 0.0, swR = 0.0, shR = 0.0;
         vec2  across = vec2(1.0, 0.0);
-        if (bh.g < 14.0) {  // loin de toute rivière : rien à chercher
+        if (bh.r >= -0.5 && bh.g < 14.0) {  // loin de toute rivière ou dans un portail de grotte : rien à chercher
             across = AcrossDirection(local);
             vec2 along = vec2(-across.y, across.x);
             float sigmaC   = max(kSigmaAcrossMin, 1.2 * max(-bh.g, 0.0));
             float stepC    = 2.5 * sigmaC / 12.0;
             float bandHalf = max(2.0, 0.75 * stepC);
-            SampleBankAxis(local, along, across, sigmaC, stepC, bandHalf, swL, shL, swR, shR);
+            SampleBankAxis(local, along, across, sigmaC, stepC, bandHalf, hv, swL, shL, swR, shR);
 
             // Repli 1 : balayage orthogonal si AcrossDirection a pivoté de 90° (pli / bord de chunk)
             if (bh.g < 6.0 && swL <= 1e-4 && swR <= 1e-4) {
-                SampleBankAxis(local, across, along, sigmaC, stepC, bandHalf, swL, shL, swR, shR);
+                SampleBankAxis(local, across, along, sigmaC, stepC, bandHalf, hv, swL, shL, swR, shR);
             }
 
             // Repli 2 : recherche radiale 16 directions pour trouver les berges les plus proches
@@ -123,9 +125,11 @@ void main() {
                     for (int s = 1; s <= 12; ++s) {
                         float r   = maxR * (float(s) / 12.0);
                         vec2  uvp = ChunkUv(local + dir * r);
-                        float sdf = textureLod(uBiomeHydro, uvp, 0.0).g;
-                        if (sdf >= 500.0 || sdf <= -1.5 || sdf >= 4.0 + bandHalf) continue;
+                        vec4  bhp = textureLod(uBiomeHydro, uvp, 0.0);
+                        float sdf = bhp.g;
+                        if (bhp.r < -0.5 || sdf >= 500.0 || sdf <= 0.65 || sdf >= 4.5 + bandHalf) continue;
                         float hr = textureLod(uHeightNormal, uvp, 0.0).r;
+                        if (hr > hv + 5.5) continue;  // rejette les parois de falaise au-dessus des berges
                         float w  = 1.0 / (1.0 + 0.1 * r);
                         if (d < 8) { swL += w; shL += w * hr; }
                         else       { swR += w; shR += w * hr; }
@@ -135,20 +139,26 @@ void main() {
             }
         }
         float level = kNoRiver;
-        if (swL > 1e-4 && swR > 1e-4) {
-            float hL = shL / swL;
-            float hR = shR / swR;
-            level    = 0.5 * (hL + hR - sqrt((hL - hR) * (hL - hR) + 1.0)) - kFreeboard;
-        } else if (swL > 1e-4 || swR > 1e-4) {
-            float hOne = (swL > 1e-4) ? (shL / swL) : (shR / swR);
-            level      = min(hOne - kFreeboard, hv + 6.0);
-        } else if (bh.g < 0.0) {
-            // Repli 3 : sommet strictement immergé dans un coin de chunk sans aucune berge visible
-            level = hv + 3.4 - kFreeboard;
-        }
-        if (level > kNoRiver * 0.5) {
-            level = min(level, hv + 14.0);
-            if (bh.g > 4.0 && level < hv - 1.0) level = kNoRiver;
+        if (bh.r >= -0.5) {
+            if (swL > 1e-4 && swR > 1e-4) {
+                float hL = shL / swL;
+                float hR = shR / swR;
+                level    = 0.5 * (hL + hR - sqrt((hL - hR) * (hL - hR) + 0.04)) - kFreeboard;
+            } else if (swL > 1e-4 || swR > 1e-4) {
+                float hOne = (swL > 1e-4) ? (shL / swL) : (shR / swR);
+                level      = min(hOne - kFreeboard, hv + 6.0);
+            } else if (bh.g < 0.0) {
+                // Repli 3 : sommet strictement immergé dans un coin de chunk sans aucune berge visible
+                level = hv + 3.4 - kFreeboard;
+            }
+            if (bh.g < 0.0) {
+                float minDepth = 0.32 * (1.0 - smoothstep(-1.0, 0.0, bh.g));
+                level          = (level > kNoRiver * 0.5) ? max(level, hv + minDepth) : (hv + 2.0);
+            }
+            if (level > kNoRiver * 0.5) {
+                level = min(level, hv + 14.0);
+                if (bh.g > 4.0 && level < hv - 1.0) level = kNoRiver;
+            }
         }
         // w (provisoire) : direction en travers, remplacée par l'écoulement en passe 1.
         riverData[uDstBase + idx] = vec4(level, hv, uintBitsToFloat(packHalf2x16(bh.gb)),
@@ -199,6 +209,7 @@ void main() {
                 }
             }
             if (wSum > 0.0) level = hSum / wSum;
+            else if (sdfs.x < -0.15) level = c.y + 0.35;
         }
 
         float oceanLevel = envOceanLevel();

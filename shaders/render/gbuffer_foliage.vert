@@ -135,18 +135,19 @@ void EvaluateWind(vec3 localPos, vec2 stableXZ, vec3 localNormal, int archetype,
     float bendMag   = effWind * primaryAmp * heightRef * windWeight * waveMacro * gustPulse * trunkOsc;
     vec2  bendXZ    = windDir * bendMag + windPerp * (effWind * primaryAmp * 0.45 * heightRef * windWeight * latOsc);
 
-    // 3. Balancement des branches (phase adoucie sur arbres pour éviter la torsion des cartes)
+    // 3. Balancement des branches (ancré au tronc : zéro déplacement indépendant près de r = 0)
+    float radialW      = (archetype == FOLIAGE_TREE) ? smoothstep(0.18, 1.65, length(localPos.xz)) : 1.0;
     vec2  branchFreqXZ = (archetype == FOLIAGE_TREE) ? vec2(0.45, 0.55) : vec2(1.7, 2.3);
     float branchPhase  = dot(localPos.xz, branchFreqXZ) + instPhase * 1.3;
     float branchWave   = sin(t * (2.3 + turb * 1.6 + speed * 0.16) + branchPhase);
-    float branchMag    = effWind * branchAmp * leafMask * windWeight * (0.6 + 0.6 * gustPulse) * branchWave;
+    float branchMag    = effWind * branchAmp * leafMask * radialW * windWeight * (0.6 + 0.6 * gustPulse) * branchWave;
     vec3  branchDisp   = vec3(windDir.x * 0.7 + windPerp.x * 0.5, 0.35, windDir.y * 0.7 + windPerp.y * 0.5) * branchMag;
 
     // 4. Bruissement haute fréquence des pointes / feuilles
     vec3  leafFreq    = (archetype == FOLIAGE_TREE) ? vec3(1.8, 1.4, 1.7) : vec3(7.1, 5.3, 6.7);
     float leafPhase   = dot(localPos, leafFreq) + instPhase * 2.9;
     float leafWave    = sin(t * (5.8 + turb * 4.2 + speed * 0.30) + leafPhase);
-    float leafMag     = effWind * flutterAmp * (0.30 + 0.85 * turb) * leafMask * windWeight * gustPulse * leafWave;
+    float leafMag     = effWind * flutterAmp * (0.30 + 0.85 * turb) * leafMask * radialW * windWeight * gustPulse * leafWave;
     vec3  flutterDisp = (localNormal * 0.65 + vec3(windPerp.x, 0.35, windPerp.y) * 0.35) * leafMag;
 
     // Abaissement vertical pour conserver approximativement la longueur de la tige / du tronc

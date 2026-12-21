@@ -37,10 +37,16 @@ void main() {
     float distMeters = length(fsIn.worldPos - envCameraPosition());
 
 #ifdef ENV_TERRAIN_CAVE_PORTAL
-    // Masque de portail (biome < 0) : perce la paroi intacte de la montagne à l'entrée des tunnels 3D.
-    ivec2 bSize  = textureSize(uBiomeHydro, 0);
-    ivec2 bTexel = clamp(ivec2(fsIn.uv * vec2(bSize)), ivec2(0), bSize - 1);
-    if (texelFetch(uBiomeHydro, bTexel, 0).r < -0.5) discard;
+    // Masque de portail (biome < 0) : iso-contour bilinéaire pour lisser l'embouchure des tunnels 3D.
+    ivec2 bSize      = textureSize(uBiomeHydro, 0);
+    vec4  gB         = textureGather(uBiomeHydro, fsIn.uv, 0);
+    vec2  fB         = fract(fsIn.uv * vec2(bSize) - 0.5);
+    float m00        = (gB.w < -0.5) ? 1.0 : 0.0;
+    float m10        = (gB.z < -0.5) ? 1.0 : 0.0;
+    float m01        = (gB.x < -0.5) ? 1.0 : 0.0;
+    float m11        = (gB.y < -0.5) ? 1.0 : 0.0;
+    float portalMask = mix(mix(m00, m10, fB.x), mix(m01, m11, fB.x), fB.y);
+    if (portalMask > 0.55) discard;
 #endif
 
     float localWet, localRain;

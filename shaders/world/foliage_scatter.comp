@@ -91,6 +91,25 @@ float BiomeDensity(int biome, int archetype) {
     return row.w;
 }
 
+bool IsNearCavePortal(vec2 uv, ivec2 bhSize, float radiusMeters) {
+    float rUv = radiusMeters / CHUNK_SIZE_METERS;
+    const vec2 dirs[8] = vec2[8](
+        vec2( 1.0, 0.0), vec2(-1.0, 0.0), vec2(0.0,  1.0), vec2(0.0, -1.0),
+        vec2( 0.7071,  0.7071), vec2(-0.7071,  0.7071),
+        vec2( 0.7071, -0.7071), vec2(-0.7071, -0.7071)
+    );
+    for (int k = 0; k < 8; ++k) {
+        vec2 u1  = clamp(uv + dirs[k] * rUv, vec2(0.001), vec2(0.999));
+        vec2 u2  = clamp(uv + dirs[k] * (rUv * 0.5), vec2(0.001), vec2(0.999));
+        ivec2 t1 = clamp(ivec2(u1 * vec2(bhSize)), ivec2(0), bhSize - 1);
+        ivec2 t2 = clamp(ivec2(u2 * vec2(bhSize)), ivec2(0), bhSize - 1);
+        if (texelFetch(uBiomeHydro, t1, 0).r < -0.5 || texelFetch(uBiomeHydro, t2, 0).r < -0.5) {
+            return true;
+        }
+    }
+    return false;
+}
+
 void TrySpawn(int archetype, ivec2 cellIdx, vec2 cellOriginLocal, float cellSize, uint salt, float probBase) {
     if (uFoliage.partCap[archetype] == 0u) return;
     int   seed      = uFoliage.chunkInfo.z;
@@ -126,8 +145,11 @@ void TrySpawn(int archetype, ivec2 cellIdx, vec2 cellOriginLocal, float cellSize
     float marshSDF = bh.b;
     float wetness  = bh.a;
 
-    // 1. Hole Mask (portails de cavernes) : aucune végétation
+    // 1. Hole Mask (portails de cavernes) : aucune végétation dans le trou ni d'arbres/buissons dans la bouche
     if (biomeF < -0.5) return;
+    if ((archetype == FOLIAGE_TREE || archetype == FOLIAGE_SHRUB) && IsNearCavePortal(uv, bhSize, 3.5)) {
+        return;
+    }
     int biome = clamp(int(round(biomeF)), 0, 7);
 
     float globalDens  = uFoliage.placement0.x;

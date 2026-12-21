@@ -162,7 +162,7 @@ float applyDrainageValleyAndRiver(vec2 worldPos, float hMacro, float hDetail, Cl
 
     float sourceFade    = (bestIsLake > 0.5) ? 1.0 : smoothstep(0.0, 2.2, localWidth);
     float headScale     = (bestIsLake > 0.5) ? 1.0 : mix(0.28, 1.0, smoothstep(0.0, 2.8, localWidth));
-    float oceanFade     = smoothstep(uOceanLevel - 3.5, uOceanLevel - 0.5, hMacro);
+    float oceanFade     = smoothstep(uOceanLevel - 6.0, uOceanLevel - 2.5, hMacro);
     float swampCarveDamp = 1.0 - 0.55 * smoothstep(0.30, 0.65, c.swamp);
     float intensity     = oceanFade * sourceFade;
 
@@ -197,15 +197,15 @@ float applyDrainageValleyAndRiver(vec2 worldPos, float hMacro, float hDetail, Cl
     float effectiveDepth = max(uRiverDepth * 0.85, 2.4) + lakeExtra;
     h -= effectiveDepth * bedBlend * carveInt;
 
-    // Coupe nette sous la voûte (évite que river_surface.comp ne confonde le lit creusé avec une berge)
-    outRiverSDF = (bestTunnel > 0.24) ? RIVER_SDF_FAR : sdf;
+    // Coupe nette avant la remontée de falaise (carveKeep démarre à 0.18) pour un raccord plat avec cave_water
+    outRiverSDF = (bestTunnel > 0.16) ? RIVER_SDF_FAR : sdf;
 
-    // Masque de portail : perce le terrain intact aux embouchures sur toute la section du tunnel (pas de seuil en Y)
+    // Masque de portail : reste strictement sous la voûte 3D pour éviter toute fente verticale sur les falaises
     float dAxis    = rawSdf + localWidth;
     float innerW   = max(localWidth + 6.0, 10.0);
     float uArch    = clamp(dAxis / innerW, 0.0, 1.0);
     float archTopY = riverAlt + 1.5 + max(bestVaultH, 14.0) * sqrt(max(0.0, 1.0 - uArch * uArch));
-    bool  isHole   = (bestTunnel > 0.09) && (dAxis < innerW - 0.5) && (h < archTopY - 0.2) && (intensity > 0.25);
+    bool  isHole   = (bestTunnel > 0.14) && (dAxis < innerW - 1.5) && (h < archTopY - 1.0) && (intensity > 0.25);
     outHoleMask    = isHole ? 1.0 : 0.0;
     return h;
 }

@@ -1410,6 +1410,7 @@ bool LoadWavefrontObjFoliage(const std::filesystem::path& objPath, FoliageArchet
 
                     const glm::vec3 pos   = positions[static_cast<std::size_t>(tri[ci].p)];
                     const float     h01   = std::clamp((pos.y - minY) / safeSpanY, 0.0f, 1.0f);
+                    const float     r01   = std::clamp(std::hypot(pos.x, pos.z) / maxHorizR, 0.0f, 1.0f);
                     const bool      isLeaf = (archetype == FoliageArchetype::Rock)
                                                  ? false
                                                  : (matInfo.explicitClass
@@ -1420,13 +1421,13 @@ bool LoadWavefrontObjFoliage(const std::filesystem::path& objPath, FoliageArchet
                     if (archetype == FoliageArchetype::Grass || archetype == FoliageArchetype::Shrub) {
                         windW = std::pow(h01, 1.45f);
                     } else if (archetype == FoliageArchetype::Tree) {
-                        windW = std::pow(h01, 1.5f) * (isLeaf ? 1.0f : 0.45f);
+                        // Tronc et départ des branches (r01=0) partagent exactement le même windW
+                        windW = std::pow(h01, 1.5f) * (isLeaf ? (0.72f + 0.28f * r01) : 0.72f);
                     }
 
                     float ao = std::clamp(0.58f + 0.42f * h01, 0.40f, 1.0f);
                     if (archetype == FoliageArchetype::Tree || archetype == FoliageArchetype::Shrub) {
                         if (isLeaf) {
-                            const float r01 = std::clamp(std::hypot(pos.x, pos.z) / maxHorizR, 0.0f, 1.0f);
                             ao = std::clamp(0.32f + 0.36f * h01 + 0.34f * r01, 0.30f, 1.0f);
                         } else if (archetype == FoliageArchetype::Tree) {
                             ao = std::clamp(0.42f + 0.38f * h01, 0.35f, 0.85f);

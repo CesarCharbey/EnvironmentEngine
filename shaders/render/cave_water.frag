@@ -98,7 +98,7 @@ void main() {
 
     float skyVis    = clamp(fsIn.skyVis, 0.0, 1.0);
     float caveShade = 1.0 - skyVis;
-    float portalAlpha = smoothstep(0.09, 0.18, fsIn.portal);
+    float portalAlpha = smoothstep(0.08, 0.15, fsIn.portal);
     if (portalAlpha <= 0.002) discard;
 
     // Vaguelettes advectées le long du courant (deux phases)

@@ -482,6 +482,7 @@ private:
     struct RiverChunk {
         int           slot          = -1;
         int           lastLod       = -1;
+        std::uint8_t  terrainLod    = 255;
         bool          baked         = false;
         std::uint32_t generation    = 0;
         std::uint64_t lastSeenFrame = 0;
@@ -664,6 +665,7 @@ private:
         }
 
         for (const Candidate& c : wanted) {
+            const auto& coord = ctx.registry.get<ChunkCoordComponent>(c.e);
             const auto& state = ctx.registry.get<ChunkStateComponent>(c.e);
             const auto& res   = ctx.registry.get<ChunkGpuResources>(c.e);
             auto it = riverChunks_.find(c.e);
@@ -676,9 +678,11 @@ private:
             }
             RiverChunk& rc = it->second;
             rc.lastSeenFrame = poolFrame_;
-            if (rc.generation != state.generation || rc.heightTex != res.heightNormalTex || rc.biomeTex != res.biomeHydroTex)
+            if (rc.generation != state.generation || rc.terrainLod != coord.lod ||
+                rc.heightTex != res.heightNormalTex || rc.biomeTex != res.biomeHydroTex)
                 rc.baked = false;
             rc.generation = state.generation;
+            rc.terrainLod = coord.lod;
             rc.heightTex  = res.heightNormalTex;
             rc.biomeTex   = res.biomeHydroTex;
             rc.heightMin  = res.heightRange.x;
@@ -739,6 +743,7 @@ private:
             p.Set("uDstBase", static_cast<std::uint32_t>(kRiverCmdVec4s + rc.slot * kRiverVerts * kRiverVerts));
             p.Set("uCmdVec4Idx", static_cast<std::uint32_t>(rc.slot * 4));
             glDispatchCompute(groups, groups, 1);
+            glMemoryBarrier(GL_SHADER_STORAGE_BARRIER_BIT);
             rc.baked = true;
             bakedAny = true;
         }
