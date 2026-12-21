@@ -62,7 +62,7 @@ constexpr std::string_view kProducer      = "VolumetricGodRaysSystem";
 constexpr GLsizei          kShapeSize      = 128;
 constexpr GLsizei          kDetailSize     = 32;
 constexpr GLsizei          kWeatherSize    = 512;
-constexpr GLsizei          kShadowSize     = 1024;
+constexpr GLsizei          kShadowSize     = 512;
 
 float WrappedDelta2D(glm::vec2 a, glm::vec2 b, float period) {
     glm::vec2 d = glm::abs(a - b);
@@ -130,7 +130,7 @@ public:
             taaProgGen_      = taaProg_->Generation();
             taaHistoryValid_ = false;
         }
-        if (ctx.renderOriginShifted || SharedLighting().dataView) {
+        if (SharedLighting().dataView) {
             taaHistoryValid_ = false;
         }
 
@@ -584,7 +584,7 @@ public:
             }
             const int prevIdx = 1 - taaCurr_;
             taaProg_->Use();
-            taaProg_->Set("uHistoryValid",    taaHistoryValid_ && !ctx.renderOriginShifted);
+            taaProg_->Set("uHistoryValid",    taaHistoryValid_);
             taaProg_->Set("uBaseBlend",       taaBaseBlend_);
             taaProg_->Set("uSharpenStrength", taaSharpen_);
             taaInputFbo_.Color(0).BindUnit(env::bind::tex::SceneColor);
@@ -724,7 +724,7 @@ public:
         ImGui::SetItemTooltip("1 = un nuage epais coupe entierement le soleil direct (physique).");
         ImGui::SliderFloat("Epaisseur optique", &cloudShadowStrength_, 0.05f, 4.0f, "x%.2f", ImGuiSliderFlags_Logarithmic);
         ImGui::SliderFloat("Emprise de l'ombre", &cloudShadowExtent_, 4000.0f, 80000.0f, "%.0f m", ImGuiSliderFlags_Logarithmic);
-        ImGui::SetItemTooltip("Cote de la carte (1024 texels) centree sur la camera ; au-dela, pas d'ombre.");
+        ImGui::SetItemTooltip("Cote de la carte (512 texels) centree sur la camera ; au-dela, pas d'ombre.");
         if (shadowMap_.IsValid()) {
             ImGui::Image(static_cast<ImTextureID>(static_cast<std::uintptr_t>(shadowMap_.Id())), ImVec2(160, 160));
             ImGui::SetItemTooltip("Transmittance vers l'astre dominant (blanc = plein soleil), camera au centre.");
@@ -1099,7 +1099,7 @@ private:
             !rainShaftsTarget_.IsValid()) {
             return false;
         }
-        if (!wf.autonomous && !localVariation_ && ctx.environment.weather.x <= 0.08f) return false;
+        if (!wf.autonomous && ctx.environment.weather.x <= 0.08f) return false;
         if (ctx.environment.weather.x >= 0.82f || ctx.environment.weather.y >= 0.35f ||
             ctx.environment.weather.z >= 0.35f) {
             return false;  // averse dense, neige ou tempête de sable : pas de rideaux de pluie lointains

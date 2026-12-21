@@ -89,6 +89,9 @@ public:
         if (sh.ssgiFrame == ~std::uint64_t{0} || sh.ssgiFrame + 1 < frame) {
             sh.ssgiValid = false;
         }
+        if (sh.vxgiHalfFrame == ~std::uint64_t{0} || sh.vxgiHalfFrame + 1 < frame) {
+            sh.vxgiHalfValid = false;
+        }
 
         // Ombres du relief : la carte world.focus.heightNormal ne dit pas QUEL chunk elle couvre.
         // On retrouve l'entité chunk qui porte la même texture pour connaître son origine exacte

@@ -14,6 +14,7 @@
 #include <imgui_internal.h>
 
 #include <algorithm>
+#include <glm/gtc/matrix_transform.hpp>
 #include <atomic>
 #include <chrono>
 #include <cmath>
@@ -612,6 +613,10 @@ void Application::UpdateRenderOrigin() {
     // Les positions Jolt sont relatives à l'origine : on les translate de (ancienne - nouvelle).
     const glm::dvec3 delta = RenderOriginWorld(oldOrigin) - RenderOriginWorld(newOrigin);
     physics_.TranslateAllBodies(glm::vec3(delta));
+    if (frameIndex_ > 0) {
+        // Compense le recalage d'origine dans prevViewProj_ : P_old = P_new - delta
+        prevViewProj_ = prevViewProj_ * glm::translate(glm::mat4(1.0f), -glm::vec3(delta));
+    }
     ctx_->renderOriginChunk = newOrigin;
     ++originGeneration_;
     std::printf("[Application] Origine de rendu recalee sur le chunk (%d, %d)\n", newOrigin.x, newOrigin.y);
@@ -633,7 +638,7 @@ void Application::WriteCoreEnvironment(double now, float dt) {
     environment_.invView      = glm::inverse(view);
     environment_.invProj      = glm::inverse(proj);
     environment_.invViewProj  = glm::inverse(viewProj);
-    environment_.prevViewProj = (frameIndex_ == 0 || ctx_->renderOriginShifted) ? viewProj : prevViewProj_;
+    environment_.prevViewProj = (frameIndex_ == 0) ? viewProj : prevViewProj_;
     prevViewProj_             = viewProj;
 
     environment_.cameraPosition = glm::vec4(glm::vec3(camera_.WorldPosition() - originWorld), 1.0f);

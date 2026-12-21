@@ -20,6 +20,7 @@ layout(binding = TEX_HeightNormal)         uniform sampler2D   uFocusHeight;    
 layout(binding = TEX_TerrainMaterialArray) uniform sampler2D   uTerrainShadowMap; // ombre macro relief (R=shadowY, G=occDist)
 layout(binding = TEX_BlueNoise)            uniform sampler2DArrayShadow uCsmShadowMap; // CSM 2048x2048x3
 layout(binding = TEX_FoliageAlbedoAtlas)   uniform sampler2D   uSsgiTex;          // SSILVB champ proche (rgb=bounce, a=vis)
+layout(binding = TEX_GodRays)              uniform sampler2D   uVxgiFullTex;      // VXGI demi-res upsamplé bilatéral (rgb=rad, a=vis)
 
 layout(std140, binding = UBO_PostParams) uniform SurfaceLightingBlock {
     ivec4 flags0;
@@ -257,7 +258,9 @@ float HeightfieldShadow(vec3 P, vec3 L, float noise) {
 //    la distance pour rester à l'échelle de quelques pixels.
 float ContactShadow(vec3 P, vec3 N, vec3 L, float dist, float noise) {
     if (!uGBufferAvailable || !uContactShadows) return 1.0;
-    const int kSteps = 16;
+    if (uCsmAvailable && dist >= 60.0) return 1.0;
+    float distFade = uCsmAvailable ? (1.0 - smoothstep(40.0, 60.0, dist)) : 1.0;
+    const int kSteps = 8;
     float len       = uCsmAvailable ? clamp(dist * 0.015, 0.35, 3.5) : clamp(dist * 0.025, 0.4, 40.0);
     float thickness = uCsmAvailable ? clamp(dist * 0.008, 0.10, 1.0) : clamp(dist * 0.015, 0.20, 20.0);
     // Anti-acné : le maillage rendu (grille de 2 m) et la normale lisse de la carte de hauteur divergent
@@ -268,6 +271,7 @@ float ContactShadow(vec3 P, vec3 N, vec3 L, float dist, float noise) {
     vec4  c0    = uEnv.viewProj * vec4(start, 1.0);
     if (c0.w <= 0.0) return 1.0;
     vec4  c1    = uEnv.viewProj * vec4(start + L * len, 1.0);
+    float minVis = 1.0;
     for (int i = 0; i < kSteps; ++i) {
         float frac = (float(i) + 0.5 + 0.5 * noise) / float(kSteps);
         vec4  clip = mix(c0, c1, frac);
@@ -278,11 +282,16 @@ float ContactShadow(vec3 P, vec3 N, vec3 L, float dist, float noise) {
         if (envIsSky(sceneDepth)) continue;
         float diff = clip.w - envLinearDepth(sceneDepth);  // > 0 : la géométrie est devant le rayon
         if (diff > bias && diff < thickness) {
-            vec2 edge = min(uv, 1.0 - uv);                  // fondu près des bords de l'écran
-            return 1.0 - smoothstep(0.0, 0.05, min(edge.x, edge.y));
+            vec2  edge     = min(uv, 1.0 - uv);                  // fondu près des bords de l'écran
+            float edgeW    = smoothstep(0.0, 0.05, min(edge.x, edge.y));
+            float thickW   = 1.0 - smoothstep(thickness * 0.5, thickness, diff);
+            float stepFade = 1.0 - float(i) / float(kSteps);
+            float occ      = edgeW * thickW * distFade * mix(0.45, 1.0, stepFade);
+            minVis = min(minVis, 1.0 - occ);
+            if (minVis <= 0.02) return 0.0;
         }
     }
-    return 1.0;
+    return minVis;
 }
 
 // worldPos : position reconstruite du G-Buffer ; normal : normale monde (décalages anti-acné).
@@ -349,7 +358,7 @@ float SampleCsmCascade(int c, vec3 P, vec3 N, vec3 L, float noise) {
 
     float angle    = noise * 6.2831853;
     float ca       = cos(angle), sa = sin(angle);
-    const int   kTaps = 16;
+    const int   kTaps = 8;
     const float kGold = 2.39996323;
     float acc = 0.0;
     for (int i = 0; i < kTaps; ++i) {
@@ -458,7 +467,7 @@ bool VoxelDiffuse(vec3 P, vec3 N, float noise, out vec3 radiance, out float visi
         vec4 c = VoxelConeRadianceClipmap(origin, dirs[i], kTanHalf, startDist, 256.0, maxSteps, minDiam, false);
         // Part du cône qui voit le ciel : l'IBL (nuages compris, cf. ibl_capture.comp) quand elle existe ;
         // l'irradiance dans l'axe du cône (convention E/π) approche la radiance moyenne d'un cône de 60°.
-        vec3 sky = uIblAvailable ? texture(uIblIrradiance, dirs[i]).rgb : SkyLuminanceAbove(dirs[i]);
+        vec3 sky = uIblAvailable ? textureLod(uIblIrradiance, dirs[i], 0.0).rgb : SkyLuminanceAbove(dirs[i]);
         radiance   += w[i] * (c.rgb * uGiIntensity + (1.0 - c.a) * sky);
         visibility += w[i] * (1.0 - c.a);
     }
@@ -474,12 +483,20 @@ void Ambient(Surface s, vec3 P, vec3 V, vec2 uv, float noise, out vec3 diffuse, 
     float NoV = max(dot(s.N, V), 1e-4);
     vec3  R   = reflect(-V, s.N);
 
-    // VXGI disponible : il fond en douceur vers l'IBL (ou repli sky-view) aux bords du clipmap L1.
-    vec3  vxRadiance;
-    float vxVisibility;
-    bool  hasVoxelGI = VoxelDiffuse(P, s.N, noise, vxRadiance, vxVisibility);
-    float l1W        = hasVoxelGI ? CoarseVoxelEdgeWeight(P) : 0.0;
-    float farVis     = mix(1.0, vxVisibility, l1W);
+    // VXGI disponible : réutilise la passe demi-résolution upsamplée (flags1.z == 2) ou trace à la volée.
+    vec3  vxRadiance   = vec3(0.0);
+    float vxVisibility = 1.0;
+    bool  hasVoxelGI   = false;
+    if (uLight.flags1.z == 2 && uv.x >= 0.0) {
+        vec4 vx      = textureLod(uVxgiFullTex, uv, 0.0);
+        vxRadiance   = max(vx.rgb, vec3(0.0));
+        vxVisibility = clamp(vx.a, 0.0, 1.0);
+        hasVoxelGI   = true;
+    } else {
+        hasVoxelGI = VoxelDiffuse(P, s.N, noise, vxRadiance, vxVisibility);
+    }
+    float l1W    = hasVoxelGI ? CoarseVoxelEdgeWeight(P) : 0.0;
+    float farVis = mix(1.0, vxVisibility, l1W);
 
     vec3  ssBounce = vec3(0.0);
     float ssVis    = 1.0;

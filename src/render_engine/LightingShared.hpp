@@ -86,6 +86,7 @@ struct LightingShared {
     float voxelShadowSoftnessDeg = 2.3f;     // tan ≈ 0,04
     float fogHeightFalloff       = 0.0018f;  // hauteur d'échelle ~555 m
     bool  fogShadows             = true;     // ombre volumétrique du brouillard (VXGI)
+    float windStrength           = 1.0f;     // vent végétation partagé (G-Buffer, herbe, CSM)
 
     // --- Ombre des nuages : écrit par VolumetricGodRaysSystem avec la carte (lue à la frame suivante) ---
     bool       cloudShadowValid    = false;            ///< carte calculée (nuages et ombres actifs)
@@ -161,6 +162,11 @@ struct LightingShared {
     int           ssgiPrevLitHeight   = 0;
     bool          ssgiPrevLitValid    = false;
     std::uint64_t ssgiPrevLitFrame    = ~std::uint64_t{0};
+
+    // --- VXGI demi-résolution + upsample bilatéral (ScreenSpaceGISystem) ---
+    bool          vxgiHalfValid       = false;
+    GLuint        vxgiHalfTex         = 0;
+    std::uint64_t vxgiHalfFrame       = ~std::uint64_t{0};
 
     // --- Synchronisation éclairage HDR <-> tonemap (index de frame) ---
     /// Dernière frame où la passe de tonemap a tourné (son Render).
@@ -256,6 +262,11 @@ inline void BindSurfaceLightingResources(const core::RenderBlackboard& bb) {
                              ? sh.ssgiTex
                              : bb.FallbackTexture(bb::Fallback::Black).id;
     glBindTextureUnit(tex::FoliageAlbedoAtlas, ssgiTex);
+    // VXGI pré-calculé en demi-résolution + upsample bilatéral sur slot TEX_GodRays (libre hors passes nuages/tonemap) :
+    const GLuint vxgiHalfTex = (sh.vxgiHalfValid && sh.vxgiHalfTex != 0)
+                                 ? sh.vxgiHalfTex
+                                 : bb.FallbackTexture(bb::Fallback::Black).id;
+    glBindTextureUnit(tex::GodRays, vxgiHalfTex);
 }
 
 /// Miroir std140 de SurfaceLightingBlock (shaders/render/surface_lighting.glsl), UBO_PostParams.
@@ -291,11 +302,13 @@ inline SurfaceLightingUbo BuildSurfaceLightingUbo(glm::ivec2 renderOriginChunk) 
                          s.terrainShadowExtent > 0.0f;
     const bool csmOk  = s.csmEnabled && s.csmValid && s.csmShadowTex != 0;
     const bool ssgiOk = s.ssgiEnabled && s.ssgiValid && s.ssgiTex != 0;
+    const bool vxgiPrecompOk = s.vxgiHalfValid && s.vxgiHalfTex != 0;
 
     SurfaceLightingUbo u;
     u.flags0 = {s.gbufferAvailable ? 1 : 0, s.iblAvailable ? 1 : 0, s.cloudShadowAvailable ? 1 : 0,
                 s.specularOcclusion ? 1 : 0};
-    u.flags1 = {s.voxelAvailable ? 1 : 0, s.voxelShadows ? 1 : 0, s.voxelGI ? 1 : 0, s.terrainShadows ? 1 : 0};
+    u.flags1 = {s.voxelAvailable ? 1 : 0, s.voxelShadows ? 1 : 0,
+                !s.voxelGI ? 0 : (vxgiPrecompOk ? 2 : 1), s.terrainShadows ? 1 : 0};
     u.flags2 = {s.contactShadows ? 1 : 0, s.focusAvailable ? 1 : 0, s.fogShadows ? 1 : 0, s.atmoAvailable ? 1 : 0};
     u.scales = {s.sunScale, s.moonScale, s.iblScale, s.giIntensity};
     u.shadowParams = {std::tan(glm::radians(s.voxelShadowSoftnessDeg)), glm::radians(s.shadowPenumbraDeg),

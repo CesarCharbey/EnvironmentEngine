@@ -144,7 +144,10 @@ public:
         const bool manual = requestUpdate_;
         bool start = manual;
         if (!freeze_) {
-            start = start || target_ < 0 || timeSinceCycle_ >= updateInterval_ ||
+            const bool driftingClouds =
+                includeClouds_ && ctx.environment.weatherExtra.x > 0.02f && ctx.environment.windDirSpeed.z > 0.05f;
+            const bool periodicRefresh = driftingClouds && timeSinceCycle_ >= updateInterval_;
+            start = start || target_ < 0 || periodicRefresh ||
                     std::max(lastSunDelta_, lastMoonDelta_) > sunAngleThresholdDeg_ ||
                     lastCloudDelta_ > cloudThreshold_;
         }
@@ -530,7 +533,7 @@ private:
     int   prefilterMips_         = 6;
     int   prefilterSamples_      = 64;
     int   stepsPerFrame_         = 2;
-    float updateInterval_        = 2.0f;
+    float updateInterval_        = 8.0f;
     float sunAngleThresholdDeg_  = 0.25f;
     bool  includeClouds_         = true;
     int   cloudSteps_            = 20;

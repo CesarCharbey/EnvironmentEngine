@@ -41,9 +41,9 @@ void main() {
     vec3  N     = normalize(vec3(hm.g, ny, hm.b));
     int   biome = clamp(int(round(hm.a)), 0, 7);
 
-    vec3  absPos = fsIn.worldPos + vec3(float(uEnv.originChunk.x & 63) * CHUNK_SIZE_METERS, 0.0,
-                                        float(uEnv.originChunk.y & 63) * CHUNK_SIZE_METERS);
-    float macro  = TerrainMacroFbm(absPos.xz);
+    vec3  absPos = fsIn.worldPos + vec3(float(uEnv.originChunk.x) * CHUNK_SIZE_METERS, 0.0,
+                                        float(uEnv.originChunk.y) * CHUNK_SIZE_METERS);
+    float macro  = TerrainMacroFbm(absPos.xz * 0.35);
     float lush   = TerrainLushFactor(absPos.xz, RIVER_SDF_FAR);
 
     float localWet, localRain;

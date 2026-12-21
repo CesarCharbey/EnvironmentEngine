@@ -259,8 +259,9 @@ void main() {
             } else if (uCsmAvailable && dot(sunDir, uCsmLightDir) > 0.99) {
                 sunShadow = CascadedShadow(P, shSunN, sunDir, dist, shadowNoise, csmCascade);
                 if (sunShadow > 0.001) {
-                    float cs = ContactShadow(P, shSunN, sunDir, dist, shadowNoise);
-                    sunShadow = min(sunShadow, isGrass ? mix(1.0, cs, 0.30) : cs);
+                    float cs  = ContactShadow(P, shSunN, sunDir, dist, shadowNoise);
+                    float csW = isGrass ? 0.30 : (isFoliage ? 0.45 : 1.0);
+                    sunShadow = min(sunShadow, mix(1.0, cs, csW));
                 }
                 if (sunShadow > 0.001) sunShadow = min(sunShadow, TerrainMacroShadow(P + shSunN * 1.5, sunDir, uTerrainShadowTexel * 0.45));
                 if (sunShadow > 0.001 && !(uTerrainShadowAvailable && uTerrainShadows) &&
@@ -298,8 +299,9 @@ void main() {
                 moonShadow = CascadedShadow(P, shMoonN, moonDir, dist, shadowNoise, mCas);
                 if (csmCascade < 0) csmCascade = mCas;
                 if (moonShadow > 0.001) {
-                    float cs = ContactShadow(P, shMoonN, moonDir, dist, shadowNoise);
-                    moonShadow = min(moonShadow, isGrass ? mix(1.0, cs, 0.30) : cs);
+                    float cs  = ContactShadow(P, shMoonN, moonDir, dist, shadowNoise);
+                    float csW = isGrass ? 0.30 : (isFoliage ? 0.45 : 1.0);
+                    moonShadow = min(moonShadow, mix(1.0, cs, csW));
                 }
                 if (moonShadow > 0.001) moonShadow = min(moonShadow, TerrainMacroShadow(P + shMoonN * 1.5, moonDir, uTerrainShadowTexel * 0.45));
                 if (moonShadow > 0.001 && !(uTerrainShadowAvailable && uTerrainShadows) && mCas < 0) {

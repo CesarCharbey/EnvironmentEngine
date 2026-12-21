@@ -146,7 +146,6 @@ void main() {
 
     // 4. Blend adaptatif (1-tap bilinéaire au repos, Catmull-Rom 5 taps en mouvement)
     bool histOk = uHistoryValid &&
-                  (uEnv.frameInfo.z & 1u) == 0u &&
                   all(greaterThanEqual(uvPrev, vec2(0.0))) &&
                   all(lessThanEqual(uvPrev, vec2(1.0)));
 

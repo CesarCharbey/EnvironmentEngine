@@ -84,8 +84,8 @@ PbrSample SamplePlanarPbr(sampler2DArray texArr, int matId, vec2 absXZ, vec2 dPo
     mat2  invR0  = mat2(1.0);
     mat2  invR1  = kInvRot1;
 
-    if (distMeters < 140.0) {
-        blendT = clamp(mix(mix(0.20, 0.70, macroNoise), 1.0, smoothstep(35.0, 135.0, distMeters)), 0.0, 1.0);
+    if (distMeters < 85.0) {
+        blendT = clamp(mix(mix(0.20, 0.70, macroNoise), 1.0, smoothstep(25.0, 85.0, distMeters)), 0.0, 1.0);
         float invS1 = 1.0 / max(tileSize * 2.9, 0.5);
         vec2  uv1   = kRot1 * (absXZ * invS1) + vec2(0.37, 0.61);
         col1        = textureGrad(texArr, vec3(uv1, layerA), kRot1 * (dPosX_xz * invS1), kRot1 * (dPosY_xz * invS1));
@@ -101,8 +101,8 @@ PbrSample SamplePlanarPbr(sampler2DArray texArr, int matId, vec2 absXZ, vec2 dPo
             nrm0 = nrm1;
         }
     } else {
-        float tMid = smoothstep(140.0, 250.0, distMeters) * mix(0.35, 0.78, macroNoise);
-        blendT     = clamp(mix(tMid, 1.0, smoothstep(260.0, 480.0, distMeters)), 0.0, 1.0);
+        float tMid = smoothstep(85.0, 145.0, distMeters) * mix(0.35, 0.78, macroNoise);
+        blendT     = clamp(mix(tMid, 1.0, smoothstep(130.0, 180.0, distMeters)), 0.0, 1.0);
         invR0      = kInvRot1;
         invR1      = kInvRot2;
 
@@ -216,12 +216,12 @@ PbrSample SampleTriplanarFixedScale(sampler2DArray texArr, int matId, vec3 absPo
 }
 
 /// Échantillon PBR triplanaire dual-scale (mélange deux échelles fixes sans déformation UV,
-/// puis fondu continu vers l'axe dominant unique entre 320 m et 480 m avec normale décodée).
+/// puis fondu continu vers l'axe dominant unique entre 180 m et 280 m avec normale décodée).
 PbrSample SampleTriplanarPbr(sampler2DArray texArr, int matId, vec3 absPos, vec3 dPosX, vec3 dPosY,
                              vec3 surfN, float tileSize, float distMeters, float normalStrength) {
     float nrmFade = normalStrength * mix(1.0, 0.22, smoothstep(90.0, 500.0, distMeters));
 
-    if (distMeters > 320.0) {
+    if (distMeters > 180.0) {
         float layerA  = float(matId * 2);
         float layerN  = float(matId * 2 + 1);
         float invTile = 1.0 / max(tileSize * 3.4, 0.5);
@@ -259,10 +259,10 @@ PbrSample SampleTriplanarPbr(sampler2DArray texArr, int matId, vec3 absPos, vec3
         domS.height      = c.a;
         domS.ao          = clamp(n.a, 0.35, 1.0);
 
-        if (distMeters >= 480.0) {
+        if (distMeters >= 280.0) {
             return domS;
         }
-        float domT = smoothstep(320.0, 480.0, distMeters);
+        float domT = smoothstep(180.0, 280.0, distMeters);
         PbrSample triS = SampleTriplanarFixedScale(texArr, matId, absPos, dPosX, dPosY, surfN, tileSize * 3.4, nrmFade);
         PbrSample res;
         res.albedo      = mix(triS.albedo, domS.albedo, domT);
@@ -442,7 +442,7 @@ TerrainMaterial EvaluateTerrainPbr(sampler2DArray texArr, sampler2D heightNormal
     float marshSdf = bh.b;
     float moisture = clamp(bh.a, 0.0, 1.0);
 
-    vec2  originShift = vec2(uEnv.originChunk.xy & 63) * CHUNK_SIZE_METERS;
+    vec2  originShift = vec2(uEnv.originChunk.xy) * CHUNK_SIZE_METERS;
     vec3  absPos      = worldPos + vec3(originShift.x, 0.0, originShift.y);
     float macro       = TerrainMacroFbm(absPos.xz * 0.35);
 

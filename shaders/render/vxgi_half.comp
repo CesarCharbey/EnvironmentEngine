@@ -1,0 +1,48 @@
+#version 460 core
+//  shaders/render/vxgi_half.comp                                       [DEV 2]
+//  Évaluation VXGI (5 cônes + VXAO) en demi-résolution avant upsample bilatéral conjoint
+//  via ssilvb_bilateral.comp (profondeur linéaire + normale).
+#include "common/global_ubo.glsl"
+#include "render/atmo_common.glsl"
+#include "render/sky_lighting.glsl"
+#include "render/voxel_common.glsl"
+#include "render/surface_lighting.glsl"
+
+layout(local_size_x = 8, local_size_y = 8) in;
+
+layout(binding = TEX_GBufferNormal)       uniform sampler2D uGNormal;
+layout(binding = IMG_AtmoLutOut, rgba16f) uniform writeonly image2D uVxgiHalfOut;
+
+uniform ivec2 uFullSize;
+uniform ivec2 uHalfSize;
+
+void main() {
+    ivec2 hp = ivec2(gl_GlobalInvocationID.xy);
+    if (any(greaterThanEqual(hp, uHalfSize))) return;
+
+    ivec2 fp    = min(hp * 2, uFullSize - 1);
+    float depth = texelFetch(uGDepth, fp, 0).r;
+    if (envIsSky(depth)) {
+        imageStore(uVxgiHalfOut, hp, vec4(0.0, 0.0, 0.0, 1.0));
+        return;
+    }
+
+    vec3 nRaw = texelFetch(uGNormal, fp, 0).xyz;
+    if (dot(nRaw, nRaw) < 1e-6) {
+        imageStore(uVxgiHalfOut, hp, vec4(0.0, 0.0, 0.0, 1.0));
+        return;
+    }
+
+    vec2  uv    = (vec2(fp) + 0.5) / vec2(uFullSize);
+    vec3  P     = envWorldPosFromDepth(uv, depth);
+    vec3  N     = normalize(nRaw);
+    float noise = InterleavedGradientNoise(vec2(hp));
+
+    vec3  vxRad = vec3(0.0);
+    float vxVis = 1.0;
+    if (!VoxelDiffuse(P, N, noise, vxRad, vxVis)) {
+        vxRad = uIblAvailable ? textureLod(uIblIrradiance, N, 0.0).rgb : SkyLuminanceAbove(N);
+        vxVis = 1.0;
+    }
+    imageStore(uVxgiHalfOut, hp, vec4(max(vxRad, vec3(0.0)), clamp(vxVis, 0.0, 1.0)));
+}

@@ -63,9 +63,9 @@ void main() {
     float wet        = clamp(fsIn.wetness, 0.0, 1.0);
     float distMeters = length(fsIn.worldPos - envCameraPosition());
 
-    // Coordonnée monde stable modulo 64 chunks (évite le saut visuel au recalage d'origine)
-    vec3 absPos = fsIn.worldPos + vec3(float(uEnv.originChunk.x & 63) * CHUNK_SIZE_METERS, 0.0,
-                                       float(uEnv.originChunk.y & 63) * CHUNK_SIZE_METERS);
+    // Coordonnée monde continue (sans wrap modulo 64 chunks)
+    vec3 absPos = fsIn.worldPos + vec3(float(uEnv.originChunk.x) * CHUNK_SIZE_METERS, 0.0,
+                                       float(uEnv.originChunk.y) * CHUNK_SIZE_METERS);
     float macroTex = FbmRock3(absPos * 0.075);
 
     vec3  albedo    = vec3(0.16);

@@ -22,6 +22,7 @@
 #include "contracts/ISystemModule.hpp"
 #include "core/RenderBlackboard.hpp"
 #include "core/SystemRegistry.hpp"
+#include "core/gpu/GpuBuffer.hpp"
 #include "core/gpu/ShaderManager.hpp"
 #include "core/gpu/Texture2D.hpp"
 #include "render_engine/LightingShared.hpp"
@@ -36,6 +37,9 @@ public:
         traceProg_     = &ctx.shaders.LoadCompute("render.ssilvb_trace", "render/ssilvb_trace.comp");
         temporalProg_  = &ctx.shaders.LoadCompute("render.ssilvb_temporal", "render/ssilvb_temporal.comp");
         bilateralProg_ = &ctx.shaders.LoadCompute("render.ssilvb_bilateral", "render/ssilvb_bilateral.comp");
+        vxgiHalfProg_  = &ctx.shaders.LoadCompute("render.vxgi_half", "render/vxgi_half.comp");
+        surfaceLightingUbo_.Create(sizeof(SurfaceLightingUbo), GL_DYNAMIC_STORAGE_BIT, nullptr,
+                                   "ssilvb.surfaceLightingUbo");
     }
 
     void Update(EngineContext& ctx) override {
@@ -49,6 +53,7 @@ public:
             gbufferReady_       = false;
             sh.ssgiValid        = false;
             sh.ssgiPrevLitValid = false;
+            sh.vxgiHalfValid    = false;
             return;
         }
 
@@ -61,10 +66,6 @@ public:
         sh.ssgiPrevLitHeight = height_;
         sh.ssgiTex           = finalFull_.Id();
 
-        if (ctx.renderOriginShifted) {
-            historyValid_       = false;
-            sh.ssgiPrevLitValid = false;
-        }
         const std::uint64_t frame = ctx.time.frameIndex;
         if (sh.ssgiPrevLitFrame == ~std::uint64_t{0} || sh.ssgiPrevLitFrame + 1 < frame) {
             sh.ssgiPrevLitValid = false;
@@ -84,7 +85,8 @@ public:
     void Render(EngineContext& ctx) override {
         LightingShared& sh = SharedLighting();
         if (!sh.ssgiEnabled || !gbufferReady_ || !ShadersReady()) {
-            sh.ssgiValid = false;
+            sh.ssgiValid     = false;
+            sh.vxgiHalfValid = false;
             return;
         }
 
@@ -186,6 +188,42 @@ public:
             glMemoryBarrier(GL_SHADER_IMAGE_ACCESS_BARRIER_BIT | GL_TEXTURE_FETCH_BARRIER_BIT);
         }
 
+        // 5. VXGI demi-résolution + upsample bilatéral conjoint (réutilise ssilvb_bilateral.comp)
+        sh.vxgiHalfValid = false;
+        if (sh.voxelGI && sh.voxelAvailable && vxgiHalfProg_ && vxgiHalfProg_->IsValid() &&
+            vxgiHalf_.IsValid() && vxgiFull_.IsValid()) {
+            // flags1.z vaut 1 ici (sh.vxgiHalfValid == false) afin que vxgi_half.comp trace les 5 cônes.
+            surfaceLightingUbo_.UploadObject(BuildSurfaceLightingUbo(ctx.renderOriginChunk));
+            surfaceLightingUbo_.BindBase(GL_UNIFORM_BUFFER, env::bind::ubo::PostParams);
+            BindSurfaceLightingResources(bb);
+            bb.BindTexture(env::bb::GBufferNormal, tex::GBufferNormal);
+            vxgiHalf_.BindImage(img::AtmoLutOut, GL_WRITE_ONLY, 0);
+
+            const gpu::ShaderProgram& vp = *vxgiHalfProg_;
+            vp.Set("uFullSize", glm::ivec2(width_, height_));
+            vp.Set("uHalfSize", glm::ivec2(halfWidth_, halfHeight_));
+            vp.Dispatch(gpu::ShaderProgram::GroupCount(static_cast<GLuint>(halfWidth_), 8),
+                        gpu::ShaderProgram::GroupCount(static_cast<GLuint>(halfHeight_), 8));
+            glMemoryBarrier(GL_SHADER_IMAGE_ACCESS_BARRIER_BIT | GL_TEXTURE_FETCH_BARRIER_BIT);
+
+            const gpu::ShaderProgram& bp = *bilateralProg_;
+            bb.BindTexture(env::bb::GBufferNormal, tex::GBufferNormal);
+            hizDepth_.BindUnit(tex::CloudDetailNoise);
+            vxgiHalf_.BindUnit(tex::FoliageAlbedoAtlas);
+            depthHalf_[currIdx].BindUnit(tex::TerrainMaterialArray);
+            vxgiFull_.BindImage(img::AtmoLutOut, GL_WRITE_ONLY, 0);
+
+            bp.Set("uFullSize", glm::ivec2(width_, height_));
+            bp.Set("uHalfSize", glm::ivec2(halfWidth_, halfHeight_));
+            bp.Dispatch(gpu::ShaderProgram::GroupCount(static_cast<GLuint>(width_), 8),
+                        gpu::ShaderProgram::GroupCount(static_cast<GLuint>(height_), 8));
+            glMemoryBarrier(GL_SHADER_IMAGE_ACCESS_BARRIER_BIT | GL_TEXTURE_FETCH_BARRIER_BIT);
+
+            sh.vxgiHalfTex   = vxgiFull_.Id();
+            sh.vxgiHalfValid = true;
+            sh.vxgiHalfFrame = ctx.time.frameIndex;
+        }
+
         historyValid_ = true;
         histIndex_ ^= 1;
         sh.ssgiTex   = finalFull_.Id();
@@ -202,13 +240,18 @@ public:
         depthHalf_[0].Destroy();
         depthHalf_[1].Destroy();
         finalFull_.Destroy();
-        hizProg_ = traceProg_ = temporalProg_ = bilateralProg_ = nullptr;
+        vxgiHalf_.Destroy();
+        vxgiFull_.Destroy();
+        surfaceLightingUbo_.Destroy();
+        hizProg_ = traceProg_ = temporalProg_ = bilateralProg_ = vxgiHalfProg_ = nullptr;
 
         LightingShared& sh = SharedLighting();
         sh.ssgiValid        = false;
         sh.ssgiTex          = 0;
         sh.ssgiPrevLitTex   = 0;
         sh.ssgiPrevLitValid = false;
+        sh.vxgiHalfValid    = false;
+        sh.vxgiHalfTex      = 0;
     }
 
     void OnGui(EngineContext&) override {
@@ -266,29 +309,38 @@ private:
         depthHalf_[0].Create({halfWidth_, halfHeight_, GL_R32F, 1, nearest, "ssilvb.depthHalf0"});
         depthHalf_[1].Create({halfWidth_, halfHeight_, GL_R32F, 1, nearest, "ssilvb.depthHalf1"});
         finalFull_.Create({width_, height_, GL_RGBA16F, 1, linear, "ssilvb.finalFull"});
+        vxgiHalf_.Create({halfWidth_, halfHeight_, GL_RGBA16F, 1, linear, "vxgi.half"});
+        vxgiFull_.Create({width_, height_, GL_RGBA16F, 1, linear, "vxgi.full"});
 
         prevLitHdr_.Clear(GL_RGBA, GL_FLOAT, nullptr);
         historyHalf_[0].Clear(GL_RGBA, GL_FLOAT, nullptr);
         historyHalf_[1].Clear(GL_RGBA, GL_FLOAT, nullptr);
         depthHalf_[0].Clear(GL_RED, GL_FLOAT, nullptr);
         depthHalf_[1].Clear(GL_RED, GL_FLOAT, nullptr);
+        vxgiHalf_.Clear(GL_RGBA, GL_FLOAT, nullptr);
+        vxgiFull_.Clear(GL_RGBA, GL_FLOAT, nullptr);
 
         historyValid_                       = false;
         SharedLighting().ssgiPrevLitValid   = false;
         SharedLighting().ssgiValid          = false;
+        SharedLighting().vxgiHalfValid      = false;
     }
 
     gpu::ShaderProgram* hizProg_       = nullptr;
     gpu::ShaderProgram* traceProg_     = nullptr;
     gpu::ShaderProgram* temporalProg_  = nullptr;
     gpu::ShaderProgram* bilateralProg_ = nullptr;
+    gpu::ShaderProgram* vxgiHalfProg_  = nullptr;
 
+    gpu::GpuBuffer surfaceLightingUbo_;
     gpu::Texture2D hizDepth_;
     gpu::Texture2D prevLitHdr_;
     gpu::Texture2D rawHalf_;
     gpu::Texture2D historyHalf_[2];
     gpu::Texture2D depthHalf_[2];
     gpu::Texture2D finalFull_;
+    gpu::Texture2D vxgiHalf_;
+    gpu::Texture2D vxgiFull_;
 
     int  width_        = 0;
     int  height_       = 0;

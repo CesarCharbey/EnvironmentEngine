@@ -38,7 +38,7 @@ constexpr int           kCascadeCount         = 3;
 constexpr GLsizei       kShadowRes            = 2048;
 constexpr float         kZPullBack               = 480.0f;  ///< marge amont pour arbres/falaises hors frustum côté soleil
 constexpr float         kSkirtDepth              = 8.0f;
-constexpr float         kFoliageHeightMargin     = 24.0f;
+constexpr float         kFoliageHeightMargin     = 32.0f;
 constexpr std::size_t   kMaxFoliageChunksPerFrame = 256;
 
 struct TerrainGrid {
@@ -136,7 +136,6 @@ public:
 
         glCreateFramebuffers(kCascadeCount, fbos_.data());
         for (int c = 0; c < kCascadeCount; ++c) {
-            if (c == 2 && !c2RebuiltThisFrame_) continue;
             const GLuint fbo = fbos_[static_cast<std::size_t>(c)];
             glNamedFramebufferTextureLayer(fbo, GL_DEPTH_ATTACHMENT, shadowArray_, 0, c);
             glNamedFramebufferDrawBuffer(fbo, GL_NONE);
@@ -170,7 +169,8 @@ public:
         chunks_.clear();
         if (!lightActive_) return;
 
-        // Inventaire des chunks valides
+        // Inventaire des chunks valides (trié par distance croissante pour ne jamais jeter les proches)
+        const glm::vec3 camPos(ctx.environment.cameraPosition);
         const bool skipMock = sh.hideMockWhenWorldReady && HasReadyWorldChunks(ctx.registry);
         auto       view =
             ctx.registry.view<const ChunkCoordComponent, const ChunkStateComponent, const ChunkGpuResources>();
@@ -189,10 +189,15 @@ public:
             item.offset           = ChunkOriginRelative(coord.coord, ctx.renderOriginChunk);
             item.boxCenter        = item.offset + glm::vec3(kChunkSizeMeters * 0.5f, 0.5f * (hMin + hMax), kChunkSizeMeters * 0.5f);
             item.boxHalf          = glm::vec3(kChunkSizeMeters * 0.5f, 0.5f * (hMax - hMin), kChunkSizeMeters * 0.5f);
+            const glm::vec3 diff  = item.boxCenter - camPos;
+            item.distSq           = glm::dot(diff, diff);
             item.hasFoliage       = (state.readyMask & ChunkReady::Foliage) != 0 && res.foliageInstanceSSBO != 0 &&
                                     res.foliageIndirectCmdBuffer != 0 && res.foliageCommandCount > 0;
             chunks_.push_back(item);
         }
+        std::sort(chunks_.begin(), chunks_.end(), [](const ChunkItem& a, const ChunkItem& b) {
+            return a.distSq < b.distSq;
+        });
 
         // Orthonormalisation de la base lumière
         const glm::vec3 upRef      = std::abs(lightDir_.y) < 0.98f ? glm::vec3(0.0f, 1.0f, 0.0f) : glm::vec3(1.0f, 0.0f, 0.0f);
@@ -234,9 +239,13 @@ public:
             for (const glm::vec3& p : corners) center += p;
             center *= (1.0f / 8.0f);
 
-            float radius = 0.0f;
-            for (const glm::vec3& p : corners) radius = std::max(radius, glm::length(p - center));
-            radius = std::ceil(radius * 2.0f) * 0.5f;  // rayon constant indépendant de l'angle de caméra
+            // Rayon analytique exact de la sphère englobante du tronçon de frustum (indépendant de la rotation)
+            const float dNear  = sliceNear[static_cast<std::size_t>(c)];
+            const float dFar   = sliceFar[static_cast<std::size_t>(c)];
+            const float halfZ  = 0.5f * (dFar - dNear);
+            const float radius = std::ceil(std::sqrt((tanX * dFar) * (tanX * dFar) +
+                                                     (tanY * dFar) * (tanY * dFar) +
+                                                     halfZ * halfZ) * 2.0f) * 0.5f;
 
             const float texelWorld = (2.0f * radius) / static_cast<float>(kShadowRes);
             sh.csmTexelSizes[c]    = texelWorld;
@@ -245,7 +254,7 @@ public:
             const glm::dvec3 centerAbs = originWorld + glm::dvec3(center);
             const double     px = std::floor(glm::dot(centerAbs, glm::dvec3(lightRight)) / texelWorld + 0.5) * texelWorld;
             const double     py = std::floor(glm::dot(centerAbs, glm::dvec3(lightUp)) / texelWorld + 0.5) * texelWorld;
-            const double     pz = glm::dot(centerAbs, glm::dvec3(lightDir_));
+            const double     pz = std::floor(glm::dot(centerAbs, glm::dvec3(lightDir_)) / texelWorld + 0.5) * texelWorld;
             const glm::dvec3 snappedAbs =
                 glm::dvec3(lightRight) * px + glm::dvec3(lightUp) * py + glm::dvec3(lightDir_) * pz;
             const glm::vec3 snappedRel = glm::vec3(snappedAbs - originWorld);
@@ -261,13 +270,15 @@ public:
                 const bool needC2 = !c2CacheEnabled_ || !c2Valid_ || ctx.renderOriginShifted ||
                                     glm::length(lightDir_ - c2LastLightDir_) > 0.002f ||
                                     glm::length(snappedAbs - c2LastCenterAbs_) > 24.0 ||
-                                    (ctx.time.frameIndex >= c2LastFrame_ + 4u);
+                                    (ctx.time.frameIndex >= c2LastFrame_ + 2u);
                 if (!needC2) {
                     sh.csmViewProj[2]   = c2CachedViewProj_;
+                    sh.csmTexelSizes[2] = c2CachedTexelSize_;
                     c2RebuiltThisFrame_ = false;
                     continue;
                 }
                 c2CachedViewProj_   = sh.csmViewProj[2];
+                c2CachedTexelSize_  = texelWorld;
                 c2LastLightDir_     = lightDir_;
                 c2LastCenterAbs_    = snappedAbs;
                 c2LastFrame_        = ctx.time.frameIndex;
@@ -469,7 +480,7 @@ public:
                 glDisable(GL_POLYGON_OFFSET_FILL);
                 activeProg->Use();
                 if (aLocMvp >= 0) glProgramUniformMatrix4fv(aPid, aLocMvp, 1, GL_FALSE, &mvp[0][0]);
-                if (aLocWind >= 0) glProgramUniform1f(aPid, aLocWind, (c < 2) ? windStrength_ : 0.0f);
+                if (aLocWind >= 0) glProgramUniform1f(aPid, aLocWind, (c < 2) ? sh.windStrength : 0.0f);
                 if (aLocH >= 0) glProgramUniform4fv(aPid, aLocH, 1, &sh.foliageMeshes.archHeights.x);
                 if (aLocFromA >= 0) glProgramUniform4uiv(aPid, aLocFromA, 1, &sh.foliageMeshes.fromAsset.x);
                 if (aLocFade >= 0) glProgramUniform4fv(aPid, aLocFade, 1, &sh.foliageMeshes.fadeDistances.x);
@@ -482,7 +493,7 @@ public:
 
                 const bool        skipGrass = (c > 0 || !grassShadows_);
                 const std::size_t firstArch = useOpaqueHere ? 2u : ((c >= 2) ? 2u : (skipGrass ? 1u : 0u));
-                const GLsizei     drawCount = (c >= 2) ? 1 : static_cast<GLsizei>(kFoliageArchetypeCount - firstArch);
+                const GLsizei     drawCount = static_cast<GLsizei>(kFoliageArchetypeCount - firstArch);
                 const std::uint32_t kMaxC   = static_cast<std::uint32_t>(kMaxFoliageChunksPerFrame);
 
                 // Passe A : feuillus (+ buissons/rochers selon cascade)
@@ -564,11 +575,12 @@ public:
         LightingShared& sh = SharedLighting();
         ImGui::Checkbox("Activer CSM (2048x3)", &sh.csmEnabled);
         ImGui::Checkbox("Ombres herbe (cascade 0)", &grassShadows_);
+        ImGui::SetItemTooltip("L'herbe proche est geree par grass_ring.comp (DeferredGPassSystem) ; non dessinee dans la CSM.");
         ImGui::Checkbox("Proxies opaques CSM C1-C2", &opaqueProxies_);
-        ImGui::Checkbox("Cache CSM C2 (1/4 frames)", &c2CacheEnabled_);
+        ImGui::Checkbox("Cache CSM C2 (1/2 frames)", &c2CacheEnabled_);
         ImGui::DragFloat3("Distances cascades (m)", &splits_.x, 2.0f, 10.0f, 1200.0f, "%.0f m");
         ImGui::SliderFloat("Douceur PCF", &softness_, 0.25f, 3.0f, "x%.2f");
-        ImGui::SliderFloat("Force vent (ombres)", &windStrength_, 0.0f, 4.0f, "%.2f");
+        ImGui::SliderFloat("Force vent (ombres)", &sh.windStrength, 0.0f, 4.0f, "%.2f");
         ImGui::SliderFloat("Slope bias", &slopeScaleBias_, 0.0f, 4.0f, "%.2f");
         ImGui::SliderFloat("Const bias", &constantBias_, 0.0f, 8.0f, "%.2f");
         ImGui::SeparatorText("Statistiques CSM");
@@ -584,6 +596,7 @@ private:
         glm::vec3    offset{0.0f};
         glm::vec3    boxCenter{0.0f};
         glm::vec3    boxHalf{0.0f};
+        float        distSq     = 0.0f;
         bool         hasFoliage = false;
     };
 
@@ -607,7 +620,6 @@ private:
 
     glm::vec3 splits_{40.0f, 160.0f, 500.0f};
     float     softness_       = 1.0f;
-    float     windStrength_   = 1.0f;
     float     slopeScaleBias_ = 1.25f;
     float     constantBias_   = 2.0f;
     bool      grassShadows_       = false;
@@ -619,6 +631,7 @@ private:
     glm::vec3     c2LastLightDir_{0.0f, 1.0f, 0.0f};
     glm::dvec3    c2LastCenterAbs_{0.0};
     glm::mat4     c2CachedViewProj_{1.0f};
+    float         c2CachedTexelSize_ = 0.49f;
 };
 
 }  // namespace

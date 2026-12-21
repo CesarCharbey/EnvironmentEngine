@@ -133,7 +133,8 @@ public:
         texelSize_      = kChunkSizeMeters / static_cast<float>(texelsPerChunk_);
         extent_         = static_cast<float>(gridChunks_) * kChunkSizeMeters;
 
-        const glm::ivec2 camChunk = WorldToChunk(ctx.environment.cameraPosition);
+        const glm::ivec2 camChunk = WorldToChunk(
+            RenderOriginWorld(ctx.renderOriginChunk) + glm::dvec3(ctx.environment.cameraPosition));
         const bool needRecenter =
             !mosaicValid_ || texelsPerChunk_ != lastTexelsPerChunk_ ||
             (spanX <= gridChunks_ && (minCx < originChunk_.x || maxCx >= originChunk_.x + gridChunks_)) ||

@@ -48,10 +48,10 @@ constexpr int   kColumnsPerChunk = kVoxelsPerChunk * kVoxelsPerChunk;
 static_assert(static_cast<float>(kVoxelsPerChunk) * kVoxelSize == kChunkSizeMeters,
               "L1 voxel size must divide chunk size cleanly");
 
-// Niveau 0 : fin canopée (2 m/voxel, 512 × 128 × 512 m)
-constexpr int   kFineDimX            = 256;
+// Niveau 0 : fin canopée (2 m/voxel, 256 × 128 × 256 m)
+constexpr int   kFineDimX            = 128;
 constexpr int   kFineDimY            = 64;
-constexpr int   kFineDimZ            = 256;
+constexpr int   kFineDimZ            = 128;
 constexpr float kFineVoxelSize       = 2.0f;
 constexpr int   kFineVoxelsPerChunk  = static_cast<int>(kChunkSizeMeters / kFineVoxelSize);  // 128
 constexpr int   kFineColumnsPerChunk = kFineVoxelsPerChunk * kFineVoxelsPerChunk;

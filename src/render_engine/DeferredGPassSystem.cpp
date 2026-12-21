@@ -713,7 +713,7 @@ public:
                 SharedLighting().foliageMeshes.fadeDistances = fadeDist;
 
                 foliageProg_->Use();
-                foliageProg_->Set("uWindStrength", windStrength_);
+                foliageProg_->Set("uWindStrength", SharedLighting().windStrength);
                 foliageProg_->Set("uArchetypeHeights", msh.archHeights);
                 foliageProg_->Set("uFoliageFade", fadeDist);
                 const GLuint fPid = foliageProg_->Id();
@@ -951,7 +951,7 @@ public:
                 glDisable(GL_CULL_FACE);
                 grassRingProg_->Use();
                 const GLuint gPid = grassRingProg_->Id();
-                grassRingProg_->Set("uWindStrength", windStrength_);
+                grassRingProg_->Set("uWindStrength", SharedLighting().windStrength);
                 grassRingProg_->Set("uGrassFadeParams", fadeParams);
                 GLint locGBases = grassRingProg_->UniformLocation("uBucketBase[0]");
                 if (locGBases < 0) locGBases = grassRingProg_->UniformLocation("uBucketBase");
@@ -1028,7 +1028,7 @@ public:
         ImGui::SliderFloat("Distance vegetation", &foliageDrawDistance_, 32.0f, 4608.0f, "%.0f m");
         ImGui::SliderFloat("Distance imposteurs (LOD0 -> 2D)", &foliageImpostorDistance_, 90.0f, 500.0f, "%.0f m");
         ImGui::Checkbox("Occlusion Hi-Z terrain", &hizOcclusionEnabled_);
-        ImGui::SliderFloat("Force du vent (vegetation)", &windStrength_, 0.0f, 4.0f);
+        ImGui::SliderFloat("Force du vent (vegetation)", &SharedLighting().windStrength, 0.0f, 4.0f);
         if (ImGui::Checkbox("Herbe dynamique (anneau Early-Z)", &grassRingEnabled_)) {
             grassRingForceDirty_ = true;
         }
@@ -1230,7 +1230,6 @@ private:
     float foliageDrawDistance_     = 3600.0f;
     float foliageImpostorDistance_ = 190.0f;
     bool  hizOcclusionEnabled_     = true;
-    float windStrength_          = 1.0f;
     bool  grassRingEnabled_      = true;
     float grassRingRadius_       = 110.0f;
     float grassRingDensity_      = 1.0f;

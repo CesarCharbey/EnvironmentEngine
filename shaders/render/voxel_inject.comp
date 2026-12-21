@@ -233,14 +233,16 @@ void AccumulateFoliageInstance(uint id) {
     if (archetype == FOLIAGE_GRASS) return;
 
     uint  field  = 0u;
-    float height = 7.0;
+    float height = 15.0;
     float baseOp = (uClipLevel == 0) ? 0.78 : 0.34;
-    if (archetype == FOLIAGE_SHRUB) {
+    if (archetype == FOLIAGE_TREE) {
+        int var = int(inst.params.z + 0.5) & 3;
+        height  = (var == 0) ? 17.5 : ((var == 2) ? 18.0 : ((var == 3) ? 13.5 : 15.0));
+    } else if (archetype == FOLIAGE_SHRUB) {
         field  = 1u;
         height = 1.2;
         baseOp = (uClipLevel == 0) ? 0.48 : 0.10;
-    }
-    if (archetype == FOLIAGE_ROCK) {
+    } else if (archetype == FOLIAGE_ROCK) {
         field  = 2u;
         height = 0.9;
         baseOp = (uClipLevel == 0) ? 0.70 : 0.18;
