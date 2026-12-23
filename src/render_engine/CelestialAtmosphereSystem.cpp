@@ -118,15 +118,7 @@ public:
         readEnvFloat("ENV_WEATHER_WIND", 0.0f, 40.0f, windSpeed_);
         readEnvFloat("ENV_SUN_ELEVATION", -89.0f, 89.0f, sunElevation_);
         readEnvFloat("ENV_SUN_AZIMUTH", 0.0f, 360.0f, sunAzimuth_);
-        readEnvFloat("ENV_MOON_ELEVATION", -89.0f, 89.0f, moonElevation_);
-        readEnvFloat("ENV_MOON_AZIMUTH", 0.0f, 360.0f, moonAzimuth_);
-        readEnvFloat("ENV_MOON_PHASE", 0.0f, 1.0f, moonPhase_);
         readEnvFloat("ENV_CLOUD_COVERAGE", 0.0f, 1.0f, cloudCoverage_);
-        readEnvFloat("ENV_CLOUD_DENSITY", 0.0f, 1.0f, cloudDensity_);
-        readEnvFloat("ENV_FOG_DENSITY", 0.0f, 0.05f, fogDensity_);
-        readEnvFloat("ENV_WETNESS", 0.0f, 1.0f, surfaceWetness_);
-        readEnvFloat("ENV_SNOW_ACCUM", 0.0f, 1.0f, snowAccumulation_);
-        readEnvFloat("ENV_DUST_ACCUM", 0.0f, 1.0f, dustAccumulation_);
         if (rain_ > 0.0f)      surfaceWetness_   = std::max(surfaceWetness_, rain_ * 0.7f);
         if (snow_ > 0.0f)      snowAccumulation_ = std::max(snowAccumulation_, snow_ * 0.85f);
         if (sandstorm_ > 0.0f) dustAccumulation_ = std::max(dustAccumulation_, sandstorm_ * 0.80f);
