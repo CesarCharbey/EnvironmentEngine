@@ -30,7 +30,30 @@ int main(int argc, char** argv) {
                 config.windowCapturePath = argv[++i];
             else if (arg == "--no-vsync")
                 config.vsync = false;
-            else
+            else if (arg == "--pos" && i + 3 < argc) {
+                const double x     = std::strtod(argv[++i], nullptr);
+                const double y     = std::strtod(argv[++i], nullptr);
+                const double z     = std::strtod(argv[++i], nullptr);
+                config.hasStartPos = true;
+                config.startPos    = {x, y, z};
+            } else if (arg == "--look" && i + 3 < argc) {
+                const double x        = std::strtod(argv[++i], nullptr);
+                const double y        = std::strtod(argv[++i], nullptr);
+                const double z        = std::strtod(argv[++i], nullptr);
+                config.hasStartLookAt = true;
+                config.startLookAt    = {x, y, z};
+            } else if (arg == "--yaw" && i + 1 < argc) {
+                config.hasStartYawPitch = true;
+                config.startYaw         = std::strtof(argv[++i], nullptr);
+            } else if (arg == "--pitch" && i + 1 < argc) {
+                config.hasStartYawPitch = true;
+                config.startPitch       = std::strtof(argv[++i], nullptr);
+            } else if (arg == "--fov" && i + 1 < argc) {
+                config.startFov = std::strtof(argv[++i], nullptr);
+            } else if (arg == "--viewport" && i + 2 < argc) {
+                config.forcedViewportWidth  = std::atoi(argv[++i]);
+                config.forcedViewportHeight = std::atoi(argv[++i]);
+            } else
                 std::fprintf(stderr, "[EnvEngine] Option ignoree : %s\n", arg.c_str());
         }
         env::core::Application app(config);
