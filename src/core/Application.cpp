@@ -96,6 +96,20 @@ std::filesystem::path ResolveShaderRoot() {
     return fs::current_path(ec) / "shaders";
 }
 
+/// PC à deux GPU sous Linux : OpenGL suit le GPU primaire du bureau, qui peut être l'iGPU (choix du BIOS
+/// à chaque démarrage). Si le pilote NVIDIA est chargé, on lui demande explicitement le contexte (PRIME
+/// render offload). À appeler AVANT glfwInit : les bibliothèques GL lisent ces variables à leur chargement.
+/// Une variable déjà définie par l'utilisateur est prioritaire : __NV_PRIME_RENDER_OFFLOAD=0 désactive ce choix.
+void PreferDiscreteGpu() {
+#ifdef __linux__
+    if (std::getenv("__NV_PRIME_RENDER_OFFLOAD") || std::getenv("__GLX_VENDOR_LIBRARY_NAME")) return;
+    std::error_code ec;
+    if (!std::filesystem::exists("/proc/driver/nvidia/version", ec)) return;
+    setenv("__NV_PRIME_RENDER_OFFLOAD", "1", 0);
+    setenv("__GLX_VENDOR_LIBRARY_NAME", "nvidia", 0);
+#endif
+}
+
 #ifdef ENV_GL_DEBUG
 std::atomic<std::uint32_t> gGlDebugMessages{0};
 
@@ -244,6 +258,7 @@ bool Application::InitWindow() {
     glfwSetErrorCallback([](int code, const char* description) {
         std::fprintf(stderr, "[GLFW] Erreur %d : %s\n", code, description);
     });
+    PreferDiscreteGpu();
     if (!glfwInit()) {
         std::fprintf(stderr, "[Application] glfwInit a echoue\n");
         return false;
@@ -361,8 +376,21 @@ void Application::InitServices() {
     blackboard_.PublishBuffer(bb::FrameGlobalUBO, environmentUbo_, "Core");
     SetEnvironmentDefaults();
 
-    camera_.SetWorldPosition(glm::dvec3(128.0, 95.0, 360.0));
-    camera_.LookAt(glm::dvec3(128.0, 18.0, 128.0));
+    if (config_.hasStartPos) {
+        camera_.SetWorldPosition(config_.startPos);
+    } else {
+        camera_.SetWorldPosition(glm::dvec3(128.0, 95.0, 360.0));
+    }
+    if (config_.hasStartLookAt) {
+        camera_.LookAt(config_.startLookAt);
+    } else if (config_.hasStartYawPitch) {
+        camera_.SetYawPitch(config_.startYaw, config_.startPitch);
+    } else {
+        camera_.LookAt(glm::dvec3(128.0, 18.0, 128.0));
+    }
+    if (config_.startFov > 1.0f) camera_.fovYDegrees = config_.startFov;
+    if (config_.forcedViewportWidth > 0 && config_.forcedViewportHeight > 0)
+        viewportSize_ = glm::ivec2(config_.forcedViewportWidth, config_.forcedViewportHeight);
     EnsureSceneTarget();
 
     ctx_.reset(new EngineContext{registry_, blackboard_, *shaders_, physics_, camera_, environment_});
@@ -896,7 +924,8 @@ void Application::DrawViewport() {
     avail.x      = std::max(avail.x, 1.0f);
     avail.y      = std::max(avail.y, 1.0f);
     const ImVec2 scale = ImGui::GetIO().DisplayFramebufferScale;
-    viewportSize_      = glm::ivec2(std::max(1, static_cast<int>(avail.x * scale.x)), std::max(1, static_cast<int>(avail.y * scale.y)));
+    if (config_.forcedViewportWidth <= 0 || config_.forcedViewportHeight <= 0)
+        viewportSize_ = glm::ivec2(std::max(1, static_cast<int>(avail.x * scale.x)), std::max(1, static_cast<int>(avail.y * scale.y)));
 
     const char*  source  = nullptr;
     const GLuint texture = ViewportSource(&source).id;

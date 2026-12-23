@@ -97,6 +97,35 @@ public:
         exposureHistogramBuffer_.Create(static_cast<GLsizeiptr>(256u * sizeof(std::uint32_t) + 16u),
                                         GL_DYNAMIC_STORAGE_BIT, nullptr, "exposure.histogram");
         exposureHistogramBuffer_.ClearZero();
+        // Overrides temporaires de capture via variables d'environnement (non commités).
+        auto readEnvF = [](const char* name, float& dst) {
+            if (const char* v = std::getenv(name)) {
+                char* end = nullptr;
+                const float f = std::strtof(v, &end);
+                if (end != v) dst = f;
+            }
+        };
+        readEnvF("ENV_LIGHTNING_STRENGTH", lightningStrength_);
+        readEnvF("ENV_CLOUD_BOTTOM", cloudBottom_);
+        readEnvF("ENV_CLOUD_TOP", cloudTop_);
+        readEnvF("ENV_CIRRUS_COVERAGE", cirrusCoverage_);
+        if (const char* lv = std::getenv("ENV_LOCAL_WEATHER")) {
+            localVariation_ = std::strtof(lv, nullptr) > 0.5f;
+        }
+        if (const char* rs = std::getenv("ENV_CLOUD_SCALE_IDX")) {
+            renderScaleIndex_ = std::clamp(std::atoi(rs), 0, 2);
+        }
+        if (const char* ev = std::getenv("ENV_EXPOSURE_EV")) {
+            char* end = nullptr;
+            const float f = std::strtof(ev, &end);
+            if (end != ev) {
+                autoExposure_ = false;
+                exposureEv_   = f;
+            }
+        }
+        if (const char* seedStr = std::getenv("ENV_LIGHTNING_SEED")) {
+            lightningRng_ = static_cast<std::uint32_t>(std::strtoul(seedStr, nullptr, 10));
+        }
         // Les textures sont allouées au premier Render() (Init n'émet aucune commande GPU).
     }
 
@@ -330,6 +359,33 @@ public:
                 lightningBranchIntensity_ = (p1 + 0.45f * p2 + 0.60f * leaderGlow) * lightningStrength_;
             } else {
                 lightningHasBolt_ = false;
+            }
+            // Hook temporaire de capture déterministe d'un éclair (ENV_FORCE_LIGHTNING_BOLT=1).
+            if (const char* fl = std::getenv("ENV_FORCE_LIGHTNING_BOLT"); fl && std::strtof(fl, nullptr) > 0.5f) {
+                static bool forcedBoltInit = false;
+                if (!forcedBoltInit) {
+                    forcedBoltInit = true;
+                    float dist = 1400.0f, offDeg = 0.0f, endYOverride = ctx.environment.waterTime.x - 80.0f;
+                    if (const char* v = std::getenv("ENV_LIGHTNING_DIST")) dist = std::strtof(v, nullptr);
+                    if (const char* v = std::getenv("ENV_LIGHTNING_OFFSET_DEG")) offDeg = std::strtof(v, nullptr);
+                    if (const char* v = std::getenv("ENV_LIGHTNING_END_Y")) endYOverride = std::strtof(v, nullptr);
+                    const float ang      = camYaw + glm::radians(offDeg);
+                    const float thick    = std::max(cloudTop_ - cloudBottom_, 100.0f);
+                    const float startAlt = cloudBottom_ + 0.25f * thick;
+                    const glm::vec2 strikeXZ(ctx.environment.cameraPosition.x + std::cos(ang) * dist,
+                                             ctx.environment.cameraPosition.z + std::sin(ang) * dist);
+                    lightningPosRel_    = glm::vec3(strikeXZ.x, startAlt, strikeXZ.y);
+                    lightningEndPosRel_ = glm::vec3(strikeXZ.x + 80.0f, endYOverride, strikeXZ.y - 60.0f);
+                    GenerateLightningBolt(lightningPosRel_, lightningEndPosRel_, lightningRng_, boltSegments_);
+                    boltSegmentCount_ = boltSegments_.size();
+                    boltOriginChunk_  = ctx.renderOriginChunk;
+                    boltBufferDirty_  = true;
+                }
+                lightningHasBolt_         = true;
+                lightningTimer_           = kLightningDuration * (1.0f - 0.14f);
+                lightningProgress_        = 1.0f;
+                lightningIntensity_       = 1.0f * lightningStrength_;
+                lightningBranchIntensity_ = 1.0f * lightningStrength_;
             }
         } else {
             lightningTimer_   = 0.0f;

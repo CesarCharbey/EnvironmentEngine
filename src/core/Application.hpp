@@ -39,6 +39,16 @@ struct ApplicationConfig {
     std::uint64_t maxFrames = 0;   ///< > 0 : quitte après N frames (smoke test / CI : --frames N)
     std::string   capturePath;     ///< si non vide : écrit l'image du Viewport (PPM) en quittant (--capture f.ppm)
     std::string   windowCapturePath;  ///< si non vide : écrit la fenêtre complète, UI incluse (--capture-window f.ppm)
+    bool          hasStartPos          = false;
+    glm::dvec3    startPos{0.0};
+    bool          hasStartLookAt       = false;
+    glm::dvec3    startLookAt{0.0};
+    bool          hasStartYawPitch     = false;
+    float         startYaw             = 0.0f;
+    float         startPitch           = 0.0f;
+    float         startFov             = 0.0f;
+    int           forcedViewportWidth  = 0;
+    int           forcedViewportHeight = 0;
 };
 
 class Application {
